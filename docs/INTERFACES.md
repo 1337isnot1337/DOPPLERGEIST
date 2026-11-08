@@ -195,8 +195,16 @@ crops, bounded raw and band-limited audio excerpts, ridge CSVs and
 `discovery/event-media.json`. The index carries a media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
 `columns` and sample rate so the image resolution and line breaks are inspectable.
-Its `groups` map indexes one compounded group-curve drawing per harmonic group,
-with ridge count, time/frequency bounds and linear/log scale. The band-limited
+Its `groups` map carries one entry per harmonic group with ridge count and
+report-only quality evidence, plus a compounded group-curve drawing with
+time/frequency bounds and linear/log scale when details were rendered. Version 7
+adds per-event gap, fragment, frequency-jump, reversal,
+plateau, continuity and shape fields, and `groups[group_id].quality` with
+measured ridge overlap, rational harmonic support, temporal coverage, frequency
+span, review-priority flags and a bounded plausibility heuristic. Advanced
+proposals also contribute `grouping_basis` and `physical_source_multiplicity`
+when available. These values are not probabilities, acceptance gates or aircraft
+identities. The band-limited
 excerpt is a listening aid only and must not feed detection or scoring. A
 media-render error is recorded per event or group and does not fail the analysis. The provenance artifact should record input/data/code
 hashes, configuration, time/altitude assumptions, searched/missing coverage and
