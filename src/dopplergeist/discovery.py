@@ -274,6 +274,297 @@ def _stitch_fragments(paths, settings, diagnostics=None):
     return result
 
 
+_QUALITY_SMOOTH_SIZE = 5
+_QUALITY_GROUP_BIN_S = 0.5
+_QUALITY_HARMONIC_TOLERANCE = 0.008
+_QUALITY_HARMONIC_MIN_SHARED_SAMPLES = 5
+_QUALITY_FLAG_SUPPORT = 0.75
+_QUALITY_FLAG_CONTINUITY = 0.6
+_QUALITY_FLAG_PLATEAU = 0.6
+_QUALITY_FLAG_REVERSALS = 2
+
+
+def _ridge_array(event):
+    """Return one event's measured ridge as an ``(n, 2)`` time/frequency array."""
+    points = [[point["time_s"], point["frequency_hz"]] for point in event.get("ridge", [])]
+    return np.asarray(points, dtype=float) if points else np.empty((0, 2))
+
+
+def _quality_float(quality, name, default):
+    """Read one finite numeric quality value without trusting external JSON."""
+    try:
+        value = float(quality.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+def _quality_median_frequency(points):
+    if points.ndim != 2 or len(points) == 0:
+        return 0.0
+    value = float(np.median(points[:, 1]))
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+def _event_quality_evidence(event, settings):
+    """Return deterministic inspectability fields for one measured ridge.
+
+    Existing quality keys are preserved. Missing fields are added from the
+    measured ridge only; no threshold, acceptance decision, search, scoring or
+    ranking uses these values. Scores are bounded review heuristics in [0, 1],
+    not probabilities and not calibrated detector confidences.
+
+    Let ``d`` be the spacing between consecutive measured samples and
+    ``resolution_hz`` the event's frequency resolution:
+
+    - ``max_gap_s``: largest ``d``.
+    - ``fragment_count``: 1 plus the number of ``d`` above
+      ``DiscoverySettings.max_gap_s``.
+    - ``max_frequency_jump_hz``: largest absolute frequency change between
+      consecutive measured samples. Missing spans are not interpolated, so a
+      steep real Doppler sweep can also produce a large value.
+    - ``direction_reversals``: sign changes in a five-sample median-filtered
+      frequency series, counting only smoothed changes at least
+      ``plateau_threshold_hz``.
+    - ``plateau_fraction``: fraction of smoothed changes below
+      ``max(0.5 * resolution_hz, 0.001 * median frequency, 0.25 Hz)``.
+    - ``continuity_score``: ``support / fragment_count / (1 + excess_gap_s /
+      settings.max_gap_s)``, where ``excess_gap_s = max(0, max_gap_s - median
+      spacing)``, clipped to [0, 1].
+    - ``shape_score``: ``0.30 * (1 - plateau_fraction) + 0.30 *
+      dominant_direction_fraction + 0.15 / (1 + direction_reversals) + 0.25 /
+      (1 + (max_frequency_jump_hz / jump_scale_hz)**2)``, clipped to [0, 1].
+      ``jump_scale_hz = max(2 * resolution_hz, 0.01 * median frequency)`` and the
+      direction fraction counts significant smoothed changes sharing the
+      dominant sign.
+    """
+    quality = dict(event.get("quality") or {})
+    points = _ridge_array(event)
+    fallback = {"max_gap_s": 0.0, "fragment_count": 1, "max_frequency_jump_hz": 0.0,
+                "direction_reversals": 0, "plateau_fraction": 1.0,
+                "continuity_score": 0.0, "shape_score": 0.0}
+    if points.ndim != 2 or len(points) < 2:
+        for name, value in fallback.items():
+            quality.setdefault(name, value)
+        return quality
+
+    order = np.argsort(points[:, 0], kind="stable")
+    t, f = points[order, 0], points[order, 1]
+    dt = np.diff(t)
+    positive_dt = dt[dt > 0]
+    nominal_s = float(np.median(positive_dt)) if len(positive_dt) else max(settings.hop_s, 1e-6)
+    max_gap_s = float(np.max(dt)) if len(dt) else 0.0
+    fragment_count = int(1 + np.count_nonzero(dt > settings.max_gap_s))
+    max_jump_hz = float(np.max(np.abs(np.diff(f)))) if len(f) > 1 else 0.0
+
+    resolution_hz = _quality_float(
+        quality, "frequency_resolution_hz", 1.0 / max(settings.window_s, 1e-6))
+    if resolution_hz <= 0:
+        resolution_hz = 1.0 / max(settings.window_s, 1e-6)
+    median_hz = _quality_median_frequency(points)
+    plateau_threshold_hz = max(0.5 * resolution_hz, 0.001 * median_hz, 0.25)
+    smooth = ndimage.median_filter(f, size=_QUALITY_SMOOTH_SIZE, mode="nearest")
+    changes = np.diff(smooth)
+    plateau_fraction = (float(np.mean(np.abs(changes) < plateau_threshold_hz))
+                        if len(changes) else 1.0)
+    significant = changes[np.abs(changes) >= plateau_threshold_hz]
+    signs = np.sign(significant)
+    signs = signs[signs != 0]
+    direction_reversals = (int(np.count_nonzero(np.diff(signs) != 0))
+                           if len(signs) > 1 else 0)
+
+    support = _quality_float(quality, "support_fraction", float("nan"))
+    if not 0.0 <= support <= 1.0:
+        span_s = float(t[-1] - t[0])
+        support = (len(t) / (span_s / max(nominal_s, 1e-9) + 1)
+                   if span_s > 0 else 0.0)
+    support = float(np.clip(support, 0.0, 1.0))
+    excess_gap_s = max(0.0, max_gap_s - nominal_s)
+    gap_factor = 1.0 / (1.0 + excess_gap_s / max(float(settings.max_gap_s), 1e-9))
+    continuity_score = float(np.clip(
+        support * gap_factor / max(fragment_count, 1), 0.0, 1.0))
+
+    if len(significant):
+        motion_fraction = 1.0 - plateau_fraction
+        direction_consistency = float(max(np.count_nonzero(signs > 0),
+                                          np.count_nonzero(signs < 0))) / len(significant)
+        reversal_term = 1.0 / (1.0 + direction_reversals)
+        jump_scale_hz = max(2.0 * resolution_hz, 0.01 * median_hz, 1e-9)
+        jump_ratio = max_jump_hz / jump_scale_hz
+        jump_term = 1.0 / (1.0 + jump_ratio * jump_ratio)
+        shape_score = float(np.clip(
+            0.30 * motion_fraction + 0.30 * direction_consistency
+            + 0.15 * reversal_term + 0.25 * jump_term, 0.0, 1.0))
+    else:
+        shape_score = 0.0
+
+    metrics = {"max_gap_s": max_gap_s, "fragment_count": fragment_count,
+               "max_frequency_jump_hz": max_jump_hz,
+               "direction_reversals": direction_reversals,
+               "plateau_fraction": plateau_fraction,
+               "continuity_score": continuity_score, "shape_score": shape_score}
+    for name, value in metrics.items():
+        quality.setdefault(name, value)
+    return quality
+
+
+def _event_with_quality_evidence(event, settings):
+    """Copy an event and fill missing quality fields; never replaces existing keys."""
+    enriched = dict(event)
+    enriched["quality"] = _event_quality_evidence(event, settings)
+    return enriched
+
+
+def _group_time_bins(group, step_s=_QUALITY_GROUP_BIN_S):
+    """Return per-bin measured-ridge counts over the group's full time span."""
+    times = [_ridge_array(event)[:, 0] for event in group if event.get("ridge")]
+    if not times:
+        return None
+    start = min(float(values.min()) for values in times)
+    end = max(float(values.max()) for values in times)
+    count = max(1, int(math.floor(max(0.0, end - start) / step_s)) + 1)
+    bins = np.zeros(count, dtype=np.int32)
+    for values in times:
+        indices = np.floor((values - start) / step_s).astype(int)
+        indices = indices[(indices >= 0) & (indices < count)]
+        bins[np.unique(indices)] += 1
+    return bins
+
+
+def _harmonic_pair_support(first, second):
+    """Return whether two measured ridges share a rational frequency ratio.
+
+    Both orientations are checked so a measured sub-harmonic can support its
+    fundamental. The tolerance matches the baseline harmonic grouping rule.
+    ``None`` means there were too few shared measured samples to judge.
+    """
+    shared = _overlap(first, second)
+    if shared is None or len(shared[0]) < _QUALITY_HARMONIC_MIN_SHARED_SAMPLES:
+        return None
+    _, f, g = shared
+    ratio = g / f
+    ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+    if len(ratio) < _QUALITY_HARMONIC_MIN_SHARED_SAMPLES:
+        return None
+    median_ratio = float(np.median(ratio))
+    if not math.isfinite(median_ratio) or median_ratio <= 0:
+        return None
+    if median_ratio < 1.0:
+        ratio = 1.0 / ratio
+        median_ratio = 1.0 / median_ratio
+    harmonic = min(_HARMONIC_RATIOS, key=lambda value: abs(value - median_ratio))
+    deviation = np.abs(ratio - harmonic) / harmonic
+    return bool(np.quantile(deviation, 0.9) < _QUALITY_HARMONIC_TOLERANCE)
+
+
+def _group_quality_evidence(group, settings):
+    """Return deterministic, report-only evidence for one exported group.
+
+    The group is a set of measured ridges, not an aircraft or an independently
+    confirmed flyover. All values are heuristics; none changes grouping,
+    detection, search, scoring or ranking.
+
+    - ``ridge_count``: number of exported ridges.
+    - ``shared_observation_fraction``: fraction of group time bins containing
+      measured samples from at least two ridges, divided by bins containing a
+      measured sample from any ridge. Bins are 0.5 s wide and are populated only
+      by actual ridge samples, not interpolation.
+    - ``harmonic_support``: fraction of comparable ridge pairs whose shared
+      measured-overlap median frequency ratio matches a rational ratio of 1.2
+      or more within the baseline harmonic tolerance. Pairs with fewer than
+      five shared measured samples are not comparable.
+    - ``time_overlap_fraction``: fraction of the group's full time span that
+      contains a measured ridge sample in any ridge.
+    - ``frequency_span_ratio``: highest per-ridge median frequency divided by
+      the lowest; 1.0 for an empty or single-ridge group.
+    - ``flagged_ridges``: event IDs recommended for manual review because at
+      least one heuristic is extreme: support below 0.75, continuity below 0.6,
+      plateau fraction above 0.6, at least two direction reversals, or a maximum
+      jump above ``max(10 Hz, 5% of the ridge median frequency)``. This is a
+      review priority, not a reject.
+    - ``plausibility_score``: ``0.30 * mean(0.5 * continuity + 0.5 * shape) +
+      0.20 * harmonic_support + 0.20 * shared_observation_fraction + 0.15 *
+      time_overlap_fraction + 0.15 * unflagged fraction``, clipped to [0, 1]. It
+      is not a probability or a physical validation.
+    """
+    events = list(group)
+    empty = {"ridge_count": 0, "shared_observation_fraction": 0.0,
+             "harmonic_support": 0.0, "time_overlap_fraction": 0.0,
+             "frequency_span_ratio": 1.0, "flagged_ridges": [],
+             "plausibility_score": 0.0}
+    if not events:
+        return empty
+
+    qualities = [_event_quality_evidence(event, settings) for event in events]
+    bins = _group_time_bins(events)
+    if bins is None or not np.any(bins):
+        shared_observation_fraction = 0.0
+        time_overlap_fraction = 0.0
+    else:
+        observed = int(np.count_nonzero(bins))
+        shared_observation_fraction = (float(np.count_nonzero(bins >= 2) / observed)
+                                       if observed else 0.0)
+        time_overlap_fraction = float(observed / len(bins))
+
+    paths = [_ridge_array(event) for event in events]
+    measured = [path for path in paths if len(path)]
+    comparable = supported = 0
+    for index, first in enumerate(measured):
+        for second in measured[index + 1:]:
+            judgement = _harmonic_pair_support(first, second)
+            if judgement is None:
+                continue
+            comparable += 1
+            supported += int(judgement)
+    harmonic_support = supported / comparable if comparable else 0.0
+
+    medians = [value for value in (_quality_median_frequency(path) for path in measured)
+               if value > 0]
+    frequency_span_ratio = (max(medians) / min(medians)) if len(medians) > 1 else 1.0
+
+    flagged = []
+    continuity_values, shape_values = [], []
+    for event, quality, path in zip(events, qualities, paths):
+        median_hz = _quality_median_frequency(path)
+        jump_limit_hz = max(10.0, 0.05 * median_hz)
+        continuity = float(np.clip(
+            _quality_float(quality, "continuity_score", 0.0), 0.0, 1.0))
+        shape = float(np.clip(_quality_float(quality, "shape_score", 0.0), 0.0, 1.0))
+        continuity_values.append(continuity)
+        shape_values.append(shape)
+        if (_quality_float(quality, "support_fraction", 1.0) < _QUALITY_FLAG_SUPPORT
+                or continuity < _QUALITY_FLAG_CONTINUITY
+                or _quality_float(quality, "plateau_fraction", 0.0) > _QUALITY_FLAG_PLATEAU
+                or int(_quality_float(quality, "direction_reversals", 0.0)) >= _QUALITY_FLAG_REVERSALS
+                or _quality_float(quality, "max_frequency_jump_hz", 0.0) > jump_limit_hz):
+            flagged.append(str(event["event_id"]))
+    flagged.sort()
+
+    ridge_count = len(events)
+    ridge_quality = float(np.mean([0.5 * continuity + 0.5 * shape
+                                   for continuity, shape in zip(continuity_values, shape_values)]))
+    clean_fraction = 1.0 - len(flagged) / ridge_count
+    plausibility_score = float(np.clip(
+        0.30 * ridge_quality + 0.20 * harmonic_support
+        + 0.20 * shared_observation_fraction + 0.15 * time_overlap_fraction
+        + 0.15 * clean_fraction, 0.0, 1.0))
+    return {"ridge_count": ridge_count,
+            "shared_observation_fraction": shared_observation_fraction,
+            "harmonic_support": harmonic_support,
+            "time_overlap_fraction": time_overlap_fraction,
+            "frequency_span_ratio": float(frequency_span_ratio),
+            "flagged_ridges": flagged, "plausibility_score": plausibility_score}
+
+
+def _group_proposal_metadata(group_metadata, group_id):
+    """Select JSON-safe proposal descriptions for one exported group."""
+    proposal = group_metadata.get(group_id) if isinstance(group_metadata, dict) else None
+    if not isinstance(proposal, dict):
+        return {}
+    return {name: proposal[name] for name in ("grouping_basis", "physical_source_multiplicity")
+            if isinstance(proposal.get(name), str) and proposal[name]}
+
+
 def _discover_baseline_events(recording, *, output_dir=None, settings=None, plot_summary=True, plot_event_details=False):
     """Return shared DetectedEvent dictionaries from a disk-backed recording.
 
@@ -334,6 +625,7 @@ def _discover_baseline_events(recording, *, output_dir=None, settings=None, plot
                              "fragment_count": float(1 + np.sum(np.diff(t) > settings.max_gap_s)),
                              "max_observed_gap_s": float(np.max(np.diff(t))),
                              "frequency_drop_hz": float(np.median(f[:max(3, len(f) // 6)]) - np.median(f[-max(3, len(f) // 6):]))}}
+            event = _event_with_quality_evidence(event, settings)
             events.append(validate_event(event))
             event_groups.append(group)
     if output:
@@ -393,6 +685,7 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
                 event["harmonic_group_id"] = proposal["event_id"]
                 frequencies = [point["frequency_hz"] for point in event["ridge"]]
                 event["band_hz"] = [min(event["band_hz"][0], min(frequencies)), max(event["band_hz"][1], max(frequencies))]
+                event = _event_with_quality_evidence(event, settings)
                 events.append(validate_event(event))
                 group.append(np.array([[p["time_s"], p["frequency_hz"], p["weight"]] for p in event["ridge"]]))
             groups.append(group)
@@ -408,7 +701,9 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
             if plot_summary:
                 _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
             _write_event_media(auxiliary, events, output, settings,
-                               plot_event_details=plot_event_details, event_audio=event_audio)
+                               plot_event_details=plot_event_details, event_audio=event_audio,
+                               group_metadata={proposal["event_id"]: proposal
+                                               for proposal in result["events"]})
         return events
 
     if output_dir is not None:
@@ -561,9 +856,15 @@ def _plot_group_curves(recording, group_id, events, path, settings):
             "sample_rate_hz": recording.metadata["sample_rate_hz"]}
 
 
-def _write_event_media(recording, events, output, settings, *, plot_event_details, event_audio):
-    """Write per-event plot, ridge and audio evidence without failing discovery."""
-    media = {"schema_version": 1, "version": 6,
+def _write_event_media(recording, events, output, settings, *, plot_event_details, event_audio,
+                       group_metadata=None):
+    """Write per-event plot, ridge and audio evidence without failing discovery.
+
+    ``group_metadata`` maps a group ID to its advanced proposal. When supplied,
+    ``grouping_basis`` and ``physical_source_multiplicity`` are copied for
+    inspectability; they do not affect grouping or scoring.
+    """
+    media = {"schema_version": 1, "version": 7,
              "clip": {"padding_s": _EVENT_AUDIO_PADDING_S, "max_duration_s": _EVENT_AUDIO_MAX_S},
              "scope": "illustrative excerpts from the preserved recording; band-limited audio is not used for detection or scoring",
              "events": {}, "groups": {}}
@@ -602,20 +903,22 @@ def _write_event_media(recording, events, output, settings, *, plot_event_detail
         if errors:
             entry["errors"] = errors
         media["events"][event_id] = entry
-    if plot_event_details:
-        groups = {}
-        for event in events:
-            group_id = event.get("harmonic_group_id", event["event_id"])
-            groups.setdefault(group_id, []).append(event)
-        for group_id, group in groups.items():
-            entry = {"ridges": len(group)}
+    groups = {}
+    for event in events:
+        group_id = event.get("harmonic_group_id", event["event_id"])
+        groups.setdefault(group_id, []).append(event)
+    for group_id, group in groups.items():
+        entry = {"ridges": len(group),
+                 "quality": _group_quality_evidence(group, settings)}
+        entry.update(_group_proposal_metadata(group_metadata, group_id))
+        if plot_event_details:
             try:
                 path = output / _group_plot_name(group_id)
                 entry["plot"] = _plot_group_curves(recording, group_id, group, path, settings)
                 entry["image"] = path.name
             except Exception as exc:  # A diagnostic render must not fail analysis.
                 entry["errors"] = [f"group_image: {type(exc).__name__}: {exc}"]
-            media["groups"][group_id] = entry
+        media["groups"][group_id] = entry
     try:
         (output / "event-media.json").write_text(
             json.dumps(media, indent=2, allow_nan=False) + "\n")

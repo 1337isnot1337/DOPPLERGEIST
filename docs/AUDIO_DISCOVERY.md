@@ -12,6 +12,8 @@ Per-event plots use the event's recorded detector `window_s` and `hop_s` when pr
 
 Measured ridge lines are broken at gaps above `max(0.5 s, min(1.5 s, 2 × detector hop))`; the browser also flags these gaps and non-monotonic direction. A break means the points after it are a separate measured fragment, not a continuation of the same curve. The flag is a review aid, not a detector rejection: non-monotonic tones can come from maneuvering aircraft or changing source frequencies.
 
+Every exported event carries report-only quality fields: `max_gap_s`, `fragment_count`, `max_frequency_jump_hz`, `direction_reversals`, `plateau_fraction`, `continuity_score` and `shape_score`. The scores are bounded [0, 1] heuristics, not probabilities, and do not alter detection, grouping, search or ranking. `event-media.json` version 7 also records `groups[group_id].quality` with `ridge_count`, measured `shared_observation_fraction`, rational-ratio `harmonic_support`, `time_overlap_fraction`, `frequency_span_ratio`, review-priority `flagged_ridges` and `plausibility_score`. These describe measured ridges only; they do not establish aircraft identity or physical source multiplicity.
+
 Discovery uses fixed settings. A track is acoustic evidence, not proof that the source is an aircraft or that the pitch change was caused by physical motion. Missed, fragmented, merged and spurious proposals remain possible. Runtime, memory and disk use depend on recording length and content. Historical results from earlier discovery versions do not establish this detector's general performance or location accuracy.
 
 [Earlier discovery documentation and historical results](archive/AUDIO_DISCOVERY_LEGACY.md) are preserved separately.
