@@ -99,6 +99,12 @@ CSV_SUFFIX_FIELDS = (
     "group_plot_frequency_low_hz",
     "group_plot_frequency_high_hz",
     "group_plot_scale",
+    "group_shared_observation_fraction",
+    "group_harmonic_support",
+    "group_time_overlap_fraction",
+    "group_frequency_span_ratio",
+    "group_flagged_ridges",
+    "group_plausibility_score",
     "group_source_identity",
     "group_physical_source_multiplicity",
     "group_grouping_basis",
@@ -295,6 +301,7 @@ def _group_evidence(
             "image": image,
             "image_exists": exists,
             "plot": media_entry.get("plot"),
+            "quality": media_entry.get("quality"),
         }
     return {"proposal": proposal, "media": media}
 
@@ -631,6 +638,8 @@ def _csv_rows(events: list[dict[str, Any]], quality_names: list[str]) -> list[di
         group = event["group_evidence"]
         proposal = group.get("proposal") if group else None
         group_media = group.get("media") if group else None
+        group_quality = group_media.get("quality") if group_media else None
+        group_quality = group_quality if isinstance(group_quality, dict) else {}
         plot = group_media.get("plot") if group_media else None
         plot = plot if isinstance(plot, dict) else {}
         frequencies = plot.get("frequency_hz")
@@ -684,6 +693,12 @@ def _csv_rows(events: list[dict[str, Any]], quality_names: list[str]) -> list[di
             "group_plot_frequency_low_hz": frequencies[0],
             "group_plot_frequency_high_hz": frequencies[1],
             "group_plot_scale": plot.get("scale"),
+            "group_shared_observation_fraction": group_quality.get("shared_observation_fraction"),
+            "group_harmonic_support": group_quality.get("harmonic_support"),
+            "group_time_overlap_fraction": group_quality.get("time_overlap_fraction"),
+            "group_frequency_span_ratio": group_quality.get("frequency_span_ratio"),
+            "group_flagged_ridges": group_quality.get("flagged_ridges"),
+            "group_plausibility_score": group_quality.get("plausibility_score"),
             "group_source_identity": proposal.get("source_identity") if proposal else None,
             "group_physical_source_multiplicity": (
                 proposal.get("physical_source_multiplicity") if proposal else None),

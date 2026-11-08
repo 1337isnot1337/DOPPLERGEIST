@@ -106,6 +106,12 @@ def write_job(root):
                 "image": "group-g1.png",
                 "plot": {"start_s": 0.0, "end_s": 29.0, "frequency_hz": [80.0, 220.0],
                          "scale": "linear"},
+                "quality": {"shared_observation_fraction": 0.5,
+                            "harmonic_support": 1.0,
+                            "time_overlap_fraction": 0.75,
+                            "frequency_span_ratio": 2.75,
+                            "flagged_ridges": 1,
+                            "plausibility_score": 0.6},
             },
         },
     }))
@@ -233,7 +239,8 @@ def test_csv_shape_and_flat_values(tmp_path):
     assert len(rows) == 4
     for name in ("event_id", "harmonic_group_id", "start_s", "end_s", "band_low_hz",
                  "band_high_hz", "quality_hop_s", "gap_flag", "shape_flag",
-                 "flagged", "review_label", "image_path", "group_raw_event_ids"):
+                 "flagged", "review_label", "image_path", "group_raw_event_ids",
+                 "group_shared_observation_fraction", "group_plausibility_score"):
         assert name in fields
     gap = rows["e-gap"]
     assert gap["gap_flag"] == "true"
@@ -247,6 +254,12 @@ def test_csv_shape_and_flat_values(tmp_path):
     assert gap["image_exists"] == "false"
     assert gap["group_proposal_present"] == "true"
     assert gap["group_raw_event_ids"] == "e-gap;e-clean"
+    assert gap["group_shared_observation_fraction"] == "0.5"
+    assert gap["group_harmonic_support"] == "1.0"
+    assert gap["group_time_overlap_fraction"] == "0.75"
+    assert gap["group_frequency_span_ratio"] == "2.75"
+    assert gap["group_flagged_ridges"] == "1"
+    assert gap["group_plausibility_score"] == "0.6"
     assert rows["e-nonmono"]["shape_flag"] == "true"
     assert rows["e-nonmono"]["review_label"] == "false_positive"
     assert rows["e-short"]["review_label"] == "unreviewed"
