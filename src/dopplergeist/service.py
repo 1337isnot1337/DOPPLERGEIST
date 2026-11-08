@@ -131,6 +131,20 @@ class Handler(BaseHTTPRequestHandler):
                                                 body.get("note")))
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
                 return self._reply(manager.reanalyze(job_id), 202)
+            if (self.command == "POST" and len(parts) == 6
+                    and parts[3] == "events" and parts[5] == "audio"):
+                from .event_audio import generate_event_audio
+                body = {}
+                if int(self.headers.get("Content-Length", "0") or 0):
+                    body = self._json_body()
+                if body.keys() - {"overwrite"}:
+                    raise ValueError("Audio body accepts only overwrite")
+                overwrite = body.get("overwrite", False)
+                if type(overwrite) is not bool:
+                    raise ValueError("overwrite must be true or false")
+                entry = generate_event_audio(manager.directory(job_id), parts[4],
+                                             overwrite=overwrite)
+                return self._reply({"audio": entry})
             if self.command == "GET" and parts[3:] == ["guidance"]:
                 from .guidance import explain_job
                 return self._reply(explain_job(manager.directory(job_id)))
@@ -150,7 +164,9 @@ class Handler(BaseHTTPRequestHandler):
                             and not path.name.endswith(".tmp")
                             and (current.get("status") in TERMINAL
                                  or relative.parts[0] not in _SENSITIVE_LOCATION_OUTPUTS)):
-                        artifacts.append({"path": relative.as_posix(), "bytes": path.stat().st_size})
+                        info = path.stat()
+                        artifacts.append({"path": relative.as_posix(), "bytes": info.st_size,
+                                          "mtime_ns": info.st_mtime_ns})
                 return self._reply({"artifacts": artifacts})
             if self.command == "GET" and len(parts) > 4 and parts[3] == "artifacts":
                 current = manager.get(job_id)
@@ -202,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply({"error": str(exc)}, 400)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except OSError as exc:
+            self._reply({"error": str(exc)}, 500)
 
     do_GET = _handle
     do_POST = _handle

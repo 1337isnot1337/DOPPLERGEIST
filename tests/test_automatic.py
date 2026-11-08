@@ -95,8 +95,8 @@ def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path, di
     media = json.loads((directory / "discovery/event-media.json").read_text())
     assert media["version"] == 7
     assert media["events"]
-    assert any("audio" in entry and (directory / "discovery" / entry["audio"]["raw"]).is_file()
-               for entry in media["events"].values())
+    assert all("audio" not in entry for entry in media["events"].values())
+    assert media["groups"]
     assert final["coverage"]["data_status"] == "unavailable"
     from dataclasses import asdict
     from dopplergeist.discovery import DiscoverySettings

@@ -168,7 +168,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
 
         events = [validate_event(event) for event in discover_events(
             recording, output_dir=output / "discovery", settings=discovery_settings,
-            plot_event_details=True, event_audio=True,
+            plot_event_details=True, event_audio=False,
             progress_callback=_throttled(report_discovery_progress))]
     state["recording"] = recording.metadata
     provenance["discovered_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})

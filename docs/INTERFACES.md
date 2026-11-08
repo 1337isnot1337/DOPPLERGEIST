@@ -191,8 +191,10 @@ assessment is available.
 `artifacts` maps names to paths relative to that job's output directory, without
 absolute paths or `..` traversal. Suggested names are `report`, `provenance`, and
 event-specific plots/arrays. Automatic discovery writes per-event spectrogram
-crops, bounded raw and band-limited audio excerpts, ridge CSVs and
-`discovery/event-media.json`. The index carries a media `version` and, when a plot
+crops, ridge CSVs and `discovery/event-media.json`; raw and band-limited audio
+excerpts are generated on demand from `discovery/intake_high`. The artifact-list
+response includes `mtime_ns` for cache-busted media URLs. The index carries a
+media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
 `columns` and sample rate so the image resolution and line breaks are inspectable.
 Its `groups` map carries one entry per harmonic group with ridge count and
@@ -217,6 +219,12 @@ envelope; it does not extend or rewrite `JobResult`. Recommendations include
 artifact-relative evidence pointers and an explicit unmeasured-benefit label.
 See [evidence-based next steps](INCONCLUSIVE_GUIDANCE.md) for the representation,
 replay commands and unresolved verification requirements.
+
+The local service also exposes `POST /api/jobs/JOB_ID/events/EVENT_ID/audio`
+(optional `{"overwrite": false}`) to render listening excerpts on demand from the
+preserved high-rate recording, and `GET /api/jobs/JOB_ID/review-export?format=json|csv`
+to export review labels with event/group metadata. Neither changes the saved
+result, scores or decision.
 
 ## Compatibility and ownership
 

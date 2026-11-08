@@ -154,18 +154,20 @@ An inconclusive result may retain candidate hypotheses for inspection.
 Automatic jobs write one media record per discovered ridge in `discovery/`:
 
 - `{event_id}.png`: a spectrogram crop with the measured ridge overlaid;
-- `{event_id}-audio.wav`: a bounded excerpt of the preserved recording, with
-  1.5 s of padding and at most 60 s of audio;
-- `{event_id}-band.wav`: an illustrative band-limited excerpt for listening;
 - `{event_id}.csv`: the measured ridge points;
 - `event-media.json`: an index of the generated media and any per-event render
-  errors, including one compounded group-curve image per harmonic group.
+  errors, including one compounded group-curve image per harmonic group;
+- `{event_id}-audio.wav` and `{event_id}-band.wav`: bounded listening excerpts,
+  generated **on demand** from the preserved high-rate recording.
 
-The raw excerpt is the primary listening evidence. The band-limited excerpt is
-not used for detection, scoring or acceptance. A media-rendering failure is
-recorded in `event-media.json` and does not fail the analysis. Jobs analyzed
-before this feature show the measured ridge chart and data, with a note that
-media generation requires a new analysis.
+New analyses no longer write every per-event WAV during discovery. The browser
+shows **Generate audio excerpts** on each event that has none; the clip is
+created from `discovery/intake_high` and added to the media index. Existing jobs
+with clips keep them. The raw excerpt is the primary listening evidence; the
+band-limited excerpt is not used for detection, scoring or acceptance. A
+media-rendering failure is recorded in `event-media.json` and does not fail the
+analysis. Jobs analyzed before this feature show the measured ridge chart and
+data, with a note that media generation requires a new analysis.
 
 The spectrogram crop uses the event's own detector window and hop when the
 discovery producer recorded them, so high-band proposals are not replotted with
@@ -185,6 +187,14 @@ uses a log frequency axis when the group spans more than about 8× in frequency,
 and it breaks each ridge at its measured gaps. Individual cards follow with
 their own spectrogram crops.
 
+The group header exposes the recorded group evidence when present: shared
+observation fraction, rational harmonic support, time overlap, frequency span,
+flagged-ridge count, plausibility score, grouping basis and source-multiplicity
+state. These are report-only heuristics, not probabilities or acceptance gates.
+Groups can be sorted by time, most flagged, plausibility or ridge count; the
+choice is stored in the browser. A warning appears for very wide or weakly
+shared groups, but it never hides the group automatically.
+
 Cards also flag measured-ridge discontinuities (gaps greater than the detector
 hop, capped to 0.5–1.5 s) and non-monotonic direction. The line is broken at
 those gaps, and a **Hide flagged shapes** filter is available. These are review
@@ -199,6 +209,18 @@ optional note. Labels are stored in `event-reviews.json` in the job directory.
 They are annotations: they never change that job's scores, candidates, status,
 coverage or displayed location. The labels are downloadable with the other job
 artifacts.
+
+Group actions can mark only flagged curves false positive, mark all unreviewed
+curves false positive after confirmation, or clear the group’s labels. The
+**Download review summary** link exports JSON or CSV with event/group metadata,
+quality fields, shape flags, labels and media paths. Keyboard review uses
+`j`/`k` or the arrow keys to move between visible cards, `f`/`c`/`u` to set
+false-positive, confirmed or unreviewed, and `?` for help.
+
+When a job is a user-assisted re-analysis, the UI shows an **Excluded by review**
+panel built from the source job: excluded event IDs, times, bands, group IDs,
+labels and notes, plus a link back to the source job. The panel is unavailable
+if the source job cannot be read, and the current job’s result is unchanged.
 
 **Re-analyze without N false positives** starts a new job from the preserved
 original upload. The new request records `excluded_event_ids` and
@@ -218,16 +240,23 @@ result, and must not be presented as independent automatic validation.
 - `GET /api/jobs/{id}`: the current shared `JobResult`.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
 - `POST /api/jobs/{id}/resume`: explicitly continue a stopped job with a valid completed audio checkpoint.
-- `GET /api/jobs/{id}/artifacts`: relative file paths and byte counts.
+- `GET /api/jobs/{id}/artifacts`: relative file paths, byte counts and
+  `mtime_ns` values used for cache-busted media URLs.
 - `GET /api/jobs/{id}/artifacts/{path}`: download one artifact. Private operator
   configuration is excluded. Paths cannot escape the job directory. PNG, SVG,
   WAV, MP3, FLAC, M4A and OGG artifacts are served inline; other files download.
+- `POST /api/jobs/{id}/events/{event_id}/audio`: generate that event’s raw and
+  band-limited WAVs from `discovery/intake_high`. Optional JSON body
+  `{"overwrite": false}`. Returns `{"audio": {...}}`; updates the media index.
+  Returns an explicit error if the preserved high-rate recording is unavailable.
 - `GET /api/jobs/{id}/reviews`: saved `confirmed` / `false_positive` labels and
   optional notes for this job.
 - `POST /api/jobs/{id}/reviews`: JSON body
   `{"label":"confirmed|false_positive|unreviewed","event_ids":["..."],"note":"optional"}`.
   The label applies to every listed event. Unknown event IDs or labels are
   rejected. This changes annotations only, never the result file.
+- `GET /api/jobs/{id}/review-export?format=json|csv`: read-only review summary
+  with event/group metadata, labels, quality, flags and media paths.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.

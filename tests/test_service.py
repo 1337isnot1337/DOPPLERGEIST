@@ -7,6 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 
+import numpy as np
 import pytest
 
 from dopplergeist.jobs import JobManager, read_json, result
@@ -207,6 +208,51 @@ def post_json(url, value):
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request_url, timeout=5) as response:
         return response.status, json.loads(response.read())
+
+
+def add_high_rate_recording(directory, duration_s=10.0, sample_rate_hz=24000):
+    target = directory / "discovery" / "intake_high"
+    target.mkdir(parents=True)
+    times = np.arange(int(duration_s * sample_rate_hz)) / sample_rate_hz
+    (0.1 * np.sin(2 * np.pi * 150 * times)).astype("<f4").tofile(
+        target / "recording.f32")
+    (target / "recording.json").write_text(json.dumps({
+        "source_sha256": "0" * 64, "duration_s": duration_s,
+        "sample_rate_hz": sample_rate_hz, "channels": 1, "source_format": "wav",
+    }))
+    (directory / "discovery" / "event-0001.png").write_bytes(b"fake image")
+    (directory / "discovery" / "event-media.json").write_text(json.dumps({
+        "schema_version": 1, "version": 7, "events": {
+            "event-0001": {"image": "event-0001.png"},
+        }, "groups": {},
+    }))
+
+
+def test_on_demand_audio_route_preserves_media_and_adds_artifact_mtime(tmp_path, monkeypatch):
+    with running_server(tmp_path, monkeypatch) as (manager, url):
+        directory, before = job_with_events(manager)
+        add_high_rate_recording(directory)
+        status, payload = post_json(
+            url + f"/api/jobs/{directory.name}/events/event-0001/audio", {})
+        assert status == 200
+        audio = payload["audio"]
+        assert (directory / "discovery" / audio["raw"]).is_file()
+        assert (directory / "discovery" / audio["band_limited"]).is_file()
+        media = read_json(directory / "discovery" / "event-media.json")
+        assert media["version"] == 7
+        assert media["events"]["event-0001"]["image"] == "event-0001.png"
+        assert media["events"]["event-0001"]["audio"] == audio
+        assert read_json(directory / "result.json") == before
+
+        items = request(url + f"/api/jobs/{directory.name}/artifacts")[1]["artifacts"]
+        assert all("mtime_ns" in item for item in items)
+
+        status, second = post_json(
+            url + f"/api/jobs/{directory.name}/events/event-0001/audio", {})
+        assert status == 200 and second["audio"] == audio
+        with pytest.raises(urllib.error.HTTPError) as error:
+            post_json(url + f"/api/jobs/{directory.name}/events/event-9999/audio", {})
+        assert error.value.code == 400
 
 
 def test_review_labels_are_separate_from_result_and_start_user_assisted_reanalysis(tmp_path, monkeypatch):

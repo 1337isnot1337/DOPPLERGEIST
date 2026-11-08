@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const terminal = new Set(['needs_input', 'succeeded', 'inconclusive', 'failed', 'cancelled']);
 let activeJob = null, renderedJob = null, timer = null, maxBytes = 100 * 1024 * 1024;
-let artifactJob = null, artifactPaths = new Set(), mediaJob = null, mediaIndex = null;
+let artifactJob = null, artifactPaths = new Set(), artifactMeta = new Map(), mediaJob = null, mediaIndex = null;
 let reviews = {schema_version: 1, labels: {}}, evidenceKey = '';
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
@@ -22,12 +22,17 @@ const REVIEW_LABELS = {confirmed: 'Confirmed curve', false_positive: 'False posi
 const reviewLabel = event => reviews.labels?.[event.event_id]?.label || 'unreviewed';
 const reviewNote = event => reviews.labels?.[event.event_id]?.note || '';
 function resetEvidence() {
-  artifactJob = null; artifactPaths = new Set(); mediaJob = null; mediaIndex = null;
+  artifactJob = null; artifactPaths = new Set(); artifactMeta = new Map();
+  mediaJob = null; mediaIndex = null;
   reviews = {schema_version: 1, labels: {}}; evidenceKey = '';
   collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
 function hasArtifact(id, path) {
   return artifactJob === id && artifactPaths.has(path);
+}
+function artifactVersion(id, path) {
+  if (artifactJob !== id) return null;
+  return artifactMeta.get(path)?.mtime_ns ?? null;
 }
 function openLightbox(src, alt) {
   const dialog = $('lightbox'), image = $('lightbox-image');
@@ -145,6 +150,7 @@ function renderRecent() {
 }
 function renderArtifacts(id, items, status) {
   artifactJob = id; artifactPaths = new Set(items.map(item => item.path));
+  artifactMeta = new Map(items.map(item => [item.path, item]));
   $('resume').hidden = !['cancelled', 'failed', 'inconclusive'].includes(status)
     || !artifactPaths.has('resume.json');
   $('artifacts').replaceChildren(); $('diagnostics').replaceChildren();
@@ -892,7 +898,10 @@ function eventCard(value, event) {
   if (chart) card.append(chart);
   const media = mediaJob === value.job_id ? mediaIndex?.events?.[id] || null : null;
   const mediaVersion = mediaJob === value.job_id ? mediaIndex?.version : null;
-  const mediaUrl = path => `${artifactUrl(value.job_id, path)}${mediaVersion ? `?v=${encodeURIComponent(mediaVersion)}` : ''}`;
+  const mediaUrl = path => {
+    const version = artifactVersion(value.job_id, path) ?? mediaVersion;
+    return `${artifactUrl(value.job_id, path)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+  };
   const imagePath = media?.image ? `discovery/${media.image}` : `discovery/${id}.png`;
   if (hasArtifact(value.job_id, imagePath)) {
     const figure = node('figure', undefined, 'event-figure');
@@ -945,6 +954,27 @@ function eventCard(value, event) {
       box.append(band);
     }
     card.append(box);
+  } else {
+    const box = node('div', undefined, 'event-audio');
+    box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
+    const button = node('button', 'Generate audio excerpts', 'secondary');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      const previous = button.textContent;
+      button.disabled = true; button.textContent = 'Generating…';
+      try {
+        await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/audio`, {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+        });
+        mediaJob = null;
+        await refreshEvidence(value.job_id, renderedJob, true);
+      } catch (error) {
+        $('connection').textContent = `Could not generate audio for ${id}: ${error.message}`;
+        button.disabled = false; button.textContent = previous;
+      }
+    });
+    box.append(button);
+    card.append(box);
   }
   const csvPath = media?.ridge_csv ? `discovery/${media.ridge_csv}` : `discovery/${id}.csv`;
   if (hasArtifact(value.job_id, csvPath)) {
@@ -980,7 +1010,7 @@ function renderEvents(value, force = false) {
   if (!value) return;
   const activeCard = focusedEventCard();
   const activeEventId = activeCard?.dataset.eventId;
-  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
+  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${mediaIndex?.version ?? ''}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
   if (!force && signature === eventsSignature) return;
   eventsSignature = signature;
   const container = $('events');
@@ -1109,7 +1139,8 @@ function renderEvents(value, force = false) {
       const groupMedia = groupMediaFor(groupId, value.job_id);
       const groupImagePath = groupMedia?.image ? `discovery/${groupMedia.image}` : null;
       if (groupImagePath && hasArtifact(value.job_id, groupImagePath)) {
-        const version = mediaJob === value.job_id ? mediaIndex?.version : null;
+        const version = artifactVersion(value.job_id, groupImagePath)
+          ?? (mediaJob === value.job_id ? mediaIndex?.version : null);
         const source = `${artifactUrl(value.job_id, groupImagePath)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
         const figure = node('figure', undefined, 'group-figure');
         const link = node('a');
