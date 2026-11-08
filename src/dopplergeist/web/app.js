@@ -6,8 +6,16 @@ let artifactJob = null, artifactPaths = new Set(), mediaJob = null, mediaIndex =
 let reviews = {schema_version: 1, labels: {}}, evidenceKey = '';
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
+let groupSort = 'time', sourceReview = null, keyboardHelpVisible = false;
 try { hideFalsePositives = localStorage.getItem('dopplergeist-hide-false') === '1'; } catch (_) { /* optional */ }
 try { hideFlaggedShapes = localStorage.getItem('dopplergeist-hide-flagged') === '1'; } catch (_) { /* optional */ }
+try {
+  const savedSort = localStorage.getItem('dopplergeist-group-sort');
+  if (['time', 'flagged', 'plausibility', 'ridges'].includes(savedSort)) groupSort = savedSort;
+} catch (_) { /* optional */ }
+const GROUP_SORTS = {time: 'Time', flagged: 'Most flagged', plausibility: 'Plausibility', ridges: 'Most ridges'};
+const LOW_SHARED_OBSERVATION_FRACTION = 0.25;
+const BROAD_FREQUENCY_SPAN_RATIO = 8;
 const node = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
 const artifactUrl = (id, path) => `/api/jobs/${id}/artifacts/${path.split('/').map(encodeURIComponent).join('/')}`;
 const REVIEW_LABELS = {confirmed: 'Confirmed curve', false_positive: 'False positive', unreviewed: 'Unreviewed'};
@@ -16,7 +24,7 @@ const reviewNote = event => reviews.labels?.[event.event_id]?.note || '';
 function resetEvidence() {
   artifactJob = null; artifactPaths = new Set(); mediaJob = null; mediaIndex = null;
   reviews = {schema_version: 1, labels: {}}; evidenceKey = '';
-  collapsedGroups = new Set(); groupsInitializedForJob = null;
+  collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
 function hasArtifact(id, path) {
   return artifactJob === id && artifactPaths.has(path);
@@ -306,6 +314,7 @@ function render(value) {
   } else {
     assist.textContent = ''; assist.hidden = true;
   }
+  void loadSourceReview(value);
   renderEvents(value);
 }
 const svgNode = (tag, attributes = {}) => {
@@ -347,7 +356,7 @@ function ridgeGapInfo(event) {
 function ridgeShape(event) {
   const ridge = event.ridge || [];
   const gaps = ridgeGapInfo(event);
-  if (ridge.length < 8) return {warning: '', reversals: 0, gaps};
+  if (ridge.length < 8) return {warning: gaps.count ? 'gap' : '', reversals: 0, gaps};
   const frequencies = ridge.map(point => point.frequency_hz);
   const smoothed = frequencies.map((_, index) => medianValue(
     frequencies.slice(Math.max(0, index - 2), Math.min(frequencies.length, index + 3))));
@@ -374,6 +383,126 @@ function eventGroups(value) {
     groups.get(key).push(event);
   }
   return groups;
+}
+
+function groupMediaFor(groupId, jobId) {
+  return mediaJob === jobId ? mediaIndex?.groups?.[groupId] || null : null;
+}
+
+function groupQualityFor(groupId, jobId) {
+  const quality = groupMediaFor(groupId, jobId)?.quality;
+  return quality && typeof quality === 'object' ? quality : {};
+}
+
+function formatFraction(value) {
+  if (!Number.isFinite(value)) return String(value);
+  return `${Number((value * 100).toPrecision(4))}%`;
+}
+
+function groupEvidenceWarnings(quality) {
+  const warnings = [];
+  if (Number.isFinite(quality?.frequency_span_ratio)
+      && quality.frequency_span_ratio > BROAD_FREQUENCY_SPAN_RATIO) {
+    warnings.push({
+      label: 'Broad frequency span',
+      note: `Frequency span ratio ${formatQuality(quality.frequency_span_ratio)} exceeds ${BROAD_FREQUENCY_SPAN_RATIO}; the group may combine unrelated ridge components.`,
+    });
+  }
+  if (Number.isFinite(quality?.shared_observation_fraction)
+      && quality.shared_observation_fraction < LOW_SHARED_OBSERVATION_FRACTION) {
+    warnings.push({
+      label: 'Low shared observations',
+      note: `Shared observation fraction ${formatFraction(quality.shared_observation_fraction)} is below ${formatFraction(LOW_SHARED_OBSERVATION_FRACTION)}; harmonic grouping support is weak.`,
+    });
+  }
+  return warnings;
+}
+
+function groupEvidenceDetails(groupId, jobId) {
+  const media = groupMediaFor(groupId, jobId);
+  const quality = groupQualityFor(groupId, jobId);
+  const warnings = groupEvidenceWarnings(quality);
+  const details = node('details', undefined, 'group-evidence');
+  details.append(node('summary', 'Group evidence'));
+  const rows = [];
+  if (Number.isFinite(quality.shared_observation_fraction)) {
+    rows.push(['Shared observation fraction', formatFraction(quality.shared_observation_fraction)]);
+  }
+  if (quality.harmonic_support !== undefined) {
+    rows.push(['Harmonic support', formatQuality(quality.harmonic_support)]);
+  }
+  if (Number.isFinite(quality.time_overlap_fraction)) {
+    rows.push(['Time overlap fraction', formatFraction(quality.time_overlap_fraction)]);
+  }
+  if (Number.isFinite(quality.frequency_span_ratio)) {
+    rows.push(['Frequency span ratio', formatQuality(quality.frequency_span_ratio)]);
+  }
+  if (quality.flagged_ridges !== undefined) {
+    rows.push(['Flagged ridges', formatQuality(quality.flagged_ridges)]);
+  }
+  if (Number.isFinite(quality.plausibility_score)) {
+    rows.push(['Plausibility score', formatQuality(quality.plausibility_score)]);
+  }
+  if (media && typeof media.grouping_basis === 'string' && media.grouping_basis.trim()) {
+    rows.push(['Grouping basis', media.grouping_basis]);
+  }
+  if (media && typeof media.physical_source_multiplicity === 'string'
+      && media.physical_source_multiplicity.trim()) {
+    rows.push(['Physical source multiplicity', media.physical_source_multiplicity]);
+  }
+  if (rows.length) {
+    const list = node('ul');
+    for (const [label, value] of rows) {
+      list.append(node('li', `${label}: ${value}`));
+    }
+    details.append(list);
+  } else {
+    details.append(node('p', 'No group quality fields were recorded for this group.', 'help'));
+  }
+  for (const warning of warnings) {
+    details.append(node('p', warning.note, 'help shape-warning'));
+  }
+  return details;
+}
+
+function groupStartTime(group) {
+  let start = Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.start_s)) start = Math.min(start, event.start_s);
+  }
+  return start;
+}
+
+function groupFlaggedCount(group, quality) {
+  if (Number.isFinite(quality?.flagged_ridges)) return quality.flagged_ridges;
+  return group.filter(event => ridgeShape(event).warning).length;
+}
+
+function orderedGroups(groups, jobId) {
+  const entries = [...groups.entries()].map(([groupId, group], order) => ({
+    groupId, group, order, start: groupStartTime(group),
+  }));
+  const byTime = (left, right) => (left.start - right.start) || (left.order - right.order);
+  entries.sort((left, right) => {
+    if (groupSort === 'flagged') {
+      const difference = groupFlaggedCount(right.group, groupQualityFor(right.groupId, jobId))
+        - groupFlaggedCount(left.group, groupQualityFor(left.groupId, jobId));
+      return difference || byTime(left, right);
+    }
+    if (groupSort === 'plausibility') {
+      const leftScore = groupQualityFor(left.groupId, jobId).plausibility_score;
+      const rightScore = groupQualityFor(right.groupId, jobId).plausibility_score;
+      const leftKnown = Number.isFinite(leftScore), rightKnown = Number.isFinite(rightScore);
+      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+      if (leftKnown && leftScore !== rightScore) return rightScore - leftScore;
+      return byTime(left, right);
+    }
+    if (groupSort === 'ridges') {
+      return (right.group.length - left.group.length) || byTime(left, right);
+    }
+    return byTime(left, right);
+  });
+  return entries.map(entry => [entry.groupId, entry.group]);
 }
 
 function ridgeChart(event) {
@@ -548,6 +677,182 @@ function groupReviewControl(group, jobId) {
   return select;
 }
 
+function groupBulkControls(group, groupId, jobId) {
+  const controls = node('div', undefined, 'group-bulk');
+  const flagged = group.filter(event => ridgeShape(event).warning && reviewLabel(event) === 'unreviewed');
+  const unreviewed = group.filter(event => reviewLabel(event) === 'unreviewed');
+  const labeled = group.filter(event => reviewLabel(event) !== 'unreviewed');
+  const add = (text, title, enabled, action) => {
+    const button = node('button', text, 'secondary');
+    button.type = 'button';
+    button.disabled = !enabled;
+    button.title = title;
+    button.addEventListener('click', action);
+    controls.append(button);
+  };
+  add(`Mark flagged false positive${flagged.length ? ` (${flagged.length})` : ''}`,
+    flagged.length
+      ? 'Marks flagged, unreviewed curves in this group as false positives. Confirmed curves are not changed.'
+      : 'No flagged, unreviewed curves in this group.',
+    flagged.length > 0,
+    () => submitReview(jobId, flagged.map(event => event.event_id), 'false_positive', ''));
+  add(`Mark all unreviewed false positive${unreviewed.length ? ` (${unreviewed.length})` : ''}`,
+    unreviewed.length
+      ? 'Marks every unreviewed curve in this group as a false positive after confirmation.'
+      : 'No unreviewed curves in this group.',
+    unreviewed.length > 0,
+    () => {
+      if (!confirm(`Mark ${unreviewed.length} unreviewed curve${unreviewed.length === 1 ? '' : 's'} in group ${groupId} as false positive? Existing review notes for these curves will be replaced.`)) return;
+      submitReview(jobId, unreviewed.map(event => event.event_id), 'false_positive', '');
+    });
+  add('Clear group labels',
+    labeled.length
+      ? `Removes review labels and notes from all ${group.length} curves in this group.`
+      : 'No review labels to clear in this group.',
+    labeled.length > 0,
+    () => submitReview(jobId, group.map(event => event.event_id), 'unreviewed', ''));
+  return controls;
+}
+
+async function loadSourceReview(value) {
+  const sourceId = value.review?.source_job_id;
+  if (!sourceId) {
+    sourceReview = null;
+    renderSourceReview(value);
+    return;
+  }
+  if (sourceReview?.jobId === sourceId) {
+    renderSourceReview(value);
+    return;
+  }
+  sourceReview = {jobId: sourceId, state: 'loading'};
+  renderSourceReview(value);
+  try {
+    const [source, labels] = await Promise.all([
+      api(`/api/jobs/${sourceId}`),
+      api(`/api/jobs/${sourceId}/reviews`),
+    ]);
+    if (activeJob !== value.job_id) return;
+    sourceReview = {jobId: sourceId, state: 'ready', result: source, reviews: labels};
+  } catch (error) {
+    if (activeJob !== value.job_id) return;
+    sourceReview = {jobId: sourceId, state: 'unavailable', error: error.message};
+  }
+  if (activeJob === value.job_id) renderSourceReview(value);
+}
+
+function renderSourceReview(value) {
+  const container = $('source-review');
+  if (!container) return;
+  container.replaceChildren();
+  const sourceId = value.review?.source_job_id;
+  if (!sourceId) { container.hidden = true; return; }
+  const excluded = Array.isArray(value.review.excluded_event_ids) ? value.review.excluded_event_ids : [];
+  const details = node('details', undefined, 'source-review');
+  details.append(node('summary', `Excluded by review · ${excluded.length} curve${excluded.length === 1 ? '' : 's'}`));
+  const context = node('p', 'Labels recorded in ', 'help');
+  const link = node('a', `source job ${sourceId.slice(0, 12)}`);
+  link.href = `/?job=${encodeURIComponent(sourceId)}`;
+  context.append(link, document.createTextNode('.'));
+  details.append(context);
+  if (!sourceReview || sourceReview.state === 'loading') {
+    details.append(node('p', 'Reading the source job and its review labels…', 'help'));
+  } else if (sourceReview.state === 'unavailable') {
+    details.append(node('p', `The source job is unavailable (${sourceReview.error}). The excluded event IDs are listed below; their review labels could not be read.`, 'help'));
+  }
+  const sourceEvents = new Map();
+  if (sourceReview?.state === 'ready') {
+    for (const event of sourceReview.result?.events || []) {
+      if (event && typeof event.event_id === 'string') sourceEvents.set(event.event_id, event);
+    }
+    if (!sourceEvents.size) {
+      details.append(node('p', 'The source result has no retained event records.', 'help'));
+    }
+  }
+  const list = node('ul', undefined, 'source-review-list');
+  for (const eventId of excluded) {
+    const sourceEvent = sourceEvents.get(eventId);
+    const label = sourceReview?.state === 'ready'
+      ? REVIEW_LABELS[sourceReview.reviews?.labels?.[eventId]?.label] || 'Unreviewed'
+      : 'Label unavailable';
+    const note = sourceReview?.state === 'ready' ? sourceReview.reviews?.labels?.[eventId]?.note || '' : '';
+    const line = node('li');
+    line.append(node('strong', eventId), document.createTextNode(
+      sourceEvent
+        ? ` · ${formatEventSeconds(sourceEvent.start_s)}–${formatEventSeconds(sourceEvent.end_s)} s · `
+          + `${Math.round(sourceEvent.band_hz[0])}–${Math.round(sourceEvent.band_hz[1])} Hz · `
+          + `${sourceEvent.harmonic_group_id || 'no harmonic group'} · ${label}${note ? ` · “${note}”` : ''}`
+        : ` · ${label}${note ? ` · “${note}”` : ''} · not present in the source result`));
+    list.append(line);
+  }
+  if (excluded.length) details.append(list);
+  container.append(details);
+  container.hidden = false;
+}
+
+function renderedEventCards() {
+  return [...($('events')?.querySelectorAll('.event-card[data-event-id]') || [])];
+}
+
+function focusedEventCard() {
+  const active = document.activeElement;
+  return active instanceof Element ? active.closest('.event-card[data-event-id]') : null;
+}
+
+function moveEventFocus(step) {
+  const cards = renderedEventCards();
+  if (!cards.length) return;
+  const current = focusedEventCard();
+  const index = current ? cards.indexOf(current) : -1;
+  const next = index < 0
+    ? (step > 0 ? 0 : cards.length - 1)
+    : (index + step + cards.length) % cards.length;
+  cards[next].focus();
+}
+
+function setKeyboardHelp(visible) {
+  keyboardHelpVisible = visible;
+  const help = $('keyboard-help');
+  if (help) help.hidden = !visible;
+}
+
+function reviewFocusedEvent(label) {
+  const card = focusedEventCard();
+  if (!card || !activeJob) return;
+  const event = (renderedJob?.events || []).find(item => item.event_id === card.dataset.eventId);
+  if (!event) return;
+  submitReview(activeJob, [event.event_id], label, label === 'unreviewed' ? '' : reviewNote(event));
+}
+
+function editableTarget(target) {
+  return target instanceof Element
+    && Boolean(target.closest('input, select, textarea, [contenteditable="true"]'))
+    || (target instanceof HTMLElement && target.isContentEditable);
+}
+
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (editableTarget(event.target)) return;
+  if ($('lightbox')?.open) return;
+  if (!activeJob) return;
+  if (event.key === 'j' || event.key === 'ArrowDown') {
+    if (!renderedEventCards().length) return;
+    event.preventDefault();
+    moveEventFocus(1);
+  } else if (event.key === 'k' || event.key === 'ArrowUp') {
+    if (!renderedEventCards().length) return;
+    event.preventDefault();
+    moveEventFocus(-1);
+  } else if (event.key === 'f' || event.key === 'c' || event.key === 'u') {
+    if (!focusedEventCard()) return;
+    event.preventDefault();
+    reviewFocusedEvent({f: 'false_positive', c: 'confirmed', u: 'unreviewed'}[event.key]);
+  } else if (event.key === '?') {
+    event.preventDefault();
+    setKeyboardHelp(!keyboardHelpVisible);
+  }
+});
+
 async function startReanalysis(count, button) {
   if (reanalysisPending) return;
   if (!confirm(`Start a new user-assisted analysis without ${count} curve${count === 1 ? '' : 's'} marked false positive? The current job and its result will not change.`)) return;
@@ -568,6 +873,9 @@ function eventCard(value, event) {
   const label = reviewLabel(event);
   const shape = ridgeShape(event);
   const card = node('article', undefined, `event-card ${label}`);
+  card.dataset.eventId = id;
+  card.tabIndex = -1;
+  card.setAttribute('aria-keyshortcuts', 'F C U');
   const head = node('div', undefined, 'event-card-head');
   head.append(node('strong', id), node('span', REVIEW_LABELS[label], `badge ${label}`));
   if (shape.warning) {
@@ -670,13 +978,16 @@ let eventsSignature = '';
 
 function renderEvents(value, force = false) {
   if (!value) return;
-  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${hideFalsePositives}|${hideFlaggedShapes}`;
+  const activeCard = focusedEventCard();
+  const activeEventId = activeCard?.dataset.eventId;
+  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
   if (!force && signature === eventsSignature) return;
   eventsSignature = signature;
   const container = $('events');
   container.replaceChildren();
   if (!value.events?.length) return;
   const groups = eventGroups(value);
+  const groupEntries = orderedGroups(groups, value.job_id);
   const all = value.events;
   if (groupsInitializedForJob !== value.job_id) {
     groupsInitializedForJob = value.job_id;
@@ -695,6 +1006,30 @@ function renderEvents(value, force = false) {
   }
   header.append(title);
   const actions = node('div', undefined, 'event-actions');
+  const sortLabel = node('label', 'Group order ', 'inline-control');
+  const sortSelect = node('select', undefined, 'group-sort');
+  sortSelect.setAttribute('aria-label', 'Group order');
+  for (const [value, text] of Object.entries(GROUP_SORTS)) {
+    const option = node('option', text); option.value = value; sortSelect.append(option);
+  }
+  sortSelect.value = groupSort;
+  sortSelect.addEventListener('change', () => {
+    groupSort = sortSelect.value;
+    try { localStorage.setItem('dopplergeist-group-sort', groupSort); } catch (_) { /* optional */ }
+    renderEvents(renderedJob, true);
+  });
+  sortLabel.append(sortSelect);
+  actions.append(sortLabel);
+  const exportLink = node('a', 'Download review summary', 'review-export-link');
+  exportLink.href = `/api/jobs/${value.job_id}/review-export`;
+  exportLink.download = '';
+  exportLink.title = 'Download event metadata, review labels, group evidence and media paths as JSON. Add ?format=csv for CSV.';
+  actions.append(exportLink);
+  const exportCsv = node('a', 'CSV', 'review-export-link');
+  exportCsv.href = `/api/jobs/${value.job_id}/review-export?format=csv`;
+  exportCsv.download = '';
+  exportCsv.setAttribute('aria-label', 'Download review summary as CSV');
+  actions.append(exportCsv);
   const filterLabel = node('label', undefined, 'inline-control');
   const filter = document.createElement('input');
   filter.type = 'checkbox'; filter.checked = hideFalsePositives;
@@ -734,7 +1069,8 @@ function renderEvents(value, force = false) {
   if (artifactJob === value.job_id && !hasArtifact(value.job_id, 'discovery/event-media.json')) {
     container.append(node('p', 'This job has no per-curve media index; it was analyzed before images and audio excerpts were generated. The measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
   }
-  for (const [groupId, group] of groups) {
+  const renderedCards = new Map();
+  for (const [groupId, group] of groupEntries) {
     const section = node('section', undefined, 'event-group');
     const groupHead = node('div', undefined, 'event-group-head');
     const groupTitle = node('div');
@@ -745,6 +1081,9 @@ function renderEvents(value, force = false) {
     groupTitle.append(node('h4', groupId));
     const groupFlagged = group.filter(event => ridgeShape(event).warning).length;
     groupTitle.append(node('span', `${group.length} ridge${group.length === 1 ? '' : 's'} · ${formatEventSeconds(start)}–${formatEventSeconds(end)} s · ${Math.round(low)}–${Math.round(high)} Hz${groupFlagged ? ` · ${groupFlagged} flagged` : ''}`, 'help'));
+    for (const warning of groupEvidenceWarnings(groupQualityFor(groupId, value.job_id))) {
+      groupTitle.append(node('span', warning.label, 'badge warning'));
+    }
     const collapsed = collapsedGroups.has(groupId);
     const toggle = node('button', collapsed ? '▸' : '▾', 'group-toggle');
     toggle.type = 'button';
@@ -758,11 +1097,16 @@ function renderEvents(value, force = false) {
     });
     const groupMain = node('div', undefined, 'event-group-main');
     groupMain.append(toggle, groupTitle);
-    groupHead.append(groupMain);
-    if (group.length > 1) groupHead.append(groupReviewControl(group, value.job_id));
+    const tools = node('div', undefined, 'group-tools');
+    if (group.length > 1) tools.append(groupReviewControl(group, value.job_id));
+    if (mediaJob === value.job_id && mediaIndex) {
+      tools.append(groupEvidenceDetails(groupId, value.job_id));
+    }
+    tools.append(groupBulkControls(group, groupId, value.job_id));
+    groupHead.append(groupMain, tools);
     section.append(groupHead);
     if (!collapsed) {
-      const groupMedia = mediaJob === value.job_id ? mediaIndex?.groups?.[groupId] : null;
+      const groupMedia = groupMediaFor(groupId, value.job_id);
       const groupImagePath = groupMedia?.image ? `discovery/${groupMedia.image}` : null;
       if (groupImagePath && hasArtifact(value.job_id, groupImagePath)) {
         const version = mediaJob === value.job_id ? mediaIndex?.version : null;
@@ -799,11 +1143,19 @@ function renderEvents(value, force = false) {
         section.append(node('p', 'All curves in this group are hidden by the current filters.', 'help'));
       } else {
         const grid = node('div', undefined, 'event-grid');
-        for (const event of visible) grid.append(eventCard(value, event));
+        for (const event of visible) {
+          const card = eventCard(value, event);
+          renderedCards.set(event.event_id, card);
+          grid.append(card);
+        }
         section.append(grid);
       }
     }
     container.append(section);
+  }
+  if (activeEventId) {
+    const card = renderedCards.get(activeEventId);
+    if (card) card.focus({preventScroll: true});
   }
 }
 

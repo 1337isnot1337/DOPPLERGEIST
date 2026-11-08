@@ -272,6 +272,53 @@ def test_review_api_rejects_unknown_labels_events_and_empty_reanalysis(tmp_path,
         assert error.value.code == 400
 
 
+def test_review_export_endpoint_returns_json_and_csv_read_only(tmp_path, monkeypatch):
+    with running_server(tmp_path, monkeypatch) as (manager, url):
+        directory, before = job_with_events(manager)
+        job_id = directory.name
+        (directory / "discovery").mkdir()
+        (directory / "discovery/event-media.json").write_text(json.dumps({
+            "schema_version": 1,
+            "events": {"event-0001": {
+                "image": "event-0001.png", "ridge_csv": "event-0001.csv",
+                "audio": {"raw": "event-0001-audio.wav"},
+            }},
+            "groups": {"harmonics-0001": {
+                "quality": {"shared_observation_fraction": 0.2,
+                            "frequency_span_ratio": 9.0, "flagged_ridges": 1},
+                "grouping_basis": "shared observation times",
+            }},
+        }))
+        post_json(url + f"/api/jobs/{job_id}/reviews",
+                  {"label": "false_positive", "event_ids": ["event-0001"],
+                   "note": "steady wind tone"})
+        reviews_before = (directory / "event-reviews.json").read_bytes()
+        result_before = (directory / "result.json").read_bytes()
+
+        code, value = request(url + f"/api/jobs/{job_id}/review-export")
+        assert code == 200
+        assert value["job_id"] == job_id
+        assert value["source_sha256"] == "0" * 64
+        event = value["events"][0]
+        assert event["event_id"] == "event-0001"
+        assert event["group_id"] == "harmonics-0001"
+        assert event["review"] == {"label": "false_positive", "note": "steady wind tone"}
+        assert event["group_evidence"]["quality"]["frequency_span_ratio"] == 9.0
+        assert event["media"]["image"] == "discovery/event-0001.png"
+
+        code, body = request(url + f"/api/jobs/{job_id}/review-export?format=csv")
+        assert code == 200
+        assert b"event_id,start_s,end_s" in body
+        assert b"steady wind tone" in body
+        assert b"discovery/event-0001.png" in body
+        with pytest.raises(urllib.error.HTTPError) as error:
+            request(url + f"/api/jobs/{job_id}/review-export?format=xml")
+        assert error.value.code == 400
+        assert read_json(directory / "result.json") == before
+        assert (directory / "result.json").read_bytes() == result_before
+        assert (directory / "event-reviews.json").read_bytes() == reviews_before
+
+
 def test_review_labels_survive_manager_restart(tmp_path, monkeypatch):
     with running_server(tmp_path, monkeypatch) as (manager, url):
         directory, _ = job_with_events(manager)
