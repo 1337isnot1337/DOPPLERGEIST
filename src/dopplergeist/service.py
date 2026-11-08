@@ -4,7 +4,7 @@ import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .event_reviews import apply_review, read_reviews
 from .geography import public_profiles
@@ -38,6 +38,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _content(self, body, content_type, filename=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
         self.wfile.write(body)
 
@@ -96,6 +107,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(status_for_display(directory, manager.get(job_id)))
             if self.command == "GET" and parts[3:] == ["reviews"]:
                 return self._reply(read_reviews(manager.directory(job_id)))
+            if self.command == "GET" and parts[3:] == ["review-export"]:
+                from .review_export import build_review_export, review_export_csv
+                fmt = (parse_qs(urlsplit(self.path).query).get("format") or ["json"])[0].lower()
+                if fmt not in {"json", "csv"}:
+                    raise ValueError("Review export format must be json or csv")
+                directory = manager.directory(job_id)
+                if fmt == "csv":
+                    body = review_export_csv(directory).encode("utf-8")
+                    return self._content(body, "text/csv; charset=utf-8",
+                                         f"review-summary-{job_id}.csv")
+                return self._reply(build_review_export(directory))
             if self.command == "POST" and parts[3:] == ["reviews"]:
                 current = manager.get(job_id)
                 known = [event["event_id"] for event in current.get("events", [])]
