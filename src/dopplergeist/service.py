@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .event_reviews import apply_review, read_reviews
 from .geography import public_profiles
+from .group_reviews import apply_group_review, read_group_reviews
 from .jobs import JobManager, TERMINAL
 
 _EXCLUDED_ARTIFACTS = {"operator.json", "cancel", ".control.lock"}
@@ -129,8 +130,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(apply_review(manager.directory(job_id), known,
                                                 body.get("label"), body.get("event_ids"),
                                                 body.get("note")))
+            if self.command == "GET" and parts[3:] == ["group-reviews"]:
+                current = manager.get(job_id)
+                return self._reply(read_group_reviews(manager.directory(job_id), current.get("events", [])))
+            if self.command == "POST" and parts[3:] == ["group-reviews"]:
+                current = manager.get(job_id)
+                events = current.get("events", [])
+                known = sorted({event.get("harmonic_group_id") or event["event_id"] for event in events})
+                if not known:
+                    raise ValueError("This job has no curve groups to review")
+                body = self._json_body()
+                if body.keys() - {"group_id", "real_curve", "target", "note"}:
+                    raise ValueError("Group review body accepts only group_id, real_curve, target and note")
+                return self._reply(apply_group_review(
+                    manager.directory(job_id), known, body.get("group_id"),
+                    body.get("real_curve"), body.get("target", False), body.get("note"),
+                    events=events))
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
                 return self._reply(manager.reanalyze(job_id), 202)
+            if self.command == "POST" and parts[3:] == ["reanalyze-groups"]:
+                return self._reply(manager.reanalyze_groups(job_id), 202)
             if (self.command == "POST" and len(parts) == 6
                     and parts[3] == "events" and parts[5] == "audio"):
                 from .event_audio import generate_event_audio

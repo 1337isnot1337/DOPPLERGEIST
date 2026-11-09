@@ -173,6 +173,19 @@ artifact. `source_job_id` is optional. This record does not change the event
 contract, scores or decision thresholds, but downstream reporting must distinguish
 the result from an unassisted automatic run.
 
+A group-reviewed reanalysis request adds `reviewed_groups` and
+`review_source_job_id`. Each reviewed group carries `group_id`, `start_s`,
+`end_s`, `band_hz`, optional `target`, optional `source_event_ids`, and optional
+detector slope limits. The new job measures those groups from the preserved
+audio, searches the resulting events, and writes an optional `group_review`
+record: `source_job_id`, the measured group/event pairs with `real_curve` and
+`target`, `target_event_ids`, and optional `target_group_ids`. The source job and
+its result are unchanged. Group labels are stored separately in
+`group-reviews.json`; the older per-event `event-reviews.json` labels are used
+only to seed group state when the group file is absent. Bad groups are excluded
+from the new search; good non-target groups still constrain the shared location
+and clock. The confirmed non-jet aircraft policy still applies.
+
 Optional `coverage` has `search_complete` (boolean), `data_status` (`available`,
 `partial`, `unavailable`), and a list of known `limitations`. Optional
 `requested_area` uses the request SearchArea shape; optional `missing_data` lists

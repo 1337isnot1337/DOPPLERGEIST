@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 
 from .event_reviews import read_reviews
+from .group_reviews import read_group_reviews
 
 EXPORT_SCHEMA_VERSION = 1
 
@@ -30,6 +31,9 @@ CSV_COLUMNS = (
     "band_low_hz",
     "band_high_hz",
     "group_id",
+    "group_real_curve",
+    "group_target",
+    "group_note",
     "review_label",
     "review_note",
     "source_sha256",
@@ -201,15 +205,17 @@ def build_review_export(job_dir):
     directory = Path(job_dir)
     result = _result(directory)
     reviews = read_reviews(directory)
+    event_records = result.get("events") if isinstance(result.get("events"), list) else []
+    group_reviews = read_group_reviews(directory, event_records)
     media = _media_index(directory)
     media_events = media.get("events") if isinstance(media.get("events"), dict) else {}
     media_groups = media.get("groups") if isinstance(media.get("groups"), dict) else {}
-    event_records = result.get("events") if isinstance(result.get("events"), list) else []
     export = {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "job_id": result.get("job_id", directory.name),
         "source_sha256": _source_hash(result, directory),
         "review": result.get("review"),
+        "group_reviews": group_reviews["groups"],
         "events": [],
     }
     for event in event_records:
@@ -220,6 +226,7 @@ def build_review_export(job_dir):
             continue
         group_id = event.get("harmonic_group_id") or event_id
         review = reviews["labels"].get(event_id, {})
+        group_review = group_reviews["groups"].get(group_id, {})
         group_evidence = _group_evidence(media_groups.get(group_id))
         event_export = {
             "event_id": event_id,
@@ -231,6 +238,11 @@ def build_review_export(job_dir):
             "review": {
                 "label": review.get("label", "unreviewed"),
                 "note": review.get("note", ""),
+            },
+            "group_review": {
+                "real_curve": group_review.get("real_curve", "unreviewed"),
+                "target": bool(group_review.get("target", False)),
+                "note": group_review.get("note", ""),
             },
             "quality": event.get("quality") if isinstance(event.get("quality"), dict) else {},
             "group_evidence": group_evidence,
@@ -270,6 +282,9 @@ def review_export_csv(job_dir):
             "band_low_hz": band[0] if len(band) > 0 else None,
             "band_high_hz": band[1] if len(band) > 1 else None,
             "group_id": event["group_id"],
+            "group_real_curve": event["group_review"]["real_curve"],
+            "group_target": event["group_review"]["target"],
+            "group_note": event["group_review"]["note"],
             "review_label": event["review"]["label"],
             "review_note": event["review"]["note"],
             "source_sha256": export["source_sha256"],

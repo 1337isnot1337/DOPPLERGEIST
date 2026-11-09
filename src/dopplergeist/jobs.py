@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import uuid
 
 from .contracts import validate_request, validate_result
 from .event_reviews import false_positive_ids
+from .group_reviews import read_group_reviews, write_group_reviews
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -169,9 +171,14 @@ class JobManager:
 
     def submit(self, metadata, source, size, *, suffix=".mp3"):
         """Copy exactly size bytes from a binary stream before launching analysis."""
+        request = validate_request(dict(metadata, audio_path="pending"))
+        request.pop("audio_path", None)
+        return self._enqueue(request, source, size, suffix=suffix)
+
+    def _enqueue(self, request, source, size, *, suffix=".mp3", prepare=None):
+        """Persist one validated request, optionally preparing copied evidence first."""
         if size <= 0 or size > self.max_upload_bytes:
             raise ValueError(f"Audio size must be 1..{self.max_upload_bytes} bytes")
-        request = validate_request(dict(metadata, audio_path="pending"))
         with self._mutex:
             if self._closed:
                 raise ValueError("Service is shutting down")
@@ -204,6 +211,13 @@ class JobManager:
                 write_json(directory / "request.json", request)
                 write_json(directory / "operator.json", self.config)
                 write_json(directory / "input.json", {"sha256": digest.hexdigest(), "bytes": size, "path": audio.name})
+                if prepare is not None:
+                    try:
+                        prepare(directory)
+                    except Exception as exc:
+                        result(directory, "failed", reason_code="invalid_configuration",
+                               message=f"Could not prepare reviewed groups: {exc}")
+                        raise
                 queued = result(directory, "queued", stage="queued", progress=0)
                 thread = threading.Thread(target=self._run, args=(directory,), daemon=True)
                 self._threads[job_id] = thread
@@ -361,6 +375,108 @@ class JobManager:
             raise ValueError("The preserved original upload is unavailable")
         with input_path.open("rb") as source:
             return self.submit(request, source, input_path.stat().st_size, suffix=input_path.suffix)
+
+    def reanalyze_groups(self, job_id):
+        """Re-measure reviewed good groups and search them in a new job."""
+        directory = self.directory(job_id)
+        current = self.get(job_id)
+        events = current.get("events", [])
+        if not events:
+            raise ValueError("This job has no curve groups to analyze")
+        reviews = read_group_reviews(directory, events)
+        good = sorted(group_id for group_id, entry in reviews["groups"].items()
+                      if entry["real_curve"] == "good")
+        if not good:
+            raise ValueError("Mark at least one curve group good first")
+        groups = {}
+        for event in events:
+            group_id = event.get("harmonic_group_id") or event["event_id"]
+            groups.setdefault(group_id, []).append(event)
+        duration = (current.get("recording") or {}).get("duration_s")
+        if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+                or not math.isfinite(duration) or duration <= 0):
+            try:
+                duration = json.loads((directory / "intake" / "recording.json").read_text())["duration_s"]
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Saved recording duration is unreadable: {exc}") from exc
+        reviewed = []
+        for group_id in good:
+            members = groups.get(group_id, [])
+            if not members:
+                continue
+            start = max(0.0, min(event["start_s"] for event in members) - 30.0)
+            end = min(float(duration), max(event["end_s"] for event in members) + 30.0)
+            if end <= start:
+                continue
+            def quality_score(event):
+                value = event.get("quality", {}).get("sequence_score", 0.0)
+                return float(value) if isinstance(value, (int, float)) else 0.0
+            def duration_s(event):
+                return float(event["end_s"]) - float(event["start_s"])
+            anchor = max(members, key=lambda event: (quality_score(event), duration_s(event)))
+            anchor_score = max(1.0, quality_score(anchor))
+            anchor_low, anchor_high = (float(value) for value in anchor["band_hz"])
+            anchor_span = max(1.0, anchor_high - anchor_low)
+            cluster = []
+            for event in members:
+                low, high = (float(value) for value in event["band_hz"])
+                midpoint = 0.5 * (low + high)
+                if (quality_score(event) >= 0.30 * anchor_score
+                        and low <= anchor_high * 1.25
+                        and high >= anchor_low * 0.80
+                        and (high - low) <= anchor_span * 2.5
+                        and anchor_low * 0.70 <= midpoint <= anchor_high * 1.30):
+                    cluster.append((low, high))
+            if not cluster:
+                cluster = [(anchor_low, anchor_high)]
+            band_low = min(low for low, _ in cluster)
+            band_high = max(high for _, high in cluster)
+            reviewed.append({
+                "group_id": group_id,
+                "start_s": start,
+                "end_s": end,
+                "band_hz": [max(20.0, band_low * 0.90), min(8000.0, band_high * 1.10)],
+                "target": bool(reviews["groups"][group_id].get("target")),
+                "source_event_ids": [event["event_id"] for event in members],
+                "max_slope_hz_s": 15.0,
+                "max_up_slope_hz_s": 0.5,
+            })
+        if not reviewed:
+            raise ValueError("None of the good groups has usable event measurements")
+        try:
+            request = read_json(directory / "request.json")
+            input_info = read_json(directory / "input.json")
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Saved job input is unreadable: {exc}") from exc
+        request.pop("audio_path", None)
+        request.pop("excluded_event_ids", None)
+        request["reviewed_groups"] = reviewed
+        request["review_source_job_id"] = job_id
+        request = validate_request(dict(request, audio_path="pending"))
+        request.pop("audio_path", None)
+        input_path = directory / Path(str(input_info.get("path", ""))).name
+        if not input_path.is_file():
+            raise ValueError("The preserved original upload is unavailable")
+
+        def prepare(new_directory):
+            new_directory = Path(new_directory)
+            for name in ("recording.json", "intake.json"):
+                source = directory / "intake" / name
+                if source.is_file():
+                    target = new_directory / "intake" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+            for name in ("overview.png", "overview.json"):
+                source = directory / "discovery" / name
+                if source.is_file():
+                    target = new_directory / "discovery" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+            write_group_reviews(new_directory, reviews["groups"])
+
+        with input_path.open("rb") as source:
+            return self._enqueue(request, source, input_path.stat().st_size,
+                                 suffix=input_path.suffix, prepare=prepare)
 
     def wait(self, job_id):
         thread = self._threads.get(job_id)

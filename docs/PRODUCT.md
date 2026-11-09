@@ -157,6 +157,8 @@ Automatic jobs write one media record per discovered ridge in `discovery/`:
 - `{event_id}.csv`: the measured ridge points;
 - `event-media.json`: an index of the generated media and any per-event render
   errors, including one compounded group-curve image per harmonic group;
+- `overview.png` and `overview.json`: the full-recording display spectrogram and
+  its time/frequency axes; curves are overlaid by the browser as SVG;
 - `{event_id}-audio.wav` and `{event_id}-band.wav`: bounded listening excerpts,
   generated **on demand** from the preserved high-rate recording.
 
@@ -208,32 +210,59 @@ frequency can produce a non-monotonic tone, and the flag does not prove the
 proposal is a false positive. A simple straight-pass Doppler curve is
 monotonic, so a reversal is useful evidence for manual review.
 
-The browser groups ridges by harmonic group and lets a local reviewer label each
-ridge, or all ridges in a group, as `confirmed` or `false_positive`, with an
-optional note. Labels are stored in `event-reviews.json` in the job directory.
-They are annotations: they never change that job's scores, candidates, status,
-coverage or displayed location. The labels are downloadable with the other job
-artifacts.
+The browser's primary review unit is the harmonic group. Each group has two
+independent labels: `real_curve` (`good`, `bad`, or unreviewed) and `target`
+(boolean, valid only for a good curve). Labels are stored in
+`group-reviews.json` in the job directory. They are annotations and never change
+the source job's scores, candidates, status, coverage or displayed location.
+When a job has no group-review file, the UI seeds the group state from the older
+per-ridge `event-reviews.json` labels: all ridges confirmed → good, all false
+positive → bad, mixed/unreviewed → unreviewed. The old per-ridge labels remain
+readable and exportable.
 
-Group actions can mark only flagged curves false positive, mark all unreviewed
-curves false positive after confirmation, or clear the group’s labels. The
-**Download review summary** link exports JSON or CSV with event/group metadata,
-quality fields, shape flags, labels and media paths. Keyboard review uses
-`j`/`k` or the arrow keys to move between visible cards, `f`/`c`/`u` to set
-false-positive, confirmed or unreviewed, and `?` for help.
+The full-recording spectrogram is the review background.
+`discovery/overview.png` is a display-only full-recording spectrogram generated
+from the preserved 24 kHz intake, with a 40–8000 Hz log frequency axis and a
+0.5 s display hop. `discovery/overview.json` records the image dimensions,
+time/frequency axes and scale. The browser draws every measured group curve over
+the image as a high-contrast SVG polyline: group colors are stable, bad groups
+are dimmed, the selected group is white, and target groups carry a star. The
+viewer scrolls horizontally and keeps the frequency axis visible. The overview
+is display evidence, not a measurement surface; the per-event crops remain the
+detailed spectrograms.
+
+**Analyze good groups** creates a new job from the preserved original upload.
+The new request records `reviewed_groups` (the good group IDs, source event IDs,
+measurement window/band and target flags) and `review_source_job_id`. For each
+good group the program measures the group's dominant high-quality fundamental
+cluster over the group time span plus a 30 s margin, with a 10% band margin; bad
+groups are excluded. The re-measured events are searched together, so real
+non-target groups also constrain the shared recording clock and receiver
+location, while `target` groups identify the moments the reviewer cares about.
+The search still excludes jets and unknown aircraft; a good group whose best
+track is a jet remains a coverage limit. The new job reports `group_review` with
+the measured event IDs and target IDs. The source job and its result remain
+unchanged. This is a user-assisted analysis, not an automatic result and not
+independent validation.
+
+The group list shows the group label, time, band, ridge count, quality warnings
+and the two controls. Group-level review is the primary path; individual cards
+retain the measured ridge, quality, gap and shape evidence but no longer carry
+the primary review controls. The **Download review summary** link exports JSON
+or CSV with event/group metadata, quality fields, shape flags, both label sets
+and media paths.
 
 When a job is a user-assisted re-analysis, the UI shows an **Excluded by review**
-panel built from the source job: excluded event IDs, times, bands, group IDs,
-labels and notes, plus a link back to the source job. The panel is unavailable
-if the source job cannot be read, and the current job’s result is unchanged.
+panel built from the source job for the older per-ridge flow: excluded event IDs,
+times, bands, group IDs, labels and notes, plus a link back to the source job.
+The newer group flow shows a **Reviewed curve groups** notice with the source
+job, good-group count and target count. The panels are unavailable if the source
+job cannot be read, and the current job’s result is unchanged.
 
-**Re-analyze without N false positives** starts a new job from the preserved
-original upload. The new request records `excluded_event_ids` and
-`review_source_job_id`; after discovery, only the explicitly marked event IDs are
-removed before search. The new job reports `review.user_assisted: true` and its
-provenance records the exclusion. The original job and its result remain
-unchanged. A reviewed exclusion is a user-assisted analysis, not an automatic
-result, and must not be presented as independent automatic validation.
+The older per-ridge **Re-analyze without N false positives** endpoint remains
+available for saved jobs and API clients: it starts a new job with
+`excluded_event_ids` and `review_source_job_id`. The browser's primary flow uses
+`POST /api/jobs/{id}/reanalyze-groups` instead.
 
 ## HTTP surface
 
@@ -265,6 +294,12 @@ result, and must not be presented as independent automatic validation.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.
+- `GET /api/jobs/{id}/group-reviews`: group-level `real_curve` and `target`
+  labels, seeded from per-event labels when no group-review file exists.
+- `POST /api/jobs/{id}/group-reviews`: JSON body
+  `{"group_id":"...","real_curve":"good|bad|unreviewed","target":true|false,"note":"optional"}`.
+- `POST /api/jobs/{id}/reanalyze-groups`: create a new job that re-measures the
+  good groups and searches them. Requires at least one good group.
 
 Upload example (header metadata uses actual JSON, not a string-encoded file):
 

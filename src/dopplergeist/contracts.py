@@ -103,6 +103,13 @@ class ReviewRecord(TypedDict):
     source_job_id: NotRequired[str]
 
 
+class GroupReviewRecord(TypedDict):
+    source_job_id: str
+    groups: list[dict]
+    target_event_ids: list[str]
+    target_group_ids: NotRequired[list[str]]
+
+
 class JobResult(TypedDict):
     schema_version: Literal[1]
     job_id: str
@@ -114,6 +121,7 @@ class JobResult(TypedDict):
     events: NotRequired[list[DetectedEvent]]
     candidates: NotRequired[list[LocationCandidate]]
     review: NotRequired[ReviewRecord]
+    group_review: NotRequired[GroupReviewRecord]
     reason_code: NotRequired[str]
     message: NotRequired[str]
     required_fields: NotRequired[list[str]]
@@ -175,7 +183,8 @@ def _utc(value):
 
 def validate_request(value):
     request = _record(value, ("schema_version", "audio_path"),
-                      ("time_window", "search", "excluded_event_ids", "review_source_job_id"))
+                      ("time_window", "search", "excluded_event_ids", "review_source_job_id",
+                       "reviewed_groups"))
     if type(request["schema_version"]) is not int or request["schema_version"] != 1:
         raise ValueError("Unsupported schema_version")
     _text(request["audio_path"], "audio_path")
@@ -188,11 +197,46 @@ def validate_request(value):
         if len(set(excluded)) != len(excluded):
             raise ValueError("excluded_event_ids must not repeat an ID")
         request["excluded_event_ids"] = sorted(excluded)
+    reviewed = request.get("reviewed_groups")
+    if reviewed is not None:
+        if not isinstance(reviewed, list) or not 1 <= len(reviewed) <= 64:
+            raise ValueError("reviewed_groups must contain 1..64 group settings")
+        normalized_reviewed = []
+        seen_groups = set()
+        for index, group in enumerate(reviewed, 1):
+            group = _record(group, ("group_id", "start_s", "end_s", "band_hz"),
+                            ("target", "source_event_ids", "max_slope_hz_s",
+                             "max_up_slope_hz_s", "note"))
+            _text(group["group_id"], f"reviewed group {index} group_id")
+            if group["group_id"] in seen_groups:
+                raise ValueError("reviewed_groups must not repeat a group ID")
+            seen_groups.add(group["group_id"])
+            _number(group["start_s"], f"reviewed group {index} start_s", 0)
+            _number(group["end_s"], f"reviewed group {index} end_s", 0)
+            if group["end_s"] <= group["start_s"]:
+                raise ValueError(f"reviewed group {index} end_s must be after start_s")
+            _interval(group["band_hz"], f"reviewed group {index} band_hz", low=1e-12)
+            if "target" in group and type(group["target"]) is not bool:
+                raise ValueError(f"reviewed group {index} target must be boolean")
+            for name in ("max_slope_hz_s", "max_up_slope_hz_s"):
+                if name in group:
+                    _number(group[name], f"reviewed group {index} {name}", 0)
+            if "source_event_ids" in group:
+                if not isinstance(group["source_event_ids"], list) or not group["source_event_ids"]:
+                    raise ValueError(f"reviewed group {index} source_event_ids must be a nonempty list")
+                for event_id in group["source_event_ids"]:
+                    _text(event_id, f"reviewed group {index} source event ID")
+            if "note" in group and (not isinstance(group["note"], str) or len(group["note"]) > 2000):
+                raise ValueError(f"reviewed group {index} note must be at most 2000 characters")
+            normalized_reviewed.append(group)
+        request["reviewed_groups"] = normalized_reviewed
     source_job_id = request.get("review_source_job_id")
     if source_job_id is not None:
         _job_id(source_job_id, "review_source_job_id")
-        if excluded is None:
-            raise ValueError("review_source_job_id requires excluded_event_ids")
+        if excluded is None and reviewed is None:
+            raise ValueError("review_source_job_id requires excluded_event_ids or reviewed_groups")
+    if reviewed is not None and source_job_id is None:
+        raise ValueError("reviewed_groups requires review_source_job_id")
     window = request.get("time_window")
     if window is not None:
         window = _record(window, ("start_utc", "end_utc", "source"), ("source_detail",))
@@ -309,7 +353,7 @@ def validate_candidate(value):
 
 def validate_result(value):
     optional = ("stage", "progress", "recording", "coverage", "events", "candidates", "review",
-                "reason_code", "message", "required_fields", "artifacts")
+                "group_review", "reason_code", "message", "required_fields", "artifacts")
     result = _record(value, ("schema_version", "job_id", "status"), optional)
     if type(result["schema_version"]) is not int or result["schema_version"] != 1:
         raise ValueError("Unsupported schema_version")
@@ -355,9 +399,66 @@ def validate_result(value):
         if "source_job_id" in review:
             _job_id(review["source_job_id"], "review.source_job_id")
         result["review"] = review
+    if "group_review" in result:
+        group_review = _record(result["group_review"],
+                               ("source_job_id", "groups", "target_event_ids"),
+                               ("target_group_ids",))
+        _job_id(group_review["source_job_id"], "group_review.source_job_id")
+        if not isinstance(group_review["groups"], list) or not group_review["groups"]:
+            raise ValueError("group_review.groups must be a nonempty list")
+        normalized_groups = []
+        seen_groups = set()
+        for index, group in enumerate(group_review["groups"], 1):
+            group = _record(group, ("group_id", "event_id", "real_curve", "target",
+                                    "start_s", "end_s", "band_hz"), ("note",))
+            _text(group["group_id"], f"group_review group {index} group_id")
+            _text(group["event_id"], f"group_review group {index} event_id")
+            if group["group_id"] in seen_groups:
+                raise ValueError("group_review group IDs must be unique")
+            seen_groups.add(group["group_id"])
+            if group["real_curve"] not in ("good", "bad"):
+                raise ValueError("group_review real_curve must be good or bad")
+            if type(group["target"]) is not bool:
+                raise ValueError("group_review target must be boolean")
+            if group["target"] and group["real_curve"] != "good":
+                raise ValueError("group_review target requires a good real curve")
+            _number(group["start_s"], f"group_review group {index} start_s", 0)
+            _number(group["end_s"], f"group_review group {index} end_s", 0)
+            if group["end_s"] <= group["start_s"]:
+                raise ValueError("group_review end_s must be after start_s")
+            _interval(group["band_hz"], f"group_review group {index} band_hz", low=1e-12)
+            if "note" in group and (not isinstance(group["note"], str) or len(group["note"]) > 2000):
+                raise ValueError("group_review note must be at most 2000 characters")
+            normalized_groups.append(group)
+        target_event_ids = group_review["target_event_ids"]
+        if not isinstance(target_event_ids, list):
+            raise ValueError("group_review.target_event_ids must be a list")
+        for event_id in target_event_ids:
+            _text(event_id, "group_review target event ID")
+        if len(set(target_event_ids)) != len(target_event_ids):
+            raise ValueError("group_review.target_event_ids must not repeat")
+        group_review["groups"] = normalized_groups
+        result["group_review"] = group_review
     ids = [event["event_id"] for event in result.get("events", [])]
     if len(set(ids)) != len(ids):
         raise ValueError("Event IDs must be unique")
+    if "group_review" in result:
+        known_events = set(ids)
+        for group in result["group_review"]["groups"]:
+            if group["event_id"] not in known_events:
+                raise ValueError("group_review references an absent event")
+        for event_id in result["group_review"]["target_event_ids"]:
+            if event_id not in known_events:
+                raise ValueError("group_review target references an absent event")
+        if "target_group_ids" in result["group_review"]:
+            target_groups = result["group_review"]["target_group_ids"]
+            if not isinstance(target_groups, list):
+                raise ValueError("group_review.target_group_ids must be a list")
+            known_groups = {group["group_id"] for group in result["group_review"]["groups"]}
+            for group_id in target_groups:
+                _text(group_id, "group_review target group ID")
+                if group_id not in known_groups:
+                    raise ValueError("group_review target references an absent group")
     if "events" in result:
         if any(set(candidate["event_ids"]) - set(ids) for candidate in result.get("candidates", [])):
             raise ValueError("Candidate references an absent event")

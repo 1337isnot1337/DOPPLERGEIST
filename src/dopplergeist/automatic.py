@@ -116,6 +116,10 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         for path in sorted((output / "discovery").glob("*.png")):
             if path.name != "discovery.png":
                 artifacts[path.stem] = path.relative_to(output).as_posix()
+        if (output / "discovery" / "overview.json").is_file():
+            artifacts["overview_metadata"] = "discovery/overview.json"
+        for path in sorted((output / "reviewed-events").glob("*.png")):
+            artifacts[f"reviewed_{path.stem}"] = path.relative_to(output).as_posix()
         value = dict(state, status=status, stage="complete", progress=1, artifacts=artifacts, **fields)
         if reason_code:
             value.update(reason_code=reason_code, message=message)
@@ -145,7 +149,36 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     if spectral_options is not None and (not isinstance(spectral_options, dict)
                                          or spectral_options.keys() - spectral_keys):
         return finish("failed", "invalid_configuration", "Spectral comparison accepts only work limits and spectral grid settings.")
-    if not resume:
+    reviewed_groups = request.get("reviewed_groups")
+    if reviewed_groups:
+        metadata_path = output / "intake" / "recording.json"
+        if metadata_path.is_file():
+            from .contracts import validate_recording
+            from types import SimpleNamespace
+            metadata = validate_recording(json.loads(metadata_path.read_text()))
+            recording = SimpleNamespace(
+                metadata=metadata,
+                time_status="ready" if metadata.get("time_window") else "needs_input",
+            )
+        else:
+            progress("intake", 0.05, message="Decoding audio for reviewed groups.")
+            try:
+                recording = intake_recording(request["audio_path"], output / "intake",
+                                             time_window=request.get("time_window"))
+            except AudioIntakeError as exc:
+                return finish("failed", exc.code, str(exc))
+        state["recording"] = recording.metadata
+        progress("review", 0.20, message="Measuring reviewed curve groups.")
+        events, failures = _measure_reviewed_groups(request, output, reviewed_groups, progress)
+        if failures:
+            state["coverage"]["limitations"].extend(failures)
+        if not events:
+            return finish("inconclusive", "reviewed_groups_unmeasurable",
+                          "None of the reviewed curve groups produced a supported Doppler measurement.")
+        state["group_review"] = _group_review_record(request, reviewed_groups, events)
+        provenance["event_selection"] = "reviewed_curve_groups"
+        provenance["reviewed_groups"] = [group["group_id"] for group in reviewed_groups]
+    if not resume and not reviewed_groups:
         progress("intake", 0.05, message="Decoding audio.")
         def report_intake_progress(**details):
             fraction, message = _decode_progress(0.05, 0.14, "Decoding audio", **details)
@@ -170,10 +203,21 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
             recording, output_dir=output / "discovery", settings=discovery_settings,
             plot_event_details=True, event_audio=False,
             progress_callback=_throttled(report_discovery_progress))]
+        high_metadata_path = output / "discovery" / "intake_high" / "recording.json"
+        high_samples_path = output / "discovery" / "intake_high" / "recording.f32"
+        if high_metadata_path.is_file() and high_samples_path.is_file():
+            progress("discovery", 0.33, message="Rendering full-recording spectrogram.")
+            try:
+                from .overview import write_overview
+                high_metadata = json.loads(high_metadata_path.read_text())
+                write_overview(high_samples_path, high_metadata["sample_rate_hz"],
+                               high_metadata["duration_s"], output / "discovery")
+            except Exception as exc:
+                provenance["overview_error"] = f"{type(exc).__name__}: {exc}"
     state["recording"] = recording.metadata
     provenance["discovered_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["discovered_ridges"] = len(events)
-    if excluded_event_ids:
+    if excluded_event_ids and not reviewed_groups:
         known = {event["event_id"] for event in events}
         missing = sorted(set(excluded_event_ids) - known)
         if missing:
@@ -182,7 +226,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         events = [event for event in events if event["event_id"] not in set(excluded_event_ids)]
     events, duplicate_event_ids = _deduplicate_events(events)
     provenance["duplicate_event_ids"] = duplicate_event_ids
-    if not resume:
+    if not resume and not reviewed_groups:
         _save_audio_checkpoint(output, request, config)
     provenance["searched_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["searched_ridges"] = len(events)
@@ -344,6 +388,106 @@ def _deduplicate_events(events):
         else:
             dropped.append(event["event_id"])
     return kept, dropped
+
+
+def _measure_reviewed_groups(request, output, reviewed_groups, progress):
+    """Re-measure each explicit group window/band into one searchable event."""
+    import numpy as np
+    from .audio import measure
+
+    events, failures = [], []
+    for index, group in enumerate(reviewed_groups, 1):
+        settings = {
+            "start_s": group["start_s"],
+            "end_s": group["end_s"],
+            "band_hz": group["band_hz"],
+            "max_slope_hz_s": group.get("max_slope_hz_s", 15.0),
+            "max_up_slope_hz_s": group.get("max_up_slope_hz_s", 0.5),
+            "window_s": 2.0,
+            "hop_s": 0.5,
+        }
+        try:
+            spectrum, frequency, weight, fit = measure(
+                request["audio_path"], settings,
+                output / "reviewed-events" / f"group-{index}")
+        except Exception as exc:
+            failures.append(f"Reviewed group {index} could not be measured: {type(exc).__name__}: {exc}")
+            continue
+        valid = np.isfinite(frequency)
+        ridge = [{"time_s": float(time_s), "frequency_hz": float(frequency_hz),
+                  "weight": float(point_weight)}
+                 for time_s, frequency_hz, point_weight, keep
+                 in zip(spectrum.time, frequency, weight, valid) if keep]
+        ridge_step = max(1, math.ceil(len(ridge) / 60))
+        if ridge_step > 1:
+            last = ridge[-1]
+            ridge = ridge[::ridge_step]
+            if ridge[-1]["time_s"] != last["time_s"]:
+                ridge.append(last)
+        if len(ridge) < 3 or not fit.get("detected"):
+            failures.append(
+                f"Reviewed group {index} did not produce a supported Doppler curve "
+                f"(detected={str(bool(fit.get('detected'))).lower()}).")
+            continue
+        quality = {}
+        for key in ("f0_hz", "speed_mps", "slant_m", "cpa_receive_s", "rmse_hz",
+                    "frequency_drop_hz", "ridge_contrast"):
+            value = fit.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                quality[key] = float(value)
+        quality["window_s"] = 2.0
+        quality["hop_s"] = 0.5 * ridge_step
+        quality["detected"] = 1.0 if fit.get("detected") else 0.0
+        quality["optimizer_success"] = 1.0 if fit.get("optimizer_success") else 0.0
+        event = {
+            "event_id": f"review-group-{index}",
+            "start_s": float(group["start_s"]),
+            "end_s": float(group["end_s"]),
+            "band_hz": [float(group["band_hz"][0]), float(group["band_hz"][1])],
+            "ridge": ridge,
+            "harmonic_group_id": group["group_id"],
+            "cpa_receive_s": float(fit["cpa_receive_s"]),
+            "quality": quality,
+        }
+        f0, speed, slant = fit.get("f0_hz"), fit.get("speed_mps"), fit.get("slant_m")
+        if isinstance(f0, (int, float)) and not isinstance(f0, bool) and math.isfinite(f0):
+            event["f0_range_hz"] = [max(20.0, f0 * 0.95), f0 * 1.05]
+        if isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed):
+            event["speed_range_mps"] = [max(10.0, speed * 0.90), min(260.0, speed * 1.10)]
+        if isinstance(slant, (int, float)) and not isinstance(slant, bool) and math.isfinite(slant):
+            event["slant_range_m"] = [max(50.0, slant * 0.70), slant * 1.30]
+        events.append(validate_event(event))
+        progress("review", min(0.34, 0.20 + 0.10 * index),
+                 message=f"Measured reviewed group {index}.")
+    return events, failures
+
+
+def _group_review_record(request, reviewed_groups, events):
+    by_group = {event["harmonic_group_id"]: event for event in events}
+    groups, target_event_ids, target_group_ids = [], [], []
+    for group in reviewed_groups:
+        event = by_group.get(group["group_id"])
+        if event is None:
+            continue
+        entry = {
+            "group_id": group["group_id"],
+            "event_id": event["event_id"],
+            "real_curve": "good",
+            "target": bool(group.get("target")),
+            "start_s": float(group["start_s"]),
+            "end_s": float(group["end_s"]),
+            "band_hz": [float(group["band_hz"][0]), float(group["band_hz"][1])],
+        }
+        groups.append(entry)
+        if entry["target"]:
+            target_event_ids.append(entry["event_id"])
+            target_group_ids.append(entry["group_id"])
+    return {
+        "source_job_id": request["review_source_job_id"],
+        "groups": groups,
+        "target_event_ids": target_event_ids,
+        "target_group_ids": target_group_ids,
+    }
 
 
 def _decode_progress(low, high, label, decoded_s=0.0, duration_s=None, **_):
