@@ -1,7 +1,6 @@
 """Persistent local jobs; each analysis has its own cancellable process group."""
 import argparse
 from contextlib import contextmanager
-from copy import deepcopy
 import portalocker
 import hashlib
 import json
@@ -17,7 +16,6 @@ import uuid
 
 from .contracts import validate_request, validate_result
 from .event_reviews import false_positive_ids
-from .research import check_research_paths, validate_research_request
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -67,8 +65,7 @@ def result(job_dir, status, **fields):
 
 
 def _evidence(value):
-    return {key: value[key] for key in ("recording", "events", "candidates", "coverage", "review",
-                                       "artifacts", "kind", "research")
+    return {key: value[key] for key in ("recording", "events", "candidates", "coverage", "review", "artifacts")
             if key in value}
 
 
@@ -126,13 +123,6 @@ class JobManager:
         self.config = config or {}
         if not isinstance(self.config, dict):
             raise ValueError("Operator configuration must be a JSON object")
-        self.research_root = None
-        research_root = self.config.get("research_root")
-        if research_root is not None:
-            root = Path(research_root).resolve()
-            if not root.is_dir():
-                raise ValueError("research_root must be an existing directory")
-            self.research_root = root
         self.max_pending = max_pending
         self.max_runtime_s = max_runtime_s
         self.max_upload_bytes = max_upload_bytes
@@ -179,36 +169,9 @@ class JobManager:
 
     def submit(self, metadata, source, size, *, suffix=".mp3"):
         """Copy exactly size bytes from a binary stream before launching analysis."""
-        request = validate_request(dict(metadata, audio_path="pending"))
-        request.pop("audio_path", None)
-        return self._enqueue(request, source, size, suffix=suffix, kind="automatic")
-
-    def submit_research(self, metadata, source, size, *, suffix=".m4a"):
-        """Submit an explicit manual-event research replay, never an automatic job."""
-        if self.research_root is None:
-            raise ValueError("Research replay is not enabled; set research_root in the operator configuration")
-        defaults = self.config.get("research_defaults") or {}
-        if not isinstance(defaults, dict):
-            raise ValueError("research_defaults must be a JSON object")
-        merged = deepcopy(defaults)
-        for key, value in metadata.items():
-            if key == "events" and isinstance(value, list):
-                default_events = defaults.get("events", [])
-                merged["events"] = [
-                    {**((default_events[index] if index < len(default_events)
-                         and isinstance(default_events[index], dict) else {})), **event}
-                    for index, event in enumerate(value)
-                ]
-            else:
-                merged[key] = value
-        merged.setdefault("schema_version", 1)
-        request = validate_research_request(merged)
-        check_research_paths(request, self.research_root)
-        return self._enqueue(request, source, size, suffix=suffix, kind="research_replay")
-
-    def _enqueue(self, request, source, size, *, suffix=".mp3", kind="automatic"):
         if size <= 0 or size > self.max_upload_bytes:
             raise ValueError(f"Audio size must be 1..{self.max_upload_bytes} bytes")
+        request = validate_request(dict(metadata, audio_path="pending"))
         with self._mutex:
             if self._closed:
                 raise ValueError("Service is shutting down")
@@ -238,15 +201,10 @@ class JobManager:
                     result(directory, "failed", reason_code="interrupted", message="Service stopped during upload.")
                     raise ValueError("Service is shutting down")
                 request["audio_path"] = str(audio)
-                if kind != "automatic":
-                    request["kind"] = kind
                 write_json(directory / "request.json", request)
                 write_json(directory / "operator.json", self.config)
                 write_json(directory / "input.json", {"sha256": digest.hexdigest(), "bytes": size, "path": audio.name})
-                queued_fields = {"stage": "queued", "progress": 0}
-                if kind != "automatic":
-                    queued_fields["kind"] = kind
-                queued = result(directory, "queued", **queued_fields)
+                queued = result(directory, "queued", stage="queued", progress=0)
                 thread = threading.Thread(target=self._run, args=(directory,), daemon=True)
                 self._threads[job_id] = thread
                 thread.start()
@@ -481,7 +439,6 @@ def execute(directory, parent_pid=None, resume=False):
     directory = Path(directory)
     request = read_json(directory / "request.json")
     config = read_json(directory / "operator.json")
-    kind = request.get("kind", "automatic")
     os.utime(directory / "request.json", None)
 
     lock = threading.Lock()
@@ -491,24 +448,16 @@ def execute(directory, parent_pid=None, resume=False):
         if (directory / "cancel").exists():
             raise InterruptedError("Job cancelled")
         with lock:
-            extra = {"kind": kind} if kind == "research_replay" else {}
-            value = result(directory, "running", stage=stage, progress=fraction, **extra, **fields)
+            value = result(directory, "running", stage=stage, progress=fraction, **fields)
             latest.update(value=value, time=time.monotonic())
             return value
 
     heartbeat = _Heartbeat(directory, lock, latest, HEARTBEAT_INTERVAL_S)
     try:
         try:
-            if kind == "research_replay":
-                progress("research", 0.02, message="Starting manual research replay.")
-            else:
-                progress("intake", 0.02, message="Starting analysis.")
+            progress("intake", 0.02, message="Starting analysis.")
             heartbeat.start()
-            if kind == "research_replay":
-                from .research import run_research
-                final = run_research(directory, request, progress)
-            else:
-                final = analyze(request, directory, config, progress, resume=resume)
+            final = analyze(request, directory, config, progress, resume=resume)
         finally:
             heartbeat.stop()
         if (directory / "cancel").exists():

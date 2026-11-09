@@ -103,16 +103,6 @@ class ReviewRecord(TypedDict):
     source_job_id: NotRequired[str]
 
 
-class ResearchRecord(TypedDict):
-    accepted_location: bool
-    result_scope: str
-    model_support_complete: bool
-    model_assessment_complete: bool
-    limitations: list[str]
-    report_path: NotRequired[str]
-    config_path: NotRequired[str]
-
-
 class JobResult(TypedDict):
     schema_version: Literal[1]
     job_id: str
@@ -128,10 +118,6 @@ class JobResult(TypedDict):
     message: NotRequired[str]
     required_fields: NotRequired[list[str]]
     artifacts: NotRequired[dict[str, str]]
-    # Research replays keep their manual-event scope and report caveats. They
-    # are never presented as automatic product results.
-    kind: NotRequired[str]
-    research: NotRequired[ResearchRecord]
 
 
 def _record(value, required, optional=()):
@@ -323,7 +309,7 @@ def validate_candidate(value):
 
 def validate_result(value):
     optional = ("stage", "progress", "recording", "coverage", "events", "candidates", "review",
-                "reason_code", "message", "required_fields", "artifacts", "kind", "research")
+                "reason_code", "message", "required_fields", "artifacts")
     result = _record(value, ("schema_version", "job_id", "status"), optional)
     if type(result["schema_version"]) is not int or result["schema_version"] != 1:
         raise ValueError("Unsupported schema_version")
@@ -400,29 +386,6 @@ def validate_result(value):
         _text(path, "artifact path")
         if PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts or "\\" in path or ":" in path:
             raise ValueError("Artifact paths must stay relative to their job directory")
-    if "kind" in result:
-        _text(result["kind"], "kind")
-    if "research" in result:
-        research = _record(result["research"],
-                           ("accepted_location", "result_scope", "model_support_complete",
-                            "model_assessment_complete"),
-                           ("limitations", "report_path", "config_path"))
-        for name in ("accepted_location", "model_support_complete", "model_assessment_complete"):
-            if type(research[name]) is not bool:
-                raise ValueError(f"research.{name} must be boolean")
-        _text(research["result_scope"], "research.result_scope")
-        limitations = research.get("limitations", [])
-        if not isinstance(limitations, list):
-            raise ValueError("research.limitations must be a list")
-        for description in limitations:
-            _text(description, "research limitation")
-        for name in ("report_path", "config_path"):
-            if name in research:
-                _text(research[name], f"research.{name}")
-                path = PurePosixPath(research[name])
-                if path.is_absolute() or ".." in path.parts or "\\" in research[name] or ":" in research[name]:
-                    raise ValueError(f"research.{name} must stay relative to the job directory")
-        result["research"] = research
     return result
 
 

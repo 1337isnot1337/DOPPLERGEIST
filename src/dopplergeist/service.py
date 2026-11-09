@@ -86,9 +86,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "default_country": "US", "countries": public_profiles(),
                                 "max_runtime_s": manager.max_runtime_s, "max_pending": manager.max_pending,
                                 "provider_configured": bool(manager.config.get("cache_root") or manager.config.get("flight_indexes")),
-                                "online_enabled": not bool(manager.config.get("offline", True)),
-                                "research": {"enabled": manager.research_root is not None,
-                                             "defaults": manager.config.get("research_defaults", {})}})
+                                "online_enabled": not bool(manager.config.get("offline", True))})
         if self.command == "POST" and parts == ["api", "jobs"]:
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Use a Content-Length upload")
@@ -101,18 +99,6 @@ class Handler(BaseHTTPRequestHandler):
             suffix = Path(self.headers.get("X-Filename", "input.mp3")).suffix
             self.connection.settimeout(30)
             return self._reply(manager.submit(metadata, self.rfile, size, suffix=suffix), 202)
-        if self.command == "POST" and parts == ["api", "research", "jobs"]:
-            if self.headers.get("Transfer-Encoding"):
-                raise ValueError("Use a Content-Length upload")
-            if self.headers.get_content_type() != "application/octet-stream":
-                raise ValueError("Upload raw audio as application/octet-stream")
-            metadata = json.loads(self.headers.get("X-Dopplergeist-Research", "{}"))
-            if not isinstance(metadata, dict) or "audio_path" in metadata:
-                raise ValueError("Research metadata must be a request object without audio_path")
-            size = int(self.headers.get("Content-Length", "0"))
-            suffix = Path(self.headers.get("X-Filename", "input.m4a")).suffix
-            self.connection.settimeout(30)
-            return self._reply(manager.submit_research(metadata, self.rfile, size, suffix=suffix), 202)
         if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
             job_id = parts[2]
             if self.command == "GET" and len(parts) == 3:
@@ -134,8 +120,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(build_review_export(directory))
             if self.command == "POST" and parts[3:] == ["reviews"]:
                 current = manager.get(job_id)
-                if current.get("kind") == "research_replay":
-                    raise ValueError("Review labels apply to automatic jobs; research replay events are fixed.")
                 known = [event["event_id"] for event in current.get("events", [])]
                 if not known:
                     raise ValueError("This job has no discovered events to review")
@@ -146,9 +130,6 @@ class Handler(BaseHTTPRequestHandler):
                                                 body.get("label"), body.get("event_ids"),
                                                 body.get("note")))
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
-                current = manager.get(job_id)
-                if current.get("kind") == "research_replay":
-                    raise ValueError("Research replay jobs are not re-analyzed with review exclusions.")
                 return self._reply(manager.reanalyze(job_id), 202)
             if (self.command == "POST" and len(parts) == 6
                     and parts[3] == "events" and parts[5] == "audio"):
@@ -170,9 +151,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and parts[3:] == ["cancel"]:
                 return self._reply(manager.cancel(job_id))
             if self.command == "POST" and parts[3:] == ["resume"]:
-                current = manager.get(job_id)
-                if current.get("kind") == "research_replay":
-                    raise ValueError("Research replay jobs do not have an audio checkpoint to resume.")
                 return self._reply(manager.resume(job_id), 202)
             if self.command == "GET" and parts[3:] == ["artifacts"]:
                 current = manager.get(job_id)

@@ -2,7 +2,6 @@
 const $ = id => document.getElementById(id);
 const terminal = new Set(['needs_input', 'succeeded', 'inconclusive', 'failed', 'cancelled']);
 let activeJob = null, renderedJob = null, timer = null, maxBytes = 100 * 1024 * 1024;
-let researchDefaults = null, researchEnabled = false;
 let artifactJob = null, artifactPaths = new Set(), artifactMeta = new Map(), mediaJob = null, mediaIndex = null;
 let reviews = {schema_version: 1, labels: {}}, evidenceKey = '';
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
@@ -262,7 +261,6 @@ function stageLabel(value) {
 
 function render(value) {
   renderedJob = value;
-  const research = value.kind === 'research_replay';
   $('empty').hidden = true; $('job').hidden = false;
   $('job-id').textContent = `JOB ${value.job_id}`;
   $('status').textContent = value.status.replaceAll('_', ' ');
@@ -313,11 +311,8 @@ function render(value) {
       }
     });
   }
-  renderResearch(value);
   const assist = $('review-assist');
-  if (research) {
-    assist.textContent = ''; assist.hidden = true;
-  } else if (value.review?.user_assisted) {
+  if (value.review?.user_assisted) {
     const excluded = value.review.excluded_event_ids?.length || 0;
     const source = value.review.source_job_id ? ` from job ${value.review.source_job_id.slice(0, 12)}` : '';
     assist.textContent = `User-assisted re-analysis${source}: ${excluded} curve${excluded === 1 ? '' : 's'} marked false positive ${excluded === 1 ? 'was' : 'were'} excluded before search. This is not an automatic result.`;
@@ -325,41 +320,8 @@ function render(value) {
   } else {
     assist.textContent = ''; assist.hidden = true;
   }
-  $('keyboard-help').hidden = research;
   void loadSourceReview(value);
   renderEvents(value);
-}
-
-function renderResearch(value) {
-  const container = $('research-result');
-  if (!container) return;
-  container.replaceChildren();
-  if (value.kind !== 'research_replay' || !value.research) {
-    container.hidden = true;
-    return;
-  }
-  container.hidden = false;
-  const research = value.research;
-  const card = node('div', undefined, 'candidate research-summary');
-  card.append(node('strong', 'Manual research replay'));
-  card.append(node('p', `Accepted location: ${research.accepted_location ? 'yes' : 'no'} · Result scope: ${research.result_scope || '—'} · Model support complete: ${research.model_support_complete ? 'yes' : 'no'} · Model assessment complete: ${research.model_assessment_complete ? 'yes' : 'no'}.`));
-  if (research.limitations?.length) {
-    const details = node('details');
-    details.append(node('summary', 'Research limitations'));
-    const list = node('ul');
-    for (const item of research.limitations) list.append(node('li', item));
-    details.append(list);
-    card.append(details);
-  }
-  if (research.report_path) {
-    const line = node('p', undefined, 'event-link');
-    const report = node('a', 'Open research report');
-    report.href = artifactUrl(value.job_id, research.report_path);
-    report.target = '_blank'; report.rel = 'noopener noreferrer';
-    line.append(report);
-    card.append(line);
-  }
-  container.append(card);
 }
 const svgNode = (tag, attributes = {}) => {
   const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -861,7 +823,6 @@ function setKeyboardHelp(visible) {
 }
 
 function reviewFocusedEvent(label) {
-  if (renderedJob?.kind === 'research_replay') return;
   const card = focusedEventCard();
   if (!card || !activeJob) return;
   const event = (renderedJob?.events || []).find(item => item.event_id === card.dataset.eventId);
@@ -893,7 +854,6 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     reviewFocusedEvent({f: 'false_positive', c: 'confirmed', u: 'unreviewed'}[event.key]);
   } else if (event.key === '?') {
-    if (renderedJob?.kind === 'research_replay') return;
     event.preventDefault();
     setKeyboardHelp(!keyboardHelpVisible);
   }
@@ -916,15 +876,14 @@ async function startReanalysis(count, button) {
 
 function eventCard(value, event) {
   const id = event.event_id;
-  const research = value.kind === 'research_replay';
-  const label = research ? 'measured' : reviewLabel(event);
+  const label = reviewLabel(event);
   const shape = ridgeShape(event);
   const card = node('article', undefined, `event-card ${label}`);
   card.dataset.eventId = id;
   card.tabIndex = -1;
-  card.setAttribute('aria-keyshortcuts', research ? '' : 'F C U');
+  card.setAttribute('aria-keyshortcuts', 'F C U');
   const head = node('div', undefined, 'event-card-head');
-  head.append(node('strong', id), node('span', research ? 'Measured research event' : REVIEW_LABELS[label], `badge ${label}`));
+  head.append(node('strong', id), node('span', REVIEW_LABELS[label], `badge ${label}`));
   if (shape.warning) {
     head.append(node('span', shape.warning === 'gap' ? 'Gap' : 'Non-monotonic', 'badge warning'));
   }
@@ -943,8 +902,7 @@ function eventCard(value, event) {
     const version = artifactVersion(value.job_id, path) ?? mediaVersion;
     return `${artifactUrl(value.job_id, path)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
   };
-  const imagePath = research ? `${id}.png`
-    : (media?.image ? `discovery/${media.image}` : `discovery/${id}.png`);
+  const imagePath = media?.image ? `discovery/${media.image}` : `discovery/${id}.png`;
   if (hasArtifact(value.job_id, imagePath)) {
     const figure = node('figure', undefined, 'event-figure');
     const link = node('a');
@@ -973,57 +931,52 @@ function eventCard(value, event) {
     figure.append(link, caption);
     card.append(figure);
   }
-  if (research) {
-    card.append(node('p', 'The original recording and measured ridge CSV are preserved in the job artifacts.', 'help'));
-  } else {
-    const audio = media?.audio || null;
-    const rawPath = audio?.raw ? `discovery/${audio.raw}` : `discovery/${id}-audio.wav`;
-    if (hasArtifact(value.job_id, rawPath)) {
-      const box = node('div', undefined, 'event-audio');
-      const bounds = audio
-        ? `${formatEventSeconds(audio.start_s)}–${formatEventSeconds(audio.end_s)} s${audio.truncated ? ' · centered excerpt' : ''}`
-        : 'event excerpt';
-      box.append(node('span', `Raw audio · ${bounds}`, 'help'));
-      const raw = document.createElement('audio');
-      raw.controls = true; raw.preload = 'none';
-      raw.src = mediaUrl(rawPath);
-      raw.setAttribute('aria-label', `Raw recording excerpt for ${id}`);
-      box.append(raw);
-      const bandPath = audio?.band_limited ? `discovery/${audio.band_limited}` : null;
-      if (bandPath && hasArtifact(value.job_id, bandPath)) {
-        box.append(node('span', 'Band-limited excerpt · illustrative, not used for detection or scoring', 'help'));
-        const band = document.createElement('audio');
-        band.controls = true; band.preload = 'none';
-        band.src = mediaUrl(bandPath);
-        band.setAttribute('aria-label', `Band-limited recording excerpt for ${id}`);
-        box.append(band);
-      }
-      card.append(box);
-    } else {
-      const box = node('div', undefined, 'event-audio');
-      box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
-      const button = node('button', 'Generate audio excerpts', 'secondary');
-      button.type = 'button';
-      button.addEventListener('click', async () => {
-        const previous = button.textContent;
-        button.disabled = true; button.textContent = 'Generating…';
-        try {
-          await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/audio`, {
-            method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
-          });
-          mediaJob = null;
-          await refreshEvidence(value.job_id, renderedJob, true);
-        } catch (error) {
-          $('connection').textContent = `Could not generate audio for ${id}: ${error.message}`;
-          button.disabled = false; button.textContent = previous;
-        }
-      });
-      box.append(button);
-      card.append(box);
+  const audio = media?.audio || null;
+  const rawPath = audio?.raw ? `discovery/${audio.raw}` : `discovery/${id}-audio.wav`;
+  if (hasArtifact(value.job_id, rawPath)) {
+    const box = node('div', undefined, 'event-audio');
+    const bounds = audio
+      ? `${formatEventSeconds(audio.start_s)}–${formatEventSeconds(audio.end_s)} s${audio.truncated ? ' · centered excerpt' : ''}`
+      : 'event excerpt';
+    box.append(node('span', `Raw audio · ${bounds}`, 'help'));
+    const raw = document.createElement('audio');
+    raw.controls = true; raw.preload = 'none';
+    raw.src = mediaUrl(rawPath);
+    raw.setAttribute('aria-label', `Raw recording excerpt for ${id}`);
+    box.append(raw);
+    const bandPath = audio?.band_limited ? `discovery/${audio.band_limited}` : null;
+    if (bandPath && hasArtifact(value.job_id, bandPath)) {
+      box.append(node('span', 'Band-limited excerpt · illustrative, not used for detection or scoring', 'help'));
+      const band = document.createElement('audio');
+      band.controls = true; band.preload = 'none';
+      band.src = mediaUrl(bandPath);
+      band.setAttribute('aria-label', `Band-limited recording excerpt for ${id}`);
+      box.append(band);
     }
+    card.append(box);
+  } else {
+    const box = node('div', undefined, 'event-audio');
+    box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
+    const button = node('button', 'Generate audio excerpts', 'secondary');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      const previous = button.textContent;
+      button.disabled = true; button.textContent = 'Generating…';
+      try {
+        await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/audio`, {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+        });
+        mediaJob = null;
+        await refreshEvidence(value.job_id, renderedJob, true);
+      } catch (error) {
+        $('connection').textContent = `Could not generate audio for ${id}: ${error.message}`;
+        button.disabled = false; button.textContent = previous;
+      }
+    });
+    box.append(button);
+    card.append(box);
   }
-  const csvPath = research ? `${id}.csv`
-    : (media?.ridge_csv ? `discovery/${media.ridge_csv}` : `discovery/${id}.csv`);
+  const csvPath = media?.ridge_csv ? `discovery/${media.ridge_csv}` : `discovery/${id}.csv`;
   if (hasArtifact(value.job_id, csvPath)) {
     const line = node('p', undefined, 'event-link');
     const link = node('a', 'Measured ridge CSV');
@@ -1047,7 +1000,7 @@ function eventCard(value, event) {
     for (const error of media.errors) list.append(node('li', error));
     details.append(list); card.append(details);
   }
-  if (!research) card.append(reviewControl(event, value.job_id));
+  card.append(reviewControl(event, value.job_id));
   return card;
 }
 
@@ -1055,7 +1008,6 @@ let eventsSignature = '';
 
 function renderEvents(value, force = false) {
   if (!value) return;
-  const research = value.kind === 'research_replay';
   const activeCard = focusedEventCard();
   const activeEventId = activeCard?.dataset.eventId;
   const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${mediaIndex?.version ?? ''}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
@@ -1077,14 +1029,9 @@ function renderEvents(value, force = false) {
   const flaggedCount = all.filter(event => ridgeShape(event).warning).length;
   const header = node('div', undefined, 'section-row event-section-head');
   const title = node('div');
-  if (research) {
-    title.append(node('h3', `${all.length} measured research event${all.length === 1 ? '' : 's'}`));
-    title.append(node('p', 'Manual event windows and bands supplied by the operator; this is not an automatic discovery result.', 'help'));
-  } else {
-    title.append(node('h3', `${groups.size} acoustic proposal groups · ${all.length} ridge records`));
-    title.append(node('p', `${confirmedCount} confirmed · ${falseCount} false positive · ${all.length - confirmedCount - falseCount} unreviewed · ${flaggedCount} shape/gap warnings. Review labels do not change this job's result.`, 'help'));
-  }
-  if (!research && allCollapsed && all.length > 30) {
+  title.append(node('h3', `${groups.size} acoustic proposal groups · ${all.length} ridge records`));
+  title.append(node('p', `${confirmedCount} confirmed · ${falseCount} false positive · ${all.length - confirmedCount - falseCount} unreviewed · ${flaggedCount} shape/gap warnings. Review labels do not change this job's result.`, 'help'));
+  if (allCollapsed && all.length > 30) {
     title.append(node('p', 'Large recording: groups start collapsed. Expand a group with its chevron, or use Expand all groups.', 'help'));
   }
   header.append(title);
@@ -1103,7 +1050,6 @@ function renderEvents(value, force = false) {
   });
   sortLabel.append(sortSelect);
   actions.append(sortLabel);
-  if (!research) {
   const exportLink = node('a', 'Download review summary', 'review-export-link');
   exportLink.href = `/api/jobs/${value.job_id}/review-export`;
   exportLink.download = '';
@@ -1124,7 +1070,6 @@ function renderEvents(value, force = false) {
   });
   filterLabel.append(filter, document.createTextNode(' Hide false positives'));
   actions.append(filterLabel);
-  }
   const flaggedLabel = node('label', undefined, 'inline-control');
   flaggedLabel.title = 'Gaps or non-monotonic direction are review flags, not proof of a false positive.';
   const flaggedFilter = document.createElement('input');
@@ -1144,7 +1089,7 @@ function renderEvents(value, force = false) {
     renderEvents(renderedJob, true);
   });
   actions.append(collapseButton);
-  if (!research && falseCount) {
+  if (falseCount) {
     const button = node('button', `Re-analyze without ${falseCount} false positive${falseCount === 1 ? '' : 's'}`, 'secondary');
     button.type = 'button';
     button.addEventListener('click', () => startReanalysis(falseCount, button));
@@ -1152,9 +1097,7 @@ function renderEvents(value, force = false) {
   }
   header.append(actions); container.append(header);
   if (artifactJob === value.job_id && !hasArtifact(value.job_id, 'discovery/event-media.json')) {
-    container.append(node('p', research
-      ? 'Research replay images and ridge CSVs are saved as event-1.png, event-1.csv, and so on in the job artifacts.'
-      : 'This job has no per-curve media index; it was analyzed before images and audio excerpts were generated. The measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
+    container.append(node('p', 'This job has no per-curve media index; it was analyzed before images and audio excerpts were generated. The measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
   }
   const renderedCards = new Map();
   for (const [groupId, group] of groupEntries) {
@@ -1185,13 +1128,12 @@ function renderEvents(value, force = false) {
     const groupMain = node('div', undefined, 'event-group-main');
     groupMain.append(toggle, groupTitle);
     const tools = node('div', undefined, 'group-tools');
-    if (!research && group.length > 1) tools.append(groupReviewControl(group, value.job_id));
+    if (group.length > 1) tools.append(groupReviewControl(group, value.job_id));
     if (mediaJob === value.job_id && mediaIndex) {
       tools.append(groupEvidenceDetails(groupId, value.job_id));
     }
-    if (!research) tools.append(groupBulkControls(group, groupId, value.job_id));
-    if (tools.children.length) groupHead.append(groupMain, tools);
-    else groupHead.append(groupMain);
+    tools.append(groupBulkControls(group, groupId, value.job_id));
+    groupHead.append(groupMain, tools);
     section.append(groupHead);
     if (!collapsed) {
       const groupMedia = groupMediaFor(groupId, value.job_id);
@@ -1250,11 +1192,6 @@ function renderEvents(value, force = false) {
 
 async function readGuidance(value) {
   const id = value.job_id;
-  if (value.kind === 'research_replay') {
-    const panel = $('guidance');
-    panel.replaceChildren(); panel.hidden = true;
-    return;
-  }
   try {
     const advice = await api(`/api/jobs/${id}/guidance`);
     if (id !== activeJob || renderedJob !== value || advice.status !== value.status || advice.reason_code !== (value.reason_code || null)) return;
@@ -1312,157 +1249,6 @@ function selectJob(id) {
   history.replaceState(null, '', `/?job=${encodeURIComponent(id)}`);
   remember(id); poll(id);
 }
-
-function researchEventRow(event = {}) {
-  const row = node('div', undefined, 'research-event-row');
-  const field = (label, name, value) => {
-    const wrap = node('div');
-    const input = node('input');
-    input.type = 'number'; input.step = 'any'; input.className = `research-${name}`;
-    input.value = value ?? '';
-    wrap.append(node('label', label), input);
-    return wrap;
-  };
-  row.append(field('Start (s)', 'start', event.start_s), field('End (s)', 'end', event.end_s),
-             field('Band low (Hz)', 'low', event.band_hz?.[0]),
-             field('Band high (Hz)', 'high', event.band_hz?.[1]));
-  const remove = node('button', 'Remove', 'secondary research-remove');
-  remove.type = 'button';
-  remove.addEventListener('click', () => {
-    if ($('research-events').children.length > 1) row.remove();
-  });
-  row.append(remove);
-  return row;
-}
-
-function addResearchEvent(event = {}) {
-  $('research-events').append(researchEventRow(event));
-}
-
-function initResearchForm() {
-  if (!researchEnabled) return;
-  const defaults = researchDefaults || {};
-  const events = Array.isArray(defaults.events) && defaults.events.length ? defaults.events : [{}];
-  $('research-events').replaceChildren();
-  for (const event of events) addResearchEvent(event);
-  $('research-tracks').value = Array.isArray(defaults.tracks)
-    ? defaults.tracks.join('\n') : (defaults.tracks || '');
-  $('research-types').value = defaults.type_database || '';
-  $('research-terrain').value = defaults.terrain?.rasters?.[0] || '';
-  $('research-geoid').value = defaults.terrain?.geoid_raster || '';
-  const bounds = defaults.grid?.bounds || [];
-  const [west, south, east, north] = bounds;
-  $('research-w').value = west ?? '';
-  $('research-e').value = east ?? '';
-  $('research-s').value = south ?? '';
-  $('research-n').value = north ?? '';
-  $('research-spacing').value = defaults.grid?.spacing_m ?? 200;
-  $('research-scoring').value = defaults.grid?.scoring_spacing_m ?? 100;
-  $('research-refine').value = defaults.grid?.refine_spacing_m ?? 25;
-  $('research-pairs').value = defaults.grid?.refine_pairs ?? 5;
-  $('research-start').value = defaults.recording_start_utc
-    ? defaults.recording_start_utc.replace(/Z$/, '') : '';
-  const fileLabel = $('research-file-label').textContent;
-  $('research-audio').addEventListener('change', () => {
-    $('research-file-label').textContent = $('research-audio').files[0]?.name || fileLabel;
-  });
-  $('research-add-event').addEventListener('click', () => addResearchEvent());
-  $('research-form').addEventListener('submit', submitResearch);
-}
-
-function researchPayload() {
-  if (!researchEnabled) throw new Error('Research replay is not enabled by the service configuration.');
-  const file = $('research-audio').files[0];
-  if (!file || file.size <= 0 || file.size > maxBytes) {
-    throw new Error(`Choose a nonempty recording up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB.`);
-  }
-  const rows = [...$('research-events').querySelectorAll('.research-event-row')];
-  if (!rows.length) throw new Error('Add at least one manual event.');
-  const events = rows.map((row, index) => {
-    const value = name => {
-      const input = row.querySelector(`.research-${name}`);
-      const number = Number(input.value);
-      if (input.value.trim() === '' || !Number.isFinite(number)) {
-        throw new Error(`Event ${index + 1}: enter ${name} as a finite number.`);
-      }
-      return number;
-    };
-    const start = value('start'), end = value('end'), low = value('low'), high = value('high');
-    if (end <= start) throw new Error(`Event ${index + 1}: end must be after start.`);
-    if (high <= low) throw new Error(`Event ${index + 1}: band high must be above band low.`);
-    return {start_s: start, end_s: end, band_hz: [low, high]};
-  });
-  const tracks = $('research-tracks').value.split('\n').map(value => value.trim()).filter(Boolean);
-  if (!tracks.length) throw new Error('Enter at least one server-side track path.');
-  const terrain = {};
-  const raster = $('research-terrain').value.trim();
-  const geoid = $('research-geoid').value.trim();
-  if (raster) terrain.rasters = [raster];
-  if (geoid) terrain.geoid_raster = geoid;
-  const positive = (id, name) => {
-    const input = $(id); const number = Number(input.value);
-    if (input.value.trim() === '' || !Number.isFinite(number) || number <= 0) {
-      throw new Error(`Enter ${name} as a positive number.`);
-    }
-    return number;
-  };
-  const raw = ['w', 'e', 's', 'n'].map(name => {
-    const input = $(`research-${name}`); const number = Number(input.value);
-    if (input.value.trim() === '' || !Number.isFinite(number)) {
-      throw new Error(`Enter the ${name} grid bound as a finite number.`);
-    }
-    return number;
-  });
-  if (raw[0] >= raw[1] || raw[2] >= raw[3]) {
-    throw new Error('West must be less than east and south less than north.');
-  }
-  const pairs = positive('research-pairs', 'refine finalists');
-  if (!Number.isInteger(pairs)) throw new Error('Refine finalists must be an integer.');
-  const research = {
-    schema_version: 1,
-    events,
-    tracks,
-    grid: {
-      bounds: [raw[0], raw[2], raw[1], raw[3]],
-      spacing_m: positive('research-spacing', 'coarse spacing'),
-      scoring_spacing_m: positive('research-scoring', 'scoring spacing'),
-      refine_spacing_m: positive('research-refine', 'refine spacing'),
-      refine_pairs: pairs,
-    },
-  };
-  if (Object.keys(terrain).length) research.terrain = terrain;
-  const types = $('research-types').value.trim();
-  if (types) research.type_database = types;
-  const start = $('research-start').value;
-  if (start) research.recording_start_utc = start + 'Z';
-  return {file, research};
-}
-
-async function submitResearch(event) {
-  event.preventDefault(); $('research-error').textContent = '';
-  let payload;
-  try { payload = researchPayload(); }
-  catch (error) { $('research-error').textContent = error.message; return; }
-  const metadata = JSON.stringify(payload.research).replace(/[^\x20-\x7e]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
-  $('research-submit').disabled = true;
-  try {
-    const value = await api('/api/research/jobs', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Dopplergeist-Research': metadata,
-        'X-Filename': 'input.' + (payload.file.name.split('.').pop() || 'm4a').replace(/[^a-z0-9]/gi, ''),
-      },
-      body: payload.file,
-    });
-    render(value); selectJob(value.job_id);
-  } catch (error) {
-    $('research-error').textContent = error.message;
-  } finally {
-    $('research-submit').disabled = false;
-  }
-}
-
 const defaultFileLabel = $('file-label').textContent;
 $('audio').addEventListener('change', () => {
   $('file-label').textContent = $('audio').files[0]?.name || defaultFileLabel;
@@ -1504,10 +1290,6 @@ $('resume').addEventListener('click', async () => {
 api('/api/capabilities').then(value => {
   setCountryProfiles(value.countries, value.default_country);
   maxBytes = value.max_upload_bytes;
-  researchEnabled = !!value.research?.enabled;
-  researchDefaults = value.research?.defaults || null;
-  $('research-panel').hidden = !researchEnabled;
-  if (researchEnabled) initResearchForm();
   $('limits').textContent = `Up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB per file. Analysis budget: ${(value.max_runtime_s / 60).toFixed(0)} minutes per job.`;
   if (value.provider_configured === false) {
     $('data-setup').textContent = 'Historical flight data is not configured. Restart the service with --online to download public data, or provide an offline configuration. Downloads and indexes can require tens of gigabytes or more and hours.';
