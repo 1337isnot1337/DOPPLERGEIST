@@ -265,6 +265,27 @@ result, and must not be presented as independent automatic validation.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.
+- `POST /api/research/jobs`: raw audio upload for the separate manual-event
+  research replay. The `X-Dopplergeist-Research` header carries the research
+  request (manual events, track file, optional type database, terrain, grid and
+  optional fixed clock). The service must configure `research_root`; every
+  server-side path must resolve inside it. Returns a queued job with
+  `kind: "research_replay"`.
+
+### Manual research replay (local web)
+
+The local web interface exposes a separate **Research replay (manual events)**
+panel for the existing research `run` pipeline. It accepts operator-supplied
+event windows/bands, a server-side flight Parquet, an optional type database,
+terrain rasters, a search grid, and an optional fixed recording start. The panel
+is disabled when the operator configuration has no `research_root`. It runs
+`pipeline.run` and maps `report.json` into the job result with
+`kind: "research_replay"`, measured event cards, a
+`research_configured_ranking` candidate, and the report's limitations. The result
+remains `inconclusive` unless the research pipeline accepted the location.
+Research jobs enforce the confirmed non-jet aircraft policy; they do not offer an
+all-aircraft rerun. Review labels, Re-analyze and resume apply only to automatic
+jobs. The automatic upload workflow and its result contract are unchanged.
 
 Upload example (header metadata uses actual JSON, not a string-encoded file):
 

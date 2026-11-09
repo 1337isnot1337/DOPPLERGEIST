@@ -173,6 +173,17 @@ artifact. `source_job_id` is optional. This record does not change the event
 contract, scores or decision thresholds, but downstream reporting must distinguish
 the result from an unassisted automatic run.
 
+Optional `kind: "research_replay"` marks a manual-event research job created by
+the local research panel. Its events are measured from operator-supplied windows
+and bands rather than automatic discovery, and its candidates use
+`score_kind: "research_configured_ranking"`. Optional `research` records
+`accepted_location`, `result_scope`, `model_support_complete`,
+`model_assessment_complete`, `limitations`, and relative `report_path` /
+`config_path`. A research result remains `inconclusive` unless the research
+pipeline explicitly accepted the location; the automatic product path never sets
+`kind`. Research jobs reject review labels, re-analysis and resume, and they
+enforce the confirmed non-jet aircraft policy.
+
 Optional `coverage` has `search_complete` (boolean), `data_status` (`available`,
 `partial`, `unavailable`), and a list of known `limitations`. Optional
 `requested_area` uses the request SearchArea shape; optional `missing_data` lists
