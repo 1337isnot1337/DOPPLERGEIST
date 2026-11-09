@@ -949,6 +949,24 @@ def _plot_groups(groups, path, duration, max_gap_s=2.0):
 _EVENT_PLOT_MAX_S = 80.0
 
 
+def _ridge_display_fit(points):
+    """Return a smooth display-only approximation through measured ridge points."""
+    if len(points) < 6:
+        return None
+    times = np.asarray(points[:, 0], dtype=float)
+    frequencies = np.asarray(points[:, 1], dtype=float)
+    if not np.isfinite(times).all() or not np.isfinite(frequencies).all() or np.ptp(times) <= 0:
+        return None
+    center = float(times.mean())
+    scale = max(float(np.ptp(times)) / 2.0, 1e-9)
+    normalized = (times - center) / scale
+    degree = min(3, len(times) - 1)
+    coefficients = np.polyfit(normalized, frequencies, degree)
+    grid = np.linspace(float(times.min()), float(times.max()), 240)
+    approximation = np.polyval(coefficients, (grid - center) / scale)
+    return grid, approximation, degree
+
+
 def _plot_event(recording, group, event, settings, path):
     from matplotlib import pyplot as plt
     # Long merged ridges remain complete in JSON/CSV; the image is bounded.
@@ -997,13 +1015,25 @@ def _plot_event(recording, group, event, settings, path):
     fig, ax = plt.subplots(figsize=(14, 5), layout="constrained")
     ax.pcolormesh(spec.time, spec.frequency[visible], spec.contrast[visible], shading="auto", cmap="magma", vmin=0, vmax=6,
                   rasterized=True)
+    measured_label_used = False
     for points in group:
         for segment in np.split(points, np.flatnonzero(np.diff(points[:, 0]) > plot_gap_s) + 1):
-            ax.plot(segment[:, 0], segment[:, 1], color="cyan", lw=1.0)
+            ax.plot(segment[:, 0], segment[:, 1], color="cyan", lw=1.0,
+                    label=None if measured_label_used else "measured")
+            measured_label_used = True
+    fit_points = np.array([[point["time_s"], point["frequency_hz"]] for point in event["ridge"]])
+    fit = _ridge_display_fit(fit_points)
+    if fit is not None:
+        fit_time, fit_frequency, _ = fit
+        ax.plot(fit_time, fit_frequency, color="#f1dfaf", linestyle="--", lw=1.25,
+                label="approximate display fit (not measured)")
+        ax.legend(loc="best", fontsize=7, framealpha=0.25)
     ax.set(xlim=(first, last), ylim=limits,
            xlabel="Recording-relative time (s)", ylabel="Frequency (Hz)",
            title=f"{event['event_id']}: measured ridges; acoustic proposal, identity unconfirmed")
     fig.savefig(path, dpi=170)
     plt.close(fig)
     return {"start_s": first, "end_s": last, "window_s": window_s, "hop_s": display_hop,
-            "gap_s": plot_gap_s, "columns": int(len(spec.time)), "sample_rate_hz": sr}
+            "gap_s": plot_gap_s, "columns": int(len(spec.time)), "sample_rate_hz": sr,
+            "fit": ({"method": "polynomial", "degree": fit[2], "display_only": True}
+                    if fit is not None else None)}

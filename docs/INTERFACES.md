@@ -196,7 +196,8 @@ excerpts are generated on demand from `discovery/intake_high`. The artifact-list
 response includes `mtime_ns` for cache-busted media URLs. The index carries a
 media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
-`columns` and sample rate so the image resolution and line breaks are inspectable.
+`columns`, `fit` metadata and sample rate so the image resolution and the dashed
+display approximation are inspectable.
 Its `groups` map carries one entry per harmonic group with ridge count and
 report-only quality evidence, plus a compounded group-curve drawing with
 time/frequency bounds and linear/log scale when details were rendered. Version 7

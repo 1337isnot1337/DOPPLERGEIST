@@ -173,6 +173,11 @@ The spectrogram crop uses the event's own detector window and hop when the
 discovery producer recorded them, so high-band proposals are not replotted with
 the low-band 2 s window. The display is oversampled to at most 400 time columns
 with a 0.05 s minimum hop; this adds visual detail, not detector information.
+A dashed polynomial curve through the measured points is drawn as an
+**approximate display fit** where at least six points are available. It bridges
+gaps visually, is never used for matching/scoring and is not a measured sample.
+Exact duplicate ridges emitted by overlapping discovery windows are removed
+before search; the dropped IDs are recorded in `provenance.duplicate_event_ids`.
 The saved plot geometry, window, hop, gap threshold and column count are stored
 in `event-media.json`, and the card caption reports them. Click a crop to open
 the full-resolution image in the browser rather than judging the card thumbnail.

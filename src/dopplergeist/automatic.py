@@ -180,6 +180,8 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
             return finish("failed", "invalid_configuration",
                           f"Excluded event IDs were not discovered: {', '.join(missing)}")
         events = [event for event in events if event["event_id"] not in set(excluded_event_ids)]
+    events, duplicate_event_ids = _deduplicate_events(events)
+    provenance["duplicate_event_ids"] = duplicate_event_ids
     if not resume:
         _save_audio_checkpoint(output, request, config)
     provenance["searched_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
@@ -309,6 +311,39 @@ def _clock(seconds):
     seconds = max(0, int(seconds))
     hours, rest = divmod(seconds, 3600)
     return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def _deduplicate_events(events):
+    """Drop exact duplicate ridge records within one harmonic group.
+
+    Overlapping discovery windows can emit the same measured ridge more than
+    once. Keeping both inflates the event count and can make a group look more
+    supported than its independent observations justify. This removes only
+    exact, rounded ridge duplicates; it does not merge fragments or change any
+    detector threshold. The higher-quality record is retained.
+    """
+    def rank(event):
+        quality = event.get("quality", {})
+        return (float(quality.get("sequence_score", 0.0)),
+                float(quality.get("support_fraction", 0.0)),
+                float(quality.get("median_contrast", 0.0)))
+
+    kept, positions, dropped = [], {}, []
+    for event in events:
+        group = event.get("harmonic_group_id", event["event_id"])
+        key = (group, tuple((round(point["time_s"], 2), round(point["frequency_hz"], 1))
+                            for point in event["ridge"]))
+        if key not in positions:
+            positions[key] = len(kept)
+            kept.append(event)
+            continue
+        position = positions[key]
+        if rank(event) > rank(kept[position]):
+            dropped.append(kept[position]["event_id"])
+            kept[position] = event
+        else:
+            dropped.append(event["event_id"])
+    return kept, dropped
 
 
 def _decode_progress(low, high, label, decoded_s=0.0, duration_s=None, **_):
