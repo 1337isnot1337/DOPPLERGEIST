@@ -9,6 +9,8 @@ let collapsedGroups = new Set(), groupsInitializedForJob = null;
 let selectedGroup = null, overviewJob = null, overviewMeta = null;
 const GROUP_REVIEW_MODE = true;
 let groupSort = 'time', sourceReview = null, keyboardHelpVisible = false;
+let groupFilter = 'all', overviewFullBand = false;
+let searchMap = null;
 try { hideFalsePositives = localStorage.getItem('dopplergeist-hide-false') === '1'; } catch (_) { /* optional */ }
 try { hideFlaggedShapes = localStorage.getItem('dopplergeist-hide-flagged') === '1'; } catch (_) { /* optional */ }
 try {
@@ -29,6 +31,10 @@ function resetEvidence() {
   reviews = {schema_version: 1, labels: {}};
   groupReviews = {schema_version: 1, groups: {}};
   selectedGroup = null; overviewJob = null; overviewMeta = null;
+  overviewFullBand = false;
+  const fullBand = $('overview-full-band');
+  if (fullBand) fullBand.checked = false;
+  groupFilter = 'all';
   evidenceKey = '';
   collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
@@ -96,14 +102,24 @@ function setCountryProfiles(values, defaultCountry = 'US') {
 }
 
 function renderCoverage(coverage, status) {
-  $('coverage').replaceChildren();
-  const card = node('div', undefined, 'candidate');
-  card.append(node('strong', 'Search & data coverage'));
+  const container = $('coverage');
+  container.replaceChildren();
   if (!coverage) {
-    card.append(node('p', 'Search and data coverage are not established.'));
-    $('coverage').append(card);
+    const card = node('div', undefined, 'coverage-card');
+    card.append(node('p', 'Search and data coverage are not established.', 'coverage-line'));
+    container.append(card);
     return;
   }
+  const card = node('div', undefined, 'coverage-card');
+  const running = status === 'queued' || status === 'running';
+  const line = node('p', undefined, 'coverage-line');
+  line.append(node('strong', 'Coverage'));
+  line.append(document.createTextNode(running
+    ? ` · search ${status === 'queued' ? 'queued' : 'in progress'} · data coverage assessed when processing finishes`
+    : ` · search ${coverage.search_complete ? 'complete' : 'incomplete'} · data ${coverage.data_status}`));
+  card.append(line);
+  const details = node('details', undefined, 'coverage-details');
+  details.append(node('summary', 'Coverage details'));
   const area = coverage.requested_area;
   if (area) {
     const profile = countryProfiles.find(item => (!area.country || item.country === area.country)
@@ -112,21 +128,20 @@ function renderCoverage(coverage, status) {
       || ({conus: CONUS_PROFILE.name, germany: 'Germany'})[area.coverage] || area.country || area.coverage || 'unspecified';
     const bounds = area.bounds_wsen;
     const full = bounds && profile && bounds.every((value, index) => value === profile.bounds_wsen[index]);
-    const label = bounds && !full
+    details.append(node('p', bounds && !full
       ? `Requested ${name} bounds (west, south, east, north): ${bounds.map(value => typeof value === 'number' ? value.toFixed(6) : value).join(', ')}`
-      : `Requested area: ${name}`;
-    card.append(node('p', label));
+      : `Requested area: ${name}`, 'help'));
   }
-  if (status === 'queued' || status === 'running') {
-    card.append(node('p', status === 'queued'
+  if (running) {
+    details.append(node('p', status === 'queued'
       ? 'Search queued · data coverage will be assessed after processing starts.'
-      : 'Search in progress · final data coverage will be reported when processing finishes.'));
+      : 'Search in progress · final data coverage will be reported when processing finishes.', 'help'));
   } else {
-    card.append(node('p', `Search ${coverage.search_complete ? 'complete' : 'incomplete'} · Data ${coverage.data_status}`));
-    for (const limitation of coverage.limitations || []) card.append(node('p', limitation));
-    if (coverage.missing_data?.length) card.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`));
+    for (const limitation of coverage.limitations || []) details.append(node('p', limitation, 'help'));
+    if (coverage.missing_data?.length) details.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`, 'help'));
   }
-  $('coverage').append(card);
+  card.append(details);
+  container.append(card);
 }
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -172,6 +187,8 @@ function renderArtifacts(id, items, status) {
       figure.append(img, node('figcaption', item.path)); $('diagnostics').append(figure);
     }
   }
+  const diagnostics = $('diagnostics-details');
+  if (diagnostics) diagnostics.hidden = !$('diagnostics').children.length;
 }
 
 async function loadMediaIndex(id) {
@@ -281,10 +298,67 @@ function stageLabel(value) {
   return `${label}${elapsed}`;
 }
 
+function candidateCard(candidate, index) {
+  const card = node('div', undefined, `candidate${index === 0 ? ' top-candidate' : ''}`);
+  card.append(node('strong', `${index + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
+  const facts = node('p', undefined, 'candidate-facts');
+  facts.append(node('span', `Score ${candidate.score.toPrecision(5)} (${candidate.score_kind.replaceAll('_', ' ')}; not a probability).`));
+  if (candidate.uncertainty) {
+    const u = candidate.uncertainty;
+    facts.append(node('span', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
+    if (u.coverage_probability !== undefined) facts.append(node('span', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
+  } else facts.append(node('span', 'Location uncertainty was not established.'));
+  card.append(facts);
+  const trip = node('p', undefined, 'candidate-trip');
+  trip.append(node('span', `Flights: ${candidate.flight_ids.join(', ')}`));
+  trip.append(node('span', `Recording start: ${candidate.recording_start_utc}`));
+  card.append(trip);
+  const links = node('div', undefined, 'candidate-links');
+  const map = node('a', 'OpenStreetMap');
+  map.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
+  map.target = '_blank'; map.rel = 'noopener noreferrer'; links.append(map);
+  if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon)) {
+    links.append(coordinateCopyControl(candidate.lat, candidate.lon));
+  }
+  card.append(links);
+  return card;
+}
+
+function setJobMode(active) {
+  document.body.classList.toggle('job-active', active);
+  const action = $('new-analysis');
+  if (action) action.hidden = !active;
+}
+
+function leaveJob() {
+  clearTimeout(timer); timer = null;
+  activeJob = null;
+  resetEvidence();
+  renderedJob = null;
+  if (typeof eventsSignature !== 'undefined') eventsSignature = '';
+  setJobMode(false);
+  $('job').hidden = true;
+  $('empty').hidden = false;
+  $('group-review').replaceChildren();
+  $('overview').hidden = true;
+  $('candidates').replaceChildren();
+  $('coverage').replaceChildren();
+  $('review-assist').hidden = true;
+  $('guidance-details').hidden = true;
+  $('guidance').replaceChildren();
+  $('events').replaceChildren();
+  $('source-review').replaceChildren();
+  history.replaceState(null, '', '/');
+  window.scrollTo({top: 0});
+  if (searchMap) setTimeout(() => searchMap.invalidateSize(), 0);
+}
+
 function render(value) {
   renderedJob = value;
+  setJobMode(true);
   $('empty').hidden = true; $('job').hidden = false;
-  $('job-id').textContent = `JOB ${value.job_id}`;
+  $('job-id').textContent = `JOB ${value.job_id.slice(0, 12)}`;
+  $('job-id').title = value.job_id;
   $('status').textContent = value.status.replaceAll('_', ' ');
   $('stage').textContent = stageLabel(value);
   const progress = $('progress');
@@ -299,39 +373,25 @@ function render(value) {
   $('resume').hidden = true;
   const staleAge = Number.isFinite(value.progress_age_seconds)
     ? ` Last progress update was ${formatDuration(value.progress_age_seconds)} ago; the worker may have stopped.` : '';
-  $('message').textContent = value.progress_stale
+  const message = value.progress_stale
     ? `${value.message || 'The saved percentage is stale and hidden.'}${staleAge}`
     : (value.message || 'Analysis is running. You can return to this job using its saved link.');
+  $('message').textContent = message;
+  $('message').title = message;
   $('required').hidden = !value.required_fields?.length;
   $('required').textContent = value.required_fields?.length ? `Required input: ${value.required_fields.join(', ')}. Add the evidence to a new analysis; this run is preserved.` : '';
-  $('guidance').replaceChildren(); $('guidance').hidden = true;
+  $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
   renderCoverage(value.coverage, value.status);
   $('candidates').replaceChildren();
   if (value.candidates?.length) {
-    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location & alternatives' : 'Location hypotheses · result remains inconclusive'));
-    let additional = null;
-    value.candidates.forEach((candidate, i) => {
-      const card = node('div', undefined, 'candidate');
-      card.append(node('strong', `${i + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
-      if (candidate.uncertainty) {
-        const u = candidate.uncertainty;
-        card.append(node('p', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
-        if (u.coverage_probability !== undefined) card.append(node('p', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
-      } else card.append(node('p', 'Location uncertainty was not established.'));
-      card.append(node('p', `Score ${candidate.score.toPrecision(5)} (${candidate.score_kind.replaceAll('_', ' ')}); not a probability.`));
-      card.append(node('p', `Flights: ${candidate.flight_ids.join(', ')} · Recording start: ${candidate.recording_start_utc}`));
-      const map = node('a', 'View coordinate on OpenStreetMap');
-      map.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
-      map.target = '_blank'; map.rel = 'noopener noreferrer'; card.append(map);
-      if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon)) {
-        card.append(coordinateCopyControl(candidate.lat, candidate.lon));
-      }
-      if (i < 5) $('candidates').append(card);
-      else {
-        if (!additional) { additional = node('details'); additional.append(node('summary', `${value.candidates.length - 5} additional hypotheses`)); $('candidates').append(additional); }
-        additional.append(card);
-      }
-    });
+    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Location hypotheses · inconclusive'));
+    $('candidates').append(candidateCard(value.candidates[0], 0));
+    if (value.candidates.length > 1) {
+      const additional = node('details', undefined, 'all-hypotheses');
+      additional.append(node('summary', `Show all ${value.candidates.length} hypotheses`));
+      value.candidates.slice(1).forEach((candidate, index) => additional.append(candidateCard(candidate, index + 1)));
+      $('candidates').append(additional);
+    }
   }
   const assist = $('review-assist');
   if (value.review?.user_assisted) {
@@ -591,29 +651,65 @@ function overviewFreqY(meta, frequency) {
   return meta.height - Math.min(1, Math.max(0, fraction)) * meta.height;
 }
 
-function sizeOverview(meta) {
+function overviewRange(value, meta) {
+  const [low, high] = meta.frequency_hz;
+  if (overviewFullBand) return [low, high];
+  let maxBand = low;
+  for (const event of value?.events || []) {
+    if (Number.isFinite(event.band_hz?.[1])) maxBand = Math.max(maxBand, event.band_hz[1]);
+  }
+  return [low, Math.min(high, Math.max(2500, maxBand * 1.2))];
+}
+
+function overviewFractions(meta, range) {
+  const [low, high] = range;
+  const top = overviewFreqY(meta, high) / meta.height;
+  const bottom = overviewFreqY(meta, low) / meta.height;
+  return {top, bottom: Math.max(top + 1e-9, bottom)};
+}
+
+function overviewDisplayY(meta, frequency, displayHeight, range) {
+  const fractions = overviewFractions(meta, range);
+  const share = (overviewFreqY(meta, frequency) / meta.height - fractions.top)
+    / (fractions.bottom - fractions.top);
+  return Math.max(0, Math.min(1, share)) * displayHeight;
+}
+
+function sizeOverview(value, meta) {
   const wrap = $('overview-image-wrap');
-  if (!wrap || !meta) return 420;
-  const displayHeight = Math.min(460, Math.max(300, Math.round(window.innerHeight * 0.5)));
-  const width = Math.round(meta.width * displayHeight / meta.height);
+  if (!wrap || !meta) return {displayHeight: 420, width: 0, range: meta?.frequency_hz || [40, 8000]};
+  const displayHeight = Math.min(560, Math.max(400, Math.round(window.innerHeight * 0.58)));
+  const range = overviewRange(value, meta);
+  const fractions = overviewFractions(meta, range);
+  const imageHeight = displayHeight / (fractions.bottom - fractions.top);
+  const aspect = meta.width / meta.height;
+  const scroll = $('overview-scroll');
+  const available = Math.max(280, scroll?.clientWidth || 0);
+  const width = Math.max(available, Math.round(imageHeight * aspect));
   wrap.style.width = `${width}px`;
   wrap.style.height = `${displayHeight}px`;
   wrap.dataset.displayHeight = String(displayHeight);
+  const stack = $('overview-image-stack');
+  if (stack) {
+    stack.style.width = `${width}px`;
+    stack.style.height = `${imageHeight}px`;
+    stack.style.top = `${-fractions.top * imageHeight}px`;
+  }
   const yAxis = $('overview-y-axis');
   if (yAxis) yAxis.style.height = `${displayHeight}px`;
-  return displayHeight;
+  return {displayHeight, width, range};
 }
 
-function renderOverviewAxes(meta, displayHeight) {
+function renderOverviewAxes(meta, displayHeight, range) {
   const yAxis = $('overview-y-axis');
   if (yAxis) {
     yAxis.replaceChildren();
-    const [low, high] = meta.frequency_hz;
+    const [low, high] = range;
     const ticks = [40, 100, 200, 500, 1000, 2000, 4000, 8000]
       .filter(frequency => frequency >= low && frequency <= high);
     for (const frequency of ticks) {
       const label = node('span', `${frequency}`);
-      label.style.top = `${overviewFreqY(meta, frequency) * displayHeight / meta.height}px`;
+      label.style.top = `${overviewDisplayY(meta, frequency, displayHeight, range)}px`;
       yAxis.append(label);
     }
   }
@@ -630,6 +726,57 @@ function renderOverviewAxes(meta, displayHeight) {
       xAxis.append(label);
     }
   }
+}
+
+function focusGroupInOverview(groupId) {
+  if (!groupId || !renderedJob) return;
+  const scroll = $('overview-scroll');
+  const wrap = $('overview-image-wrap');
+  const meta = overviewJob === renderedJob.job_id ? overviewMeta : null;
+  if (!scroll || !wrap || !meta) return;
+  const entry = groupIdentityEntries(renderedJob).find(item => item.groupId === groupId);
+  if (!entry || !Number.isFinite(entry.start)) return;
+  const width = wrap.offsetWidth || parseFloat(wrap.style.width) || 0;
+  if (!width) return;
+  const fraction = (entry.start - meta.start_s) / Math.max(1e-9, meta.end_s - meta.start_s);
+  const x = fraction * width;
+  const left = Math.max(0, Math.min(x - scroll.clientWidth / 2, scroll.scrollWidth - scroll.clientWidth));
+  scroll.scrollLeft = left;
+}
+
+function focusGroupRow(groupId) {
+  const row = [...document.querySelectorAll('.group-row')].find(item => item.dataset.groupId === groupId);
+  if (row) row.focus({preventScroll: false});
+}
+
+function selectGroup(groupId, options = {}) {
+  selectedGroup = groupId;
+  for (const row of document.querySelectorAll('.group-row')) {
+    const selected = row.dataset.groupId === groupId;
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-selected', String(selected));
+  }
+  if (renderedJob) drawOverview(renderedJob);
+  if (options.scroll !== false) focusGroupInOverview(groupId);
+  if (options.focus) focusGroupRow(groupId);
+}
+
+function visibleGroupIds() {
+  return [...document.querySelectorAll('.group-row')].map(row => row.dataset.groupId);
+}
+
+function stepGroup(step) {
+  const ids = visibleGroupIds();
+  if (!ids.length) return;
+  let index = ids.indexOf(selectedGroup);
+  if (index < 0) index = step > 0 ? -1 : 0;
+  selectGroup(ids[(index + step + ids.length) % ids.length], {scroll: true, focus: true});
+}
+
+function reviewedGroupId() {
+  const focused = document.activeElement instanceof Element
+    ? document.activeElement.closest('.group-row') : null;
+  return selectedGroup || focused?.dataset.groupId || null;
 }
 
 function drawOverview(value) {
@@ -713,6 +860,7 @@ function renderOverview(value, force = false) {
   if (!section) return;
   if (!value?.events?.length) {
     section.hidden = true;
+    $('group-review').replaceChildren();
     return;
   }
   section.hidden = false;
@@ -720,14 +868,18 @@ function renderOverview(value, force = false) {
   const left = scroll?.scrollLeft || 0;
   const image = $('overview-image');
   const meta = overviewJob === value.job_id ? overviewMeta : null;
+  const fullBand = $('overview-full-band');
+  if (fullBand) fullBand.disabled = !meta;
   if (meta) {
-    const displayHeight = sizeOverview(meta);
-    renderOverviewAxes(meta, displayHeight);
+    const label = $('overview-band-label');
+    if (label) label.textContent = `Full ${meta.frequency_hz[0]}–${meta.frequency_hz[1]} Hz`;
+    const {displayHeight, range} = sizeOverview(value, meta);
+    renderOverviewAxes(meta, displayHeight, range);
     const version = artifactVersion(value.job_id, 'discovery/overview.png');
     image.src = `${artifactUrl(value.job_id, 'discovery/overview.png')}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
     image.alt = `Full-recording spectrogram from ${meta.start_s.toFixed(0)} to ${meta.end_s.toFixed(0)} seconds`;
     drawOverview(value);
-    $('overview-status').textContent = `0–${(meta.end_s / 60).toFixed(0)} min · ${meta.frequency_hz[0]}–${meta.frequency_hz[1]} Hz (${meta.scale}) · ${groupIdentityEntries(value).length} groups`;
+    $('overview-status').textContent = `${range[0].toFixed(0)}–${range[1].toFixed(0)} Hz (${meta.scale}) · 0–${(meta.end_s / 60).toFixed(0)} min · ${groupIdentityEntries(value).length} groups`;
   } else {
     image.removeAttribute('src');
     $('overview-svg').replaceChildren();
@@ -739,51 +891,130 @@ function renderOverview(value, force = false) {
   if (scroll && !force) scroll.scrollLeft = left;
 }
 
+function groupFlagsCell(entry, value) {
+  const flags = node('div', undefined, 'group-flags');
+  const shapeFlags = entry.group.filter(event => ridgeShape(event).warning).length;
+  if (shapeFlags) {
+    const badge = node('span', `⚠ ${shapeFlags}`, 'badge warning');
+    badge.title = `${shapeFlags} ridge${shapeFlags === 1 ? '' : 's'} with a gap or non-monotonic shape flag`;
+    flags.append(badge);
+  }
+  for (const warning of groupEvidenceWarnings(groupQualityFor(entry.groupId, value.job_id))) {
+    const badge = node('span', warning.label === 'Broad frequency span' ? 'wide span' : 'low shared', 'badge warning');
+    badge.title = warning.note;
+    flags.append(badge);
+  }
+  if (!flags.children.length) flags.append(node('span', '—', 'muted'));
+  return flags;
+}
+
 function renderGroupReview(value) {
   const container = $('group-review');
   if (!container) return;
   container.replaceChildren();
-  const entries = groupIdentityEntries(value);
-  if (!entries.length) return;
-  const counts = {good: 0, bad: 0, unreviewed: 0, targets: 0};
+  const groups = eventGroups(value);
+  if (!groups.size) return;
+  const entries = orderedGroups(groups, value.job_id).map(([groupId, group]) => ({
+    groupId, group, start: groupStartTime(group),
+  }));
+  const counts = {all: entries.length, good: 0, bad: 0, unreviewed: 0, targets: 0};
   for (const entry of entries) {
     const state = groupReviewFor(entry.groupId, value);
     counts[state.real_curve] += 1;
     if (state.target) counts.targets += 1;
   }
-  const head = node('div', undefined, 'overview-review-head');
-  const title = node('div');
-  title.append(node('h3', 'Curve groups'));
-  title.append(node('p', `${entries.length} groups · ${counts.good} good · ${counts.bad} bad · ${counts.targets} targets. Good groups are re-measured and searched; targets identify the moments you care about.`, 'overview-review-summary'));
-  const action = node('div');
-  const analyze = node('button', `Analyze good groups${counts.good ? ` (${counts.good})` : ''}`, 'secondary');
+  const matches = entry => {
+    const state = groupReviewFor(entry.groupId, value);
+    if (groupFilter === 'targets') return state.target;
+    return groupFilter === 'all' || state.real_curve === groupFilter;
+  };
+  const toolbar = node('div', undefined, 'review-toolbar');
+  toolbar.setAttribute('role', 'toolbar');
+  toolbar.setAttribute('aria-label', 'Curve group review');
+  const countsLine = node('div', undefined, 'review-counts');
+  countsLine.append(node('strong', `${counts.all} groups`));
+  countsLine.append(node('span', `${counts.good} good`, 'count-good'));
+  countsLine.append(node('span', `${counts.bad} bad`, 'count-bad'));
+  countsLine.append(node('span', `${counts.unreviewed} unreviewed`, 'count-unreviewed'));
+  countsLine.append(node('span', `★ ${counts.targets} target${counts.targets === 1 ? '' : 's'}`, 'count-targets'));
+  const filterRow = node('div', undefined, 'review-filters');
+  filterRow.setAttribute('role', 'group');
+  filterRow.setAttribute('aria-label', 'Group filters');
+  for (const [key, label, count] of [
+    ['all', 'All', counts.all], ['unreviewed', 'Unreviewed', counts.unreviewed],
+    ['good', 'Good', counts.good], ['bad', 'Bad', counts.bad], ['targets', 'Targets', counts.targets],
+  ]) {
+    const button = node('button', undefined, 'filter-button');
+    button.type = 'button';
+    button.dataset.filter = key;
+    button.setAttribute('aria-pressed', String(groupFilter === key));
+    button.append(document.createTextNode(label), node('span', String(count), 'filter-count'));
+    button.addEventListener('click', () => {
+      groupFilter = key;
+      if (renderedJob) renderOverview(renderedJob, true);
+    });
+    filterRow.append(button);
+  }
+  const shortcut = node('span', 'j/k move · g good · b bad · t target', 'shortcut-hint');
+  shortcut.setAttribute('aria-hidden', 'true');
+  const analyze = node('button', `Analyze good groups (${counts.good})`, 'analyze-button');
   analyze.id = 'overview-analyze';
   analyze.type = 'button';
   analyze.disabled = counts.good === 0 || reanalysisPending;
   analyze.addEventListener('click', () => startGroupReanalysis(counts.good, analyze));
-  action.append(analyze);
-  head.append(title, action);
-  container.append(head);
-  for (const entry of entries) {
+  const toolbarTop = node('div', undefined, 'review-toolbar-top');
+  toolbarTop.append(countsLine, filterRow, shortcut);
+  toolbar.append(toolbarTop, analyze);
+  container.append(toolbar);
+
+  const tableWrap = node('div', undefined, 'group-table-wrap');
+  const table = node('table', undefined, 'group-table');
+  const thead = node('thead');
+  const headRow = node('tr');
+  for (const [label, cls] of [['Group', 'col-group'], ['Time', 'col-time'], ['Band', 'col-band'],
+    ['Ridges', 'col-ridges'], ['Real curve', 'col-curve'], ['Target', 'col-target'], ['Flags', 'col-flags']]) {
+    const th = node('th', label, cls);
+    th.scope = 'col';
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = node('tbody');
+  const visible = entries.filter(matches);
+  for (const entry of visible) {
     const state = groupReviewFor(entry.groupId, value);
-    const row = node('div', undefined, `overview-group-row${state.real_curve === 'bad' ? ' bad' : ''}${entry.groupId === selectedGroup ? ' selected' : ''}`);
+    const row = node('tr', undefined, `group-row ${state.real_curve}${state.target ? ' target' : ''}${entry.groupId === selectedGroup ? ' selected' : ''}`);
     row.dataset.groupId = entry.groupId;
     row.title = entry.groupId;
-    row.addEventListener('click', () => {
-      selectedGroup = selectedGroup === entry.groupId ? null : entry.groupId;
-      renderOverview(renderedJob, true);
+    row.tabIndex = 0;
+    row.setAttribute('aria-selected', String(entry.groupId === selectedGroup));
+    row.addEventListener('click', () => selectGroup(entry.groupId, {scroll: true}));
+    row.addEventListener('keydown', key => {
+      if (key.key === 'Enter' || key.key === ' ') {
+        key.preventDefault();
+        selectGroup(entry.groupId, {scroll: true});
+      }
     });
+    const groupCell = node('td', undefined, 'group-cell');
+    groupCell.dataset.label = 'Group';
     const swatch = node('span', '', 'overview-group-swatch');
     swatch.style.background = groupColor(entry.groupId, value);
-    const name = node('div');
-    name.append(node('span', groupShortLabel(value, entry.groupId), 'overview-group-name'));
-    name.append(node('span', ` · ${groupStateLabel(state.real_curve)}${state.target ? ' · target' : ''}`, 'overview-group-meta'));
+    const labelWrap = node('span', undefined, 'group-label');
+    labelWrap.append(node('span', state.target ? '★' : '', 'group-star'));
+    labelWrap.append(node('span', groupShortLabel(value, entry.groupId), 'overview-group-name'));
+    groupCell.append(swatch, labelWrap);
     const end = Math.max(...entry.group.map(event => event.end_s));
     const low = Math.min(...entry.group.map(event => event.band_hz[0]));
     const high = Math.max(...entry.group.map(event => event.band_hz[1]));
-    const meta = node('div', `${formatEventSeconds(entry.start)}–${formatEventSeconds(end)} s · ${Math.round(low)}–${Math.round(high)} Hz · ${entry.group.length} ridges`, 'overview-group-meta');
-    const controls = node('div', '', 'overview-group-controls');
-    const select = document.createElement('select');
+    const timeCell = node('td', `${formatEventSeconds(entry.start)}–${formatEventSeconds(end)} s`, 'group-meta');
+    timeCell.dataset.label = 'Time';
+    const bandCell = node('td', `${Math.round(low)}–${Math.round(high)} Hz`, 'group-meta');
+    bandCell.dataset.label = 'Band';
+    const ridgeCell = node('td', String(entry.group.length), 'group-meta');
+    ridgeCell.dataset.label = 'Ridges';
+    const curveCell = node('td', undefined, 'group-curve');
+    curveCell.dataset.label = 'Real curve';
+    const select = node('select', undefined, 'review-select');
+    select.dataset.groupId = entry.groupId;
     select.setAttribute('aria-label', `Real curve for ${groupShortLabel(value, entry.groupId)}`);
     for (const [optionValue, optionLabel] of [['good', 'Good'], ['bad', 'Bad'], ['unreviewed', 'Unreviewed']]) {
       const option = node('option', optionLabel);
@@ -791,30 +1022,40 @@ function renderGroupReview(value) {
       select.append(option);
     }
     select.value = state.real_curve;
-    const targetLabel = node('label');
+    select.addEventListener('click', event => event.stopPropagation());
+    select.addEventListener('change', () => {
+      selectGroup(entry.groupId, {scroll: true});
+      const realCurve = select.value;
+      target.disabled = realCurve !== 'good';
+      if (realCurve !== 'good') target.checked = false;
+      saveGroupReview(entry.groupId, realCurve, target.checked);
+    });
+    curveCell.append(select);
+    const targetCell = node('td', undefined, 'group-target');
+    targetCell.dataset.label = 'Target';
     const target = document.createElement('input');
     target.type = 'checkbox';
+    target.className = 'target-check';
+    target.dataset.groupId = entry.groupId;
     target.checked = !!state.target;
     target.disabled = state.real_curve !== 'good';
-    targetLabel.append(target, document.createTextNode(' Target'));
-    const commit = () => {
-      const realCurve = select.value;
-      const wanted = target.checked && realCurve === 'good';
-      saveGroupReview(entry.groupId, realCurve, wanted);
-    };
-    select.addEventListener('change', () => {
-      target.disabled = select.value !== 'good';
-      if (select.value !== 'good') target.checked = false;
-      commit();
-    });
-    target.addEventListener('change', commit);
-    select.addEventListener('click', event => event.stopPropagation());
+    target.setAttribute('aria-label', `Target ${groupShortLabel(value, entry.groupId)}`);
+    target.title = 'Mark this good group as a reanalysis target';
     target.addEventListener('click', event => event.stopPropagation());
-    controls.append(select, targetLabel);
-    row.append(swatch, name, meta, controls);
-    row.hidden = hideFalsePositives && state.real_curve === 'bad';
-    container.append(row);
+    target.addEventListener('change', () => {
+      selectGroup(entry.groupId, {scroll: true});
+      saveGroupReview(entry.groupId, 'good', target.checked);
+    });
+    targetCell.append(target);
+    const flagsCell = node('td');
+    flagsCell.dataset.label = 'Flags';
+    flagsCell.append(groupFlagsCell(entry, value));
+    row.append(groupCell, timeCell, bandCell, ridgeCell, curveCell, targetCell, flagsCell);
+    tbody.append(row);
   }
+  table.append(thead, tbody);
+  tableWrap.append(table);
+  container.append(tableWrap);
 }
 
 async function saveGroupReview(groupId, realCurve, target) {
@@ -1177,12 +1418,55 @@ function editableTarget(target) {
     || (target instanceof HTMLElement && target.isContentEditable);
 }
 
+async function applyGroupLabel(groupId, label) {
+  if (!groupId || !renderedJob) return;
+  const state = groupReviewFor(groupId, renderedJob);
+  await saveGroupReview(groupId, label, label === 'good' ? state.target : false);
+  if (selectedGroup === groupId) focusGroupRow(groupId);
+}
+
+async function toggleGroupTarget(groupId) {
+  if (!groupId || !renderedJob) return;
+  const state = groupReviewFor(groupId, renderedJob);
+  await saveGroupReview(groupId, 'good', state.real_curve === 'good' ? !state.target : true);
+  if (selectedGroup === groupId) focusGroupRow(groupId);
+}
+
+function handleGroupReviewKey(event) {
+  const key = event.key.toLowerCase();
+  if (event.repeat && (key === 'g' || key === 'b' || key === 't')) return;
+  if (key === 'j' || key === 'arrowdown') {
+    if (!visibleGroupIds().length) return;
+    event.preventDefault();
+    stepGroup(1);
+  } else if (key === 'k' || key === 'arrowup') {
+    if (!visibleGroupIds().length) return;
+    event.preventDefault();
+    stepGroup(-1);
+  } else if (key === 'g' || key === 'b') {
+    const groupId = reviewedGroupId();
+    if (!groupId) return;
+    event.preventDefault();
+    if (selectedGroup !== groupId) selectGroup(groupId, {scroll: true});
+    void applyGroupLabel(groupId, key === 'g' ? 'good' : 'bad');
+  } else if (key === 't') {
+    const groupId = reviewedGroupId();
+    if (!groupId) return;
+    event.preventDefault();
+    if (selectedGroup !== groupId) selectGroup(groupId, {scroll: true});
+    void toggleGroupTarget(groupId);
+  }
+}
+
 document.addEventListener('keydown', event => {
-  if (GROUP_REVIEW_MODE) return;
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
   if (editableTarget(event.target)) return;
   if ($('lightbox')?.open) return;
   if (!activeJob) return;
+  if (GROUP_REVIEW_MODE) {
+    handleGroupReviewKey(event);
+    return;
+  }
   if (event.key === 'j' || event.key === 'ArrowDown') {
     if (!renderedEventCards().length) return;
     event.preventDefault();
@@ -1362,7 +1646,13 @@ function renderEvents(value, force = false) {
   eventsSignature = signature;
   const container = $('events');
   container.replaceChildren();
-  if (!value.events?.length) return;
+  const wrapper = $('measured-evidence');
+  if (wrapper) wrapper.hidden = !value.events?.length;
+  if (!value.events?.length) {
+    const summary = $('measured-summary');
+    if (summary) summary.textContent = 'Measured curve evidence';
+    return;
+  }
   const groups = eventGroups(value);
   const groupEntries = orderedGroups(groups, value.job_id);
   const all = value.events;
@@ -1378,12 +1668,14 @@ function renderEvents(value, force = false) {
     groupCounts[state.real_curve] += 1;
     if (state.target) groupCounts.targets += 1;
   }
+  const summary = $('measured-summary');
+  if (summary) summary.textContent = `Measured curve evidence · ${groups.size} groups · ${all.length} ridges · ${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}`;
   const header = node('div', undefined, 'section-row event-section-head');
   const title = node('div');
-  title.append(node('h3', `${groups.size} curve groups · ${all.length} ridge records`));
-  title.append(node('p', `${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} targets · ${flaggedCount} shape/gap warnings. Review the groups above; the detailed ridges remain evidence.`, 'help'));
+  title.append(node('h3', `${groups.size} groups · ${all.length} ridges · ${flaggedCount} shape flags`));
+  title.append(node('p', `${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}.`, 'help'));
   if (allCollapsed && all.length > 30) {
-    title.append(node('p', 'Large recording: groups start collapsed. Expand a group with its chevron, or use Expand all groups.', 'help'));
+    title.append(node('p', 'Large recording: groups start collapsed. Use Expand all groups.', 'help'));
   }
   header.append(title);
   const actions = node('div', undefined, 'event-actions');
@@ -1398,6 +1690,7 @@ function renderEvents(value, force = false) {
     groupSort = sortSelect.value;
     try { localStorage.setItem('dopplergeist-group-sort', groupSort); } catch (_) { /* optional */ }
     renderEvents(renderedJob, true);
+    renderOverview(renderedJob, true);
   });
   sortLabel.append(sortSelect);
   actions.append(sortLabel);
@@ -1443,7 +1736,10 @@ function renderEvents(value, force = false) {
   actions.append(collapseButton);
   header.append(actions); container.append(header);
   if (artifactJob === value.job_id && !hasArtifact(value.job_id, 'discovery/event-media.json')) {
-    container.append(node('p', 'This job has no per-curve media index; it was analyzed before images and audio excerpts were generated. The measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
+    const reviewedEvents = value.events.some(event => /^review-group-\d+$/.test(event.event_id));
+    container.append(node('p', reviewedEvents
+      ? 'Reviewed event images and ridge CSVs are saved under reviewed-events/.'
+      : 'This job has no per-curve media index; the measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
   }
   const renderedCards = new Map();
   for (const [groupId, group] of groupEntries) {
@@ -1571,10 +1867,13 @@ async function readGuidance(value) {
       detail.append(list); card.append(detail); panel.append(card);
     }
     panel.hidden = false;
+    const wrapper = $('guidance-details');
+    if (wrapper) wrapper.hidden = false;
   } catch (_) {
     if (id !== activeJob || renderedJob !== value) return;
     $('guidance').replaceChildren(node('p', 'Next steps could not be read. The saved result and artifacts remain available.', 'help'));
     $('guidance').hidden = false;
+    $('guidance-details').hidden = false;
   }
 }
 async function poll(id) {
@@ -1592,11 +1891,17 @@ async function poll(id) {
   } catch (error) {
     if (id !== activeJob) return;
     $('connection').textContent = `Could not read this job: ${error.message}. Start the service with the same jobs directory to reconnect.`;
+    if (!renderedJob || renderedJob.job_id !== id) {
+      setJobMode(false);
+      $('job').hidden = true;
+      $('empty').hidden = false;
+    }
     timer = setTimeout(() => poll(id), 5000);
   }
 }
 function selectJob(id) {
   activeJob = id;
+  setJobMode(true);
   resetEvidence();
   eventsSignature = '';
   history.replaceState(null, '', `/?job=${encodeURIComponent(id)}`);
@@ -1662,6 +1967,22 @@ if (lightbox) {
     if (click.target === lightbox) lightbox.close();
   });
 }
+$('new-analysis').addEventListener('click', leaveJob);
+$('overview-full-band').addEventListener('change', event => {
+  overviewFullBand = event.target.checked;
+  if (!renderedJob) return;
+  renderOverview(renderedJob, true);
+  if (selectedGroup) focusGroupInOverview(selectedGroup);
+});
+let overviewResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(overviewResizeTimer);
+  overviewResizeTimer = setTimeout(() => {
+    if (!renderedJob) return;
+    renderOverview(renderedJob, true);
+    if (selectedGroup) focusGroupInOverview(selectedGroup);
+  }, 150);
+});
 renderRecent();
 const savedJob = new URLSearchParams(location.search).get('job');
 if (savedJob && /^[0-9a-f]{32}$/.test(savedJob)) selectJob(savedJob);
@@ -1755,6 +2076,7 @@ function initMap() {
     return;
   }
   map = L.map('map', {maxBoundsViscosity: 1});
+  searchMap = map;
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18, noWrap: true,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
