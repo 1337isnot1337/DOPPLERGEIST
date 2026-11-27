@@ -11,7 +11,9 @@ import math
 from pathlib import Path
 
 from .event_reviews import read_reviews
+from .group_merges import read_group_merges
 from .group_reviews import read_group_reviews
+from .manual_lines import read_manual_lines
 
 EXPORT_SCHEMA_VERSION = 1
 
@@ -31,9 +33,15 @@ CSV_COLUMNS = (
     "band_low_hz",
     "band_high_hz",
     "group_id",
+    "merged_group_id",
     "group_real_curve",
     "group_target",
     "group_note",
+    "manual_line",
+    "manual_f0_hz",
+    "manual_speed_mps",
+    "manual_slant_range_m",
+    "manual_cpa_receive_s",
     "review_label",
     "review_note",
     "source_sha256",
@@ -207,6 +215,10 @@ def build_review_export(job_dir):
     reviews = read_reviews(directory)
     event_records = result.get("events") if isinstance(result.get("events"), list) else []
     group_reviews = read_group_reviews(directory, event_records)
+    merges = read_group_merges(directory)["merges"]
+    manual_lines = read_manual_lines(directory)["lines"]
+    member_to_merged = {member: entry["merged_id"]
+                        for entry in merges for member in entry["member_ids"]}
     media = _media_index(directory)
     media_events = media.get("events") if isinstance(media.get("events"), dict) else {}
     media_groups = media.get("groups") if isinstance(media.get("groups"), dict) else {}
@@ -216,6 +228,10 @@ def build_review_export(job_dir):
         "source_sha256": _source_hash(result, directory),
         "review": result.get("review"),
         "group_reviews": group_reviews["groups"],
+        "group_merges": merges,
+        "manual_lines": {group_id: {name: entry[name] for name in
+                                    ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")}
+                         for group_id, entry in manual_lines.items()},
         "events": [],
     }
     for event in event_records:
@@ -225,8 +241,12 @@ def build_review_export(job_dir):
         if not isinstance(event_id, str) or not event_id:
             continue
         group_id = event.get("harmonic_group_id") or event_id
+        merged_group_id = member_to_merged.get(group_id)
+        logical_id = merged_group_id or group_id
         review = reviews["labels"].get(event_id, {})
-        group_review = group_reviews["groups"].get(group_id, {})
+        group_review = (group_reviews["groups"].get(logical_id)
+                        or group_reviews["groups"].get(group_id, {}))
+        manual = manual_lines.get(logical_id) or manual_lines.get(group_id)
         group_evidence = _group_evidence(media_groups.get(group_id))
         event_export = {
             "event_id": event_id,
@@ -234,6 +254,7 @@ def build_review_export(job_dir):
             "end_s": event.get("end_s"),
             "band_hz": event.get("band_hz"),
             "group_id": group_id,
+            "merged_group_id": merged_group_id,
             "harmonic_group_id": event.get("harmonic_group_id"),
             "review": {
                 "label": review.get("label", "unreviewed"),
@@ -244,6 +265,9 @@ def build_review_export(job_dir):
                 "target": bool(group_review.get("target", False)),
                 "note": group_review.get("note", ""),
             },
+            "manual_line": ({name: manual[name] for name in
+                             ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")}
+                            if manual else None),
             "quality": event.get("quality") if isinstance(event.get("quality"), dict) else {},
             "group_evidence": group_evidence,
             "shape": _ridge_shape(event),
@@ -282,9 +306,15 @@ def review_export_csv(job_dir):
             "band_low_hz": band[0] if len(band) > 0 else None,
             "band_high_hz": band[1] if len(band) > 1 else None,
             "group_id": event["group_id"],
+            "merged_group_id": event.get("merged_group_id"),
             "group_real_curve": event["group_review"]["real_curve"],
             "group_target": event["group_review"]["target"],
             "group_note": event["group_review"]["note"],
+            "manual_line": "yes" if event.get("manual_line") else "",
+            "manual_f0_hz": (event.get("manual_line") or {}).get("f0_hz"),
+            "manual_speed_mps": (event.get("manual_line") or {}).get("speed_mps"),
+            "manual_slant_range_m": (event.get("manual_line") or {}).get("slant_range_m"),
+            "manual_cpa_receive_s": (event.get("manual_line") or {}).get("cpa_receive_s"),
             "review_label": event["review"]["label"],
             "review_note": event["review"]["note"],
             "source_sha256": export["source_sha256"],

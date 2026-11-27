@@ -17,7 +17,9 @@ import uuid
 
 from .contracts import validate_request, validate_result
 from .event_reviews import false_positive_ids
+from .group_merges import expand_group_id, read_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
+from .manual_lines import read_manual_lines
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -377,21 +379,40 @@ class JobManager:
             return self.submit(request, source, input_path.stat().st_size, suffix=input_path.suffix)
 
     def reanalyze_groups(self, job_id):
-        """Re-measure reviewed good groups and search them in a new job."""
+        """Re-measure reviewed good groups and search them in a new job.
+
+        Merged groups expand to all their member events and produce exactly one
+        reviewed group. A persisted manual line replaces audio measurement for
+        that group. The source job is only read.
+        """
         directory = self.directory(job_id)
         current = self.get(job_id)
         events = current.get("events", [])
         if not events:
             raise ValueError("This job has no curve groups to analyze")
         reviews = read_group_reviews(directory, events)
-        good = sorted(group_id for group_id, entry in reviews["groups"].items()
-                      if entry["real_curve"] == "good")
-        if not good:
-            raise ValueError("Mark at least one curve group good first")
+        merges = read_group_merges(directory)["merges"]
+        manual_lines = read_manual_lines(directory)["lines"]
         groups = {}
         for event in events:
             group_id = event.get("harmonic_group_id") or event["event_id"]
             groups.setdefault(group_id, []).append(event)
+        member_to_merged = {member: entry["merged_id"]
+                            for entry in merges for member in entry["member_ids"]}
+        logical = {group_id: group for group_id, group in groups.items()
+                   if group_id not in member_to_merged}
+        merged_ids = set()
+        for entry in merges:
+            members = [groups[group_id] for group_id in entry["member_ids"] if group_id in groups]
+            if not members:
+                continue
+            merged_id = entry["merged_id"]
+            logical[merged_id] = [event for group in members for event in group]
+            merged_ids.add(merged_id)
+        good = sorted(group_id for group_id in logical
+                      if reviews["groups"].get(group_id, {}).get("real_curve") == "good")
+        if not good:
+            raise ValueError("Mark at least one curve group good first")
         duration = (current.get("recording") or {}).get("duration_s")
         if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
                 or not math.isfinite(duration) or duration <= 0):
@@ -401,9 +422,11 @@ class JobManager:
                 raise ValueError(f"Saved recording duration is unreadable: {exc}") from exc
         reviewed = []
         for group_id in good:
-            members = groups.get(group_id, [])
+            members = logical.get(group_id, [])
             if not members:
                 continue
+            member_group_ids = expand_group_id(group_id, merges)
+            merged = group_id in merged_ids
             start = max(0.0, min(event["start_s"] for event in members) - 30.0)
             end = min(float(duration), max(event["end_s"] for event in members) + 30.0)
             if end <= start:
@@ -431,7 +454,11 @@ class JobManager:
                 cluster = [(anchor_low, anchor_high)]
             band_low = min(low for low, _ in cluster)
             band_high = max(high for _, high in cluster)
-            reviewed.append({
+            logical_band = [
+                max(20.0, min(float(event["band_hz"][0]) for event in members)),
+                min(8000.0, max(float(event["band_hz"][1]) for event in members)),
+            ]
+            entry = {
                 "group_id": group_id,
                 "start_s": start,
                 "end_s": end,
@@ -440,7 +467,24 @@ class JobManager:
                 "source_event_ids": [event["event_id"] for event in members],
                 "max_slope_hz_s": 15.0,
                 "max_up_slope_hz_s": 0.5,
-            })
+            }
+            if merged:
+                # The measurement band follows the dominant fundamental cluster;
+                # the union band is reported separately so unrelated members are
+                # not silently hidden.
+                entry["merged"] = True
+                entry["member_group_ids"] = member_group_ids
+                entry["merged_band_hz"] = logical_band
+            manual = manual_lines.get(group_id)
+            if manual:
+                # The manual line was validated against the logical group's band,
+                # which can be wider than the dominant cluster. Use that band for
+                # the synthetic ridge as well, so a valid user line is not
+                # filtered away by a narrower automatic measurement band.
+                entry["band_hz"] = list(logical_band)
+                entry["manual_line"] = {name: manual[name] for name in
+                                        ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")}
+            reviewed.append(entry)
         if not reviewed:
             raise ValueError("None of the good groups has usable event measurements")
         try:
@@ -472,6 +516,10 @@ class JobManager:
                     target = new_directory / "discovery" / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, target)
+            for name in ("group-merges.json", "manual-lines.json"):
+                source = directory / name
+                if source.is_file():
+                    shutil.copyfile(source, new_directory / name)
             write_group_reviews(new_directory, reviews["groups"])
 
         with input_path.open("rb") as source:

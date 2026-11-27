@@ -127,7 +127,10 @@ def test_group_quality_guards_empty_single_and_disjoint_ridges():
         "ridge_count": 0, "shared_observation_fraction": 0.0,
         "harmonic_support": 0.0, "time_overlap_fraction": 0.0,
         "frequency_span_ratio": 1.0, "flagged_ridges": [],
-        "plausibility_score": 0.0,
+        "plausibility_score": 0.0, "doppler_shape_valid": 1.0,
+        "doppler_shape_reason": "empty",
+        "doppler_shape_invalid_ridges": [],
+        "doppler_shape_invalid_sample_fraction": 0.0,
     }
 
     single = _group_quality_evidence([measured_event()], settings)

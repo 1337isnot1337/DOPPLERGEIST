@@ -165,6 +165,18 @@ def _interval(value, name, low=0):
         raise ValueError(f"{name} must be strictly increasing")
 
 
+def _manual_line(value, name):
+    """Validate a user-assisted straight-pass line without inventing physics."""
+    line = _record(value, ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s"))
+    _number(line["f0_hz"], f"{name} f0_hz", 20.0)
+    # Above the speed of sound the straight-pass retarded-time model is not a
+    # monotonic aircraft Doppler curve for this workflow.
+    _number(line["speed_mps"], f"{name} speed_mps", 10.0, 342.999999999)
+    _number(line["slant_range_m"], f"{name} slant_range_m", 50.0)
+    _number(line["cpa_receive_s"], f"{name} cpa_receive_s", 0)
+    return line
+
+
 def utc_timestamp(value):
     """Parse an explicit ISO timestamp; naive timestamps and epoch guesses fail."""
     _text(value, "UTC timestamp")
@@ -206,7 +218,8 @@ def validate_request(value):
         for index, group in enumerate(reviewed, 1):
             group = _record(group, ("group_id", "start_s", "end_s", "band_hz"),
                             ("target", "source_event_ids", "max_slope_hz_s",
-                             "max_up_slope_hz_s", "note"))
+                             "max_up_slope_hz_s", "note", "manual_line",
+                             "member_group_ids", "merged_band_hz", "merged"))
             _text(group["group_id"], f"reviewed group {index} group_id")
             if group["group_id"] in seen_groups:
                 raise ValueError("reviewed_groups must not repeat a group ID")
@@ -228,6 +241,20 @@ def validate_request(value):
                     _text(event_id, f"reviewed group {index} source event ID")
             if "note" in group and (not isinstance(group["note"], str) or len(group["note"]) > 2000):
                 raise ValueError(f"reviewed group {index} note must be at most 2000 characters")
+            if "manual_line" in group:
+                group["manual_line"] = _manual_line(
+                    group["manual_line"], f"reviewed group {index} manual_line")
+            if "member_group_ids" in group:
+                members = group["member_group_ids"]
+                if not isinstance(members, list) or not members:
+                    raise ValueError(f"reviewed group {index} member_group_ids must be a nonempty list")
+                for member in members:
+                    _text(member, f"reviewed group {index} member group ID")
+            if "merged_band_hz" in group:
+                _interval(group["merged_band_hz"],
+                          f"reviewed group {index} merged_band_hz", low=1e-12)
+            if "merged" in group and type(group["merged"]) is not bool:
+                raise ValueError(f"reviewed group {index} merged must be boolean")
             normalized_reviewed.append(group)
         request["reviewed_groups"] = normalized_reviewed
     source_job_id = request.get("review_source_job_id")
@@ -276,7 +303,8 @@ def validate_request(value):
 
 
 def validate_event(value):
-    optional = ("harmonic_group_id", "cpa_receive_s", "f0_range_hz", "speed_range_mps", "slant_range_m", "quality")
+    optional = ("harmonic_group_id", "cpa_receive_s", "f0_range_hz", "speed_range_mps", "slant_range_m", "quality",
+                "manual_line")
     event = _record(value, ("event_id", "start_s", "end_s", "band_hz", "ridge"), optional)
     _text(event["event_id"], "event_id")
     _interval([event["start_s"], event["end_s"]], "event time")
@@ -285,6 +313,8 @@ def validate_event(value):
         _text(event["harmonic_group_id"], "harmonic_group_id")
     if "cpa_receive_s" in event:
         _number(event["cpa_receive_s"], "cpa_receive_s", 0)
+    if "manual_line" in event and event["manual_line"] is not True:
+        raise ValueError("manual_line must be true when present")
     for name in ("f0_range_hz", "speed_range_mps", "slant_range_m"):
         if name in event:
             _interval(event[name], name, low=1e-12)
@@ -410,7 +440,8 @@ def validate_result(value):
         seen_groups = set()
         for index, group in enumerate(group_review["groups"], 1):
             group = _record(group, ("group_id", "event_id", "real_curve", "target",
-                                    "start_s", "end_s", "band_hz"), ("note",))
+                                    "start_s", "end_s", "band_hz"),
+                            ("note", "manual_line", "member_group_ids", "merged_band_hz", "merged"))
             _text(group["group_id"], f"group_review group {index} group_id")
             _text(group["event_id"], f"group_review group {index} event_id")
             if group["group_id"] in seen_groups:
@@ -427,6 +458,20 @@ def validate_result(value):
             if group["end_s"] <= group["start_s"]:
                 raise ValueError("group_review end_s must be after start_s")
             _interval(group["band_hz"], f"group_review group {index} band_hz", low=1e-12)
+            if "manual_line" in group:
+                group["manual_line"] = _manual_line(
+                    group["manual_line"], f"group_review group {index} manual_line")
+            if "member_group_ids" in group:
+                members = group["member_group_ids"]
+                if not isinstance(members, list) or not members:
+                    raise ValueError(f"group_review group {index} member_group_ids must be a nonempty list")
+                for member in members:
+                    _text(member, f"group_review group {index} member group ID")
+            if "merged_band_hz" in group:
+                _interval(group["merged_band_hz"],
+                          f"group_review group {index} merged_band_hz", low=1e-12)
+            if "merged" in group and type(group["merged"]) is not bool:
+                raise ValueError(f"group_review group {index} merged must be boolean")
             if "note" in group and (not isinstance(group["note"], str) or len(group["note"]) > 2000):
                 raise ValueError("group_review note must be at most 2000 characters")
             normalized_groups.append(group)

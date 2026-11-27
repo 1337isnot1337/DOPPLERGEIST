@@ -3,6 +3,7 @@ import csv
 import io
 import json
 
+from dopplergeist.group_merges import merged_id_for
 from dopplergeist.review_export import (
     CSV_COLUMNS, GROUP_QUALITY_FIELDS, build_review_export, review_export_csv,
 )
@@ -201,3 +202,35 @@ def test_export_rejects_media_paths_outside_the_job(tmp_path):
     directory = write_job(tmp_path)
     first = build_review_export(directory)["events"][1]
     assert first["media"] == {"image": None, "ridge_csv": None}
+
+
+def test_export_uses_merged_group_id_and_manual_line(tmp_path):
+    directory = write_job(tmp_path)
+    merged_id = merged_id_for(["group-a", "group-b"])
+    (directory / "group-merges.json").write_text(json.dumps({
+        "schema_version": 1,
+        "merges": [{"merged_id": merged_id,
+                    "member_ids": ["group-a", "group-b"],
+                    "created_utc": "2026-01-01T00:00:00Z"}],
+    }))
+    (directory / "manual-lines.json").write_text(json.dumps({
+        "schema_version": 1,
+        "lines": {merged_id: {
+            "f0_hz": 120.0, "speed_mps": 120.0, "slant_range_m": 4000.0,
+            "cpa_receive_s": 2500.0, "user_assisted": True,
+            "updated_utc": "2026-01-01T00:00:00Z",
+        }},
+    }))
+    value = build_review_export(directory)
+
+    assert value["group_merges"][0]["merged_id"] == merged_id
+    assert value["manual_lines"][merged_id]["f0_hz"] == 120.0
+    for event in value["events"]:
+        assert event["group_id"] in {"group-a", "group-b"}
+        assert event["merged_group_id"] == merged_id
+        assert event["manual_line"]["cpa_receive_s"] == 2500.0
+
+    rows = list(csv.DictReader(io.StringIO(review_export_csv(directory))))
+    assert rows[0]["merged_group_id"] == merged_id
+    assert rows[0]["manual_line"] == "yes"
+    assert rows[0]["manual_f0_hz"] == "120.0"

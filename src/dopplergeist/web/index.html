@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DOPPLERGEIST · Aircraft sound locator</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/leaflet.css"><script src="/leaflet.js" defer></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DOPPLERGEIST · Aircraft sound locator</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/leaflet.css"><script src="/leaflet.js" defer></script><script src="/app.js" defer></script></head>
 <body>
 <header><a href="/" class="brand">DOPPLER<span>GEIST</span></a><span class="tag">Aircraft sound → location evidence</span><button id="new-analysis" class="secondary header-button" type="button" hidden>+ New analysis</button></header>
 <main>
@@ -62,4 +62,25 @@
 </div>
 <section id="recent-panel" class="recent" hidden><h2>Recent jobs on this browser</h2><ul id="recent"></ul></section>
 <footer>Scores rank hypotheses; they are not probabilities. An inconclusive result can include alternatives without supporting a precise location.</footer>
-</main><dialog id="lightbox" class="lightbox" aria-label="Full-resolution evidence image"><button id="lightbox-close" type="button" aria-label="Close full-resolution image">×</button><img id="lightbox-image" alt=""></dialog></body></html>
+</main><dialog id="lightbox" class="lightbox" aria-label="Full-resolution evidence image"><button id="lightbox-close" type="button" aria-label="Close full-resolution image">×</button><img id="lightbox-image" alt=""></dialog>
+<dialog id="group-focus" class="group-focus" aria-labelledby="group-focus-title">
+<div class="group-focus-head">
+<div class="group-focus-heading"><h3 id="group-focus-title">Group</h3><span id="group-focus-state" class="badge">Unreviewed</span><span id="group-focus-position" class="help"></span></div>
+<div class="group-focus-nav"><button id="group-focus-prev" class="secondary" type="button" title="Previous group" aria-label="Previous group">←</button><button id="group-focus-next" class="secondary" type="button" title="Next group" aria-label="Next group">→</button><button id="group-focus-close" class="secondary group-focus-close" type="button" aria-label="Close group focus">×</button></div>
+</div>
+<p id="group-focus-meta" class="help group-focus-meta"></p>
+<div id="group-focus-flags" class="group-flags group-focus-flags"></div>
+<div class="group-focus-frame"><div id="group-focus-y-axis" class="overview-y-axis group-focus-y-axis" aria-hidden="true"></div><div id="group-focus-scroll" class="group-focus-scroll"><div id="group-focus-canvas" class="group-focus-canvas"><div id="group-focus-image-wrap" class="overview-image-wrap group-focus-image-wrap"><div id="group-focus-image-stack" class="overview-image-stack"><img id="group-focus-image" alt="Zoomed spectrogram for the selected curve group"></div><svg id="group-focus-svg" preserveAspectRatio="none" aria-label="Zoomed measured curves and manual Doppler line"></svg></div><div id="group-focus-x-axis" class="overview-x-axis" aria-hidden="true"></div></div></div></div>
+<div class="group-focus-controls"><label class="inline-control" for="group-focus-curve">Real curve</label><select id="group-focus-curve" aria-label="Real curve label for this group"><option value="good">Good</option><option value="bad">Bad</option><option value="unreviewed">Unreviewed</option></select><label class="inline-control" for="group-focus-target"><input id="group-focus-target" type="checkbox"> Target</label><span id="group-focus-merge-info" class="help"></span><button id="group-focus-unmerge" class="secondary" type="button" hidden>Unmerge</button></div>
+<section class="manual-line" aria-labelledby="manual-line-heading">
+<div class="manual-line-head"><h4 id="manual-line-heading">Manual Doppler line</h4><span class="badge warning">user-assisted</span><span id="manual-line-status" class="help" role="status" aria-live="polite"></span></div>
+<p class="help">Straight-pass model. The curve is monotonic; reanalysis uses these parameters instead of measuring the recording. Sliders stay inside this group's time and band.</p>
+<div class="manual-grid">
+<label for="manual-f0">f0 <output id="manual-f0-value"></output><input id="manual-f0" type="range" step="0.5"></label>
+<label for="manual-speed">Speed <output id="manual-speed-value"></output><input id="manual-speed" type="range" step="1"></label>
+<label for="manual-slant">Slant range <output id="manual-slant-value"></output><input id="manual-slant" type="range" step="10"></label>
+<label for="manual-cpa">CPA receive time <output id="manual-cpa-value"></output><input id="manual-cpa" type="range" step="0.5"></label>
+</div>
+<div class="manual-actions"><button id="manual-auto" class="secondary" type="button">Auto from measurement</button><button id="manual-reset" class="secondary" type="button">Reset</button><button id="manual-use" type="button">Use this line</button></div>
+</section>
+</dialog></body></html>

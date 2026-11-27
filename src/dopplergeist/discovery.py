@@ -18,6 +18,7 @@ from scipy import ndimage, optimize, signal
 
 from .audio import Spectrum
 from .contracts import validate_event
+from .doppler_shape import classify_event, classify_group
 
 _HARMONIC_RATIOS = sorted({a / b for a in range(2, 9) for b in range(1, a) if a / b >= 1.2})
 _NORMALIZATION_FUNCTIONS = (np.median, np.abs, np.maximum, np.clip, np.isfinite)
@@ -306,13 +307,34 @@ def _quality_median_frequency(points):
     return value if math.isfinite(value) and value > 0 else 0.0
 
 
+_SHAPE_REASON_CODES = {"u_turn": 1, "turn_shape": 2, "increasing_not_straight_pass": 3}
+
+
+def _apply_shape_evidence(quality, shape):
+    """Add report-only Doppler shape fields without replacing supplied keys.
+
+    Event quality values must be finite numbers under the event contract, so the
+    qualitative reason is encoded: 1 sustains a U with a decreasing net trend,
+    2 is another turn shape, 3 is a clearly increasing line, and 0 means usable
+    or unjudged.
+    """
+    quality.setdefault("doppler_shape_valid", 1.0 if shape["valid"] else 0.0)
+    quality.setdefault("doppler_shape_code", float(_SHAPE_REASON_CODES.get(shape["reason"], 0)))
+    quality.setdefault("doppler_reversals", float(shape["direction_reversals"]))
+    quality.setdefault("doppler_excursion_hz", float(shape["excursion_hz"]))
+    quality.setdefault("doppler_monotonic_fraction", float(shape["monotonic_fraction"]))
+    return quality
+
+
 def _event_quality_evidence(event, settings):
     """Return deterministic inspectability fields for one measured ridge.
 
-    Existing quality keys are preserved. Missing fields are added from the
-    measured ridge only; no threshold, acceptance decision, search, scoring or
-    ranking uses these values. Scores are bounded review heuristics in [0, 1],
-    not probabilities and not calibrated detector confidences.
+    Existing quality keys are preserved. Missing legacy fields are added from
+    the measured ridge only; the legacy scores below are report-only and no
+    threshold, acceptance decision, search, scoring or ranking uses them. The
+    separately named ``doppler_shape_*`` fields are the explicit shape gate
+    consumed by :func:`matching.prepare_events`; they remain numeric evidence,
+    not probabilities or calibrated detector confidences.
 
     Let ``d`` be the spacing between consecutive measured samples and
     ``resolution_hz`` the event's frequency resolution:
@@ -337,8 +359,20 @@ def _event_quality_evidence(event, settings):
       ``jump_scale_hz = max(2 * resolution_hz, 0.01 * median frequency)`` and the
       direction fraction counts significant smoothed changes sharing the
       dominant sign.
+    - ``doppler_shape_valid``: 1.0 when the ridge is a usable monotonic
+      decreasing or unjudged fragment, 0.0 for a sustained U/turn or a clearly
+      increasing line. This is the explicit shape gate, separate from the
+      report-only score above.
+    - ``doppler_shape_code``: 0 for usable/unjudged, 1 for a U with a
+      decreasing net trend, 2 for another turn shape and 3 for a clearly
+      increasing line. Numeric because event-quality values are numbers.
+    - ``doppler_reversals``, ``doppler_excursion_hz`` and
+      ``doppler_monotonic_fraction``: the matching :mod:`doppler_shape`
+      evidence. ``doppler_reversals`` counts persistent alternating legs, so
+      flat jitter and isolated spikes do not inflate it.
     """
     quality = dict(event.get("quality") or {})
+    shape = classify_event(event)
     points = _ridge_array(event)
     fallback = {"max_gap_s": 0.0, "fragment_count": 1, "max_frequency_jump_hz": 0.0,
                 "direction_reversals": 0, "plateau_fraction": 1.0,
@@ -346,7 +380,7 @@ def _event_quality_evidence(event, settings):
     if points.ndim != 2 or len(points) < 2:
         for name, value in fallback.items():
             quality.setdefault(name, value)
-        return quality
+        return _apply_shape_evidence(quality, shape)
 
     order = np.argsort(points[:, 0], kind="stable")
     t, f = points[order, 0], points[order, 1]
@@ -405,7 +439,7 @@ def _event_quality_evidence(event, settings):
                "continuity_score": continuity_score, "shape_score": shape_score}
     for name, value in metrics.items():
         quality.setdefault(name, value)
-    return quality
+    return _apply_shape_evidence(quality, shape)
 
 
 def _event_with_quality_evidence(event, settings):
@@ -458,11 +492,12 @@ def _harmonic_pair_support(first, second):
 
 
 def _group_quality_evidence(group, settings):
-    """Return deterministic, report-only evidence for one exported group.
+    """Return deterministic evidence for one exported group.
 
     The group is a set of measured ridges, not an aircraft or an independently
-    confirmed flyover. All values are heuristics; none changes grouping,
-    detection, search, scoring or ranking.
+    confirmed flyover. All values are heuristics. The legacy plausibility and
+    support fields are report-only; the ``doppler_shape_*`` fields are the
+    explicit shape gate consumed by :func:`matching.prepare_events`.
 
     - ``ridge_count``: number of exported ridges.
     - ``shared_observation_fraction``: fraction of group time bins containing
@@ -486,13 +521,25 @@ def _group_quality_evidence(group, settings):
       0.20 * harmonic_support + 0.20 * shared_observation_fraction + 0.15 *
       time_overlap_fraction + 0.15 * unflagged fraction``, clipped to [0, 1]. It
       is not a probability or a physical validation.
+    - ``doppler_shape_valid``: 1.0 when the group's measured ridges support one
+      monotonic decreasing curve, 0.0 when at least 25% of its samples lie on
+      strongly U/turn-shaped ridges. ``doppler_shape_reason``,
+      ``doppler_shape_invalid_ridges`` and
+      ``doppler_shape_invalid_sample_fraction`` report the same evidence. This
+      is the explicit shape gate used by matching, not the report-only
+      plausibility score.
     """
     events = list(group)
+    group_shape = classify_group(events)
     empty = {"ridge_count": 0, "shared_observation_fraction": 0.0,
              "harmonic_support": 0.0, "time_overlap_fraction": 0.0,
              "frequency_span_ratio": 1.0, "flagged_ridges": [],
              "plausibility_score": 0.0}
     if not events:
+        empty["doppler_shape_valid"] = 1.0 if group_shape["valid"] else 0.0
+        empty["doppler_shape_reason"] = str(group_shape["reason"])
+        empty["doppler_shape_invalid_ridges"] = []
+        empty["doppler_shape_invalid_sample_fraction"] = 0.0
         return empty
 
     qualities = [_event_quality_evidence(event, settings) for event in events]
@@ -553,7 +600,11 @@ def _group_quality_evidence(group, settings):
             "harmonic_support": harmonic_support,
             "time_overlap_fraction": time_overlap_fraction,
             "frequency_span_ratio": float(frequency_span_ratio),
-            "flagged_ridges": flagged, "plausibility_score": plausibility_score}
+            "flagged_ridges": flagged, "plausibility_score": plausibility_score,
+            "doppler_shape_valid": 1.0 if group_shape["valid"] else 0.0,
+            "doppler_shape_reason": str(group_shape["reason"]),
+            "doppler_shape_invalid_ridges": list(group_shape["invalid_ridges"]),
+            "doppler_shape_invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])}
 
 
 def _group_proposal_metadata(group_metadata, group_id):

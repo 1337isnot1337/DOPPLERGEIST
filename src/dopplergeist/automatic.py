@@ -391,12 +391,104 @@ def _deduplicate_events(events):
 
 
 def _measure_reviewed_groups(request, output, reviewed_groups, progress):
-    """Re-measure each explicit group window/band into one searchable event."""
+    """Re-measure each explicit group window/band into one searchable event.
+
+    Groups with a persisted manual line bypass :func:`audio.measure`: the user's
+    straight-pass parameters define the event ridge and are reported as
+    user-assisted quality fields.
+    """
     import numpy as np
     from .audio import measure
+    from .geometry import straight_doppler
 
     events, failures = [], []
     for index, group in enumerate(reviewed_groups, 1):
+        manual = group.get("manual_line")
+        if manual:
+            start, end = float(group["start_s"]), float(group["end_s"])
+            low, high = (float(value) for value in group["band_hz"])
+            step = 0.5
+            span = end - start
+            if span <= 0:
+                failures.append(f"Reviewed group {index} has no usable time span.")
+                continue
+            if span < 1.5:
+                step = span / 4.0
+            times = np.arange(start, end + step * 0.5, step)
+            times = times[times <= end + 1e-9]
+            if len(times) == 0 or times[-1] < end - 1e-9:
+                times = np.append(times, end)
+            frequencies = straight_doppler(times, float(manual["f0_hz"]),
+                                           float(manual["speed_mps"]),
+                                           float(manual["slant_range_m"]),
+                                           float(manual["cpa_receive_s"]))
+            keep = np.isfinite(frequencies) & (frequencies >= low) & (frequencies <= high)
+            ridge = [{"time_s": float(time_s), "frequency_hz": float(frequency_hz),
+                      "weight": 1.0}
+                     for time_s, frequency_hz in zip(times[keep], frequencies[keep])]
+            ridge_step = max(1, math.ceil(len(ridge) / 60))
+            if ridge_step > 1:
+                last = ridge[-1]
+                ridge = ridge[::ridge_step]
+                if ridge[-1]["time_s"] != last["time_s"]:
+                    ridge.append(last)
+            if len(ridge) < 3:
+                failures.append(
+                    f"Reviewed group {index} manual line stays outside the group band "
+                    f"({low:g}..{high:g} Hz) over the group time.")
+                continue
+            if any(after["time_s"] <= before["time_s"] for before, after in zip(ridge, ridge[1:])):
+                failures.append(f"Reviewed group {index} manual line is not monotonic in time.")
+                continue
+            quality = {
+                "f0_hz": float(manual["f0_hz"]),
+                "speed_mps": float(manual["speed_mps"]),
+                "slant_range_m": float(manual["slant_range_m"]),
+                "cpa_receive_s": float(manual["cpa_receive_s"]),
+                "manual_line": 1.0,
+                "window_s": 2.0,
+                "hop_s": step * ridge_step,
+            }
+            event = {
+                "event_id": f"review-group-{index}",
+                "start_s": start,
+                "end_s": end,
+                "band_hz": [low, high],
+                "ridge": ridge,
+                "harmonic_group_id": group["group_id"],
+                "cpa_receive_s": float(manual["cpa_receive_s"]),
+                "manual_line": True,
+                "quality": quality,
+            }
+            f0 = float(manual["f0_hz"])
+            speed = float(manual["speed_mps"])
+            slant = float(manual["slant_range_m"])
+            event["f0_range_hz"] = [max(20.0, f0 * 0.98), f0 * 1.02]
+            event["speed_range_mps"] = [max(10.0, speed * 0.95), min(340.0, speed * 1.05)]
+            event["slant_range_m"] = [max(50.0, slant * 0.90), slant * 1.10]
+            prefix = output / "reviewed-events" / f"group-{index}"
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            np.savetxt(prefix.with_suffix(".csv"),
+                       np.column_stack(([point["time_s"] for point in ridge],
+                                        [point["frequency_hz"] for point in ridge],
+                                        [point["weight"] for point in ridge])),
+                       delimiter=",", header="time_s,frequency_hz,weight", comments="")
+            write_json(prefix.with_suffix(".json"), {
+                "schema_version": 1,
+                "manual_line": True,
+                "user_assisted": True,
+                "group_id": group["group_id"],
+                "parameters": {name: quality[name] for name in
+                               ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")},
+                "start_s": start,
+                "end_s": end,
+                "band_hz": [low, high],
+                "ridge_points": len(ridge),
+            })
+            events.append(validate_event(event))
+            progress("review", min(0.34, 0.20 + 0.10 * index),
+                     message=f"Used the manual Doppler line for reviewed group {index}.")
+            continue
         settings = {
             "start_s": group["start_s"],
             "end_s": group["end_s"],
@@ -478,6 +570,9 @@ def _group_review_record(request, reviewed_groups, events):
             "end_s": float(group["end_s"]),
             "band_hz": [float(group["band_hz"][0]), float(group["band_hz"][1])],
         }
+        for name in ("manual_line", "member_group_ids", "merged_band_hz", "merged"):
+            if name in group:
+                entry[name] = group[name]
         groups.append(entry)
         if entry["target"]:
             target_event_ids.append(entry["event_id"])
@@ -589,6 +684,7 @@ def _search(request, recording, events, output, config, search_progress, acquisi
             f"Acoustic proposals could not be reconciled for matching: {exc}. "
             "The saved discovery diagnostics retain all detected ridges; no location search was performed."
         ) from exc
+    shape_exclusions = list(getattr(prepared, "shape_exclusions", ()))
     window = recording.metadata["time_window"]
     lo, hi = (utc_timestamp(window[name]).timestamp() for name in ("start_utc", "end_utc"))
     filters = {"association": "subsets", **config.get("filters", {})}
@@ -659,6 +755,11 @@ def _search(request, recording, events, output, config, search_progress, acquisi
                              scoring=scoring, filters=filters, input_hashes=hashes, crs=profile.crs,
                              workers=config.get("search_workers"),
                              search_progress=search_progress, **geographic_options)
+    if shape_exclusions:
+        # The shape gate is acoustic coverage, not a search-budget limit. Keep
+        # the exclusions on the report so the coverage decision can state that
+        # some proposals were not represented in the location search.
+        report["shape_exclusions"] = shape_exclusions
     provenance = {"flight_indexes": [index.report for index in indexes],
                   "terrain": terrain.provenance() if hasattr(terrain, "provenance") else hashes}
     if receiver_mask is not None:
@@ -725,6 +826,20 @@ def _coverage(request, search, config):
     if search.get("aircraft_classification_incomplete"):
         search_complete = False
         limitations.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
+    shape_exclusions = search.get("shape_exclusions")
+    if isinstance(shape_exclusions, list) and shape_exclusions:
+        search_complete = False
+        excluded_groups = sum(1 for item in shape_exclusions
+                              if isinstance(item, dict) and item.get("kind") == "group")
+        excluded_ridges = sum(len(item.get("invalid_ridges") or [])
+                              for item in shape_exclusions
+                              if isinstance(item, dict) and item.get("kind") != "group")
+        limitations.append(
+            f"The Doppler shape gate excluded {excluded_groups} proposal "
+            f"group{'' if excluded_groups == 1 else 's'} and {excluded_ridges} "
+            f"ridge{'' if excluded_ridges == 1 else 's'} as sustained U/turns or "
+            "clearly increasing lines; their acoustic support is not represented "
+            "in the location search.")
     if any(name in search for name in ("model_support_complete", "model_support", "model_assessment_complete")):
         support = search.get("model_support")
         count_names = ("unsupported_cpa_track_evaluations", "unclassified_score_candidates",

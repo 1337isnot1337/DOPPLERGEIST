@@ -4,6 +4,9 @@ const terminal = new Set(['needs_input', 'succeeded', 'inconclusive', 'failed', 
 let activeJob = null, renderedJob = null, timer = null, maxBytes = 100 * 1024 * 1024;
 let artifactJob = null, artifactPaths = new Set(), artifactMeta = new Map(), mediaJob = null, mediaIndex = null;
 let reviews = {schema_version: 1, labels: {}}, groupReviews = {schema_version: 1, groups: {}}, evidenceKey = '';
+let groupMerges = {schema_version: 1, merges: []}, manualLines = {schema_version: 1, lines: {}};
+let mergeSelection = new Set(), focusGroupId = null, focusGeometry = null, focusLine = null, focusLineSaved = false, focusLineGroup = null, focusLineDirty = false;
+let focusCropCache = new Map(), focusCropPending = new Map();
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
 let selectedGroup = null, overviewJob = null, overviewMeta = null;
@@ -30,6 +33,12 @@ function resetEvidence() {
   mediaJob = null; mediaIndex = null;
   reviews = {schema_version: 1, labels: {}};
   groupReviews = {schema_version: 1, groups: {}};
+  groupMerges = {schema_version: 1, merges: []};
+  manualLines = {schema_version: 1, lines: {}};
+  mergeSelection = new Set(); focusGroupId = null; focusGeometry = null; focusLine = null; focusLineSaved = false; focusLineGroup = null; focusLineDirty = false;
+  focusCropCache = new Map(); focusCropPending = new Map();
+  const focusDialog = $('group-focus');
+  if (focusDialog?.open) focusDialog.close();
   selectedGroup = null; overviewJob = null; overviewMeta = null;
   overviewFullBand = false;
   const fullBand = $('overview-full-band');
@@ -207,14 +216,18 @@ async function refreshEvidence(id, value, force = false) {
   if (!force && key === evidenceKey) return;
   evidenceKey = key;
   try {
-    const [reviewValue, artifactValue, groupValue] = await Promise.all([
+    const [reviewValue, artifactValue, groupValue, mergeValue, lineValue] = await Promise.all([
       api(`/api/jobs/${id}/reviews`),
       api(`/api/jobs/${id}/artifacts`),
       api(`/api/jobs/${id}/group-reviews`).catch(() => ({schema_version: 1, groups: {}})),
+      api(`/api/jobs/${id}/group-merges`).catch(() => ({schema_version: 1, merges: []})),
+      api(`/api/jobs/${id}/manual-lines`).catch(() => ({schema_version: 1, lines: {}})),
     ]);
     if (id !== activeJob) return;
     reviews = reviewValue;
     groupReviews = groupValue;
+    groupMerges = mergeValue;
+    manualLines = lineValue;
     renderArtifacts(id, artifactValue.artifacts, value.status);
     await loadMediaIndex(id);
     await loadOverview(id);
@@ -481,6 +494,77 @@ function eventGroups(value) {
   return groups;
 }
 
+function mergeEntries() {
+  return Array.isArray(groupMerges?.merges) ? groupMerges.merges : [];
+}
+
+function mergedMemberIds(groupId) {
+  const entry = mergeEntries().find(item => item.merged_id === groupId);
+  return entry ? entry.member_ids.slice() : null;
+}
+
+function memberToMerge() {
+  const mapping = new Map();
+  for (const entry of mergeEntries()) {
+    for (const member of entry.member_ids || []) mapping.set(member, entry.merged_id);
+  }
+  return mapping;
+}
+
+function logicalGroupEntries(value) {
+  const raw = eventGroups(value);
+  const memberMap = memberToMerge();
+  const entries = [];
+  let order = 0;
+  for (const [groupId, group] of raw) {
+    if (memberMap.has(groupId)) continue;
+    entries.push({groupId, group, memberIds: [groupId], merged: false, order: order++});
+  }
+  for (const merge of mergeEntries()) {
+    const memberIds = (merge.member_ids || []).filter(groupId => raw.has(groupId));
+    if (!memberIds.length) continue;
+    entries.push({
+      groupId: merge.merged_id,
+      group: memberIds.flatMap(groupId => raw.get(groupId)),
+      memberIds,
+      merged: true,
+      order: order++,
+    });
+  }
+  return entries;
+}
+
+function logicalGroupEntriesOrdered(value) {
+  const entries = logicalGroupEntries(value);
+  const byId = new Map(entries.map(entry => [entry.groupId, entry]));
+  return orderedGroups(new Map(entries.map(entry => [entry.groupId, entry.group])), value.job_id)
+    .map(([groupId]) => byId.get(groupId))
+    .filter(Boolean);
+}
+
+function groupEndTime(group) {
+  let end = -Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.end_s)) end = Math.max(end, event.end_s);
+  }
+  return end;
+}
+
+function groupBand(group) {
+  let low = Infinity, high = -Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.band_hz?.[0])) low = Math.min(low, event.band_hz[0]);
+    if (Number.isFinite(event.band_hz?.[1])) high = Math.max(high, event.band_hz[1]);
+  }
+  return [low, high];
+}
+
+function rawGroupShortLabel(value, groupId) {
+  const ids = [...eventGroups(value).keys()];
+  const index = ids.indexOf(groupId);
+  return index < 0 ? 'G?' : `G${index + 1}`;
+}
+
 function groupMediaFor(groupId, jobId) {
   return mediaJob === jobId ? mediaIndex?.groups?.[groupId] || null : null;
 }
@@ -606,9 +690,9 @@ const GROUP_COLORS = ['#39ff14', '#00e5ff', '#ffe600', '#ff3df2', '#ff7a00',
 const svgElement = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
 
 function groupIdentityEntries(value) {
-  const groups = eventGroups(value);
-  return [...groups.entries()]
-    .map(([groupId, group], order) => ({groupId, group, order, start: groupStartTime(group)}))
+  const entries = logicalGroupEntries(value);
+  return entries
+    .map(entry => ({...entry, start: groupStartTime(entry.group)}))
     .sort((left, right) => (left.start - right.start) || (left.order - right.order));
 }
 
@@ -629,7 +713,8 @@ function groupReviewFor(groupId, value = renderedJob) {
 
 function groupShortLabel(value, groupId) {
   const index = groupIdentityEntries(value).findIndex(entry => entry.groupId === groupId);
-  return index < 0 ? 'G?' : `G${index + 1}`;
+  const entry = groupIdentityEntries(value)[index];
+  return index < 0 ? 'G?' : `${entry?.merged ? 'M' : 'G'}${index + 1}`;
 }
 
 function groupStateLabel(state) {
@@ -888,7 +973,32 @@ function renderOverview(value, force = false) {
       : 'Full spectrogram not generated for this job; the group review and detailed curves below are still available.';
   }
   renderGroupReview(value);
+  if (focusGroupId && $('group-focus')?.open) renderGroupFocus();
   if (scroll && !force) scroll.scrollLeft = left;
+}
+
+function entryEvidenceWarnings(entry, jobId) {
+  const warnings = [];
+  const seen = new Set();
+  for (const groupId of entry.memberIds || [entry.groupId]) {
+    for (const warning of groupEvidenceWarnings(groupQualityFor(groupId, jobId))) {
+      if (seen.has(warning.label)) continue;
+      seen.add(warning.label);
+      warnings.push(warning);
+    }
+  }
+  return warnings;
+}
+
+function entryFlaggedCount(entry, jobId) {
+  let total = null;
+  for (const groupId of entry.memberIds || [entry.groupId]) {
+    const quality = groupQualityFor(groupId, jobId);
+    if (Number.isFinite(quality?.flagged_ridges)) {
+      total = (total || 0) + quality.flagged_ridges;
+    }
+  }
+  return total ?? entry.group.filter(event => ridgeShape(event).warning).length;
 }
 
 function groupFlagsCell(entry, value) {
@@ -899,9 +1009,14 @@ function groupFlagsCell(entry, value) {
     badge.title = `${shapeFlags} ridge${shapeFlags === 1 ? '' : 's'} with a gap or non-monotonic shape flag`;
     flags.append(badge);
   }
-  for (const warning of groupEvidenceWarnings(groupQualityFor(entry.groupId, value.job_id))) {
+  for (const warning of entryEvidenceWarnings(entry, value.job_id)) {
     const badge = node('span', warning.label === 'Broad frequency span' ? 'wide span' : 'low shared', 'badge warning');
     badge.title = warning.note;
+    flags.append(badge);
+  }
+  if (manualLines.lines?.[entry.groupId]) {
+    const badge = node('span', 'manual', 'badge warning');
+    badge.title = 'A user-assisted manual Doppler line is saved for this group.';
     flags.append(badge);
   }
   if (!flags.children.length) flags.append(node('span', '—', 'muted'));
@@ -912,11 +1027,10 @@ function renderGroupReview(value) {
   const container = $('group-review');
   if (!container) return;
   container.replaceChildren();
-  const groups = eventGroups(value);
-  if (!groups.size) return;
-  const entries = orderedGroups(groups, value.job_id).map(([groupId, group]) => ({
-    groupId, group, start: groupStartTime(group),
+  const entries = logicalGroupEntriesOrdered(value).map(entry => ({
+    ...entry, start: groupStartTime(entry.group),
   }));
+  if (!entries.length) return;
   const counts = {all: entries.length, good: 0, bad: 0, unreviewed: 0, targets: 0};
   for (const entry of entries) {
     const state = groupReviewFor(entry.groupId, value);
@@ -955,6 +1069,22 @@ function renderGroupReview(value) {
     });
     filterRow.append(button);
   }
+  const mergeControls = node('div', undefined, 'merge-controls');
+  const selectedCount = mergeSelection.size;
+  const mergeButton = node('button', `Merge selected${selectedCount ? ` (${selectedCount})` : ''}`,
+    'secondary merge-button');
+  mergeButton.type = 'button';
+  mergeButton.disabled = selectedCount < 2;
+  mergeButton.title = 'Merge two or more groups into one persistent review and search unit.';
+  mergeButton.addEventListener('click', () => mergeGroupsSelected(mergeButton));
+  const clearSelection = node('button', 'Clear', 'secondary clear-selection');
+  clearSelection.type = 'button';
+  clearSelection.disabled = selectedCount === 0;
+  clearSelection.addEventListener('click', () => {
+    mergeSelection.clear();
+    if (renderedJob) renderOverview(renderedJob, true);
+  });
+  mergeControls.append(mergeButton, clearSelection);
   const shortcut = node('span', 'j/k move · g good · b bad · t target', 'shortcut-hint');
   shortcut.setAttribute('aria-hidden', 'true');
   const analyze = node('button', `Analyze good groups (${counts.good})`, 'analyze-button');
@@ -963,7 +1093,7 @@ function renderGroupReview(value) {
   analyze.disabled = counts.good === 0 || reanalysisPending;
   analyze.addEventListener('click', () => startGroupReanalysis(counts.good, analyze));
   const toolbarTop = node('div', undefined, 'review-toolbar-top');
-  toolbarTop.append(countsLine, filterRow, shortcut);
+  toolbarTop.append(countsLine, filterRow, mergeControls, shortcut);
   toolbar.append(toolbarTop, analyze);
   container.append(toolbar);
 
@@ -971,8 +1101,9 @@ function renderGroupReview(value) {
   const table = node('table', undefined, 'group-table');
   const thead = node('thead');
   const headRow = node('tr');
-  for (const [label, cls] of [['Group', 'col-group'], ['Time', 'col-time'], ['Band', 'col-band'],
-    ['Ridges', 'col-ridges'], ['Real curve', 'col-curve'], ['Target', 'col-target'], ['Flags', 'col-flags']]) {
+  for (const [label, cls] of [['Sel', 'col-select'], ['Group', 'col-group'], ['Time', 'col-time'],
+    ['Band', 'col-band'], ['Ridges', 'col-ridges'], ['Real curve', 'col-curve'],
+    ['Target', 'col-target'], ['Flags', 'col-flags']]) {
     const th = node('th', label, cls);
     th.scope = 'col';
     headRow.append(th);
@@ -982,18 +1113,38 @@ function renderGroupReview(value) {
   const visible = entries.filter(matches);
   for (const entry of visible) {
     const state = groupReviewFor(entry.groupId, value);
-    const row = node('tr', undefined, `group-row ${state.real_curve}${state.target ? ' target' : ''}${entry.groupId === selectedGroup ? ' selected' : ''}`);
+    const row = node('tr', undefined, `group-row ${state.real_curve}${state.target ? ' target' : ''}${entry.merged ? ' merged' : ''}${entry.groupId === selectedGroup ? ' selected' : ''}`);
     row.dataset.groupId = entry.groupId;
-    row.title = entry.groupId;
+    row.title = entry.merged ? `Merged from ${entry.memberIds.join(', ')}` : entry.groupId;
     row.tabIndex = 0;
     row.setAttribute('aria-selected', String(entry.groupId === selectedGroup));
-    row.addEventListener('click', () => selectGroup(entry.groupId, {scroll: true}));
+    row.addEventListener('click', click => {
+      if (click.target.closest('input, select, button, a')) return;
+      selectGroup(entry.groupId, {scroll: true});
+      openGroupFocus(entry.groupId);
+    });
     row.addEventListener('keydown', key => {
       if (key.key === 'Enter' || key.key === ' ') {
         key.preventDefault();
         selectGroup(entry.groupId, {scroll: true});
+        openGroupFocus(entry.groupId);
       }
     });
+    const selectCell = node('td', undefined, 'group-select');
+    selectCell.dataset.label = 'Select';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'merge-check';
+    checkbox.dataset.groupId = entry.groupId;
+    checkbox.checked = mergeSelection.has(entry.groupId);
+    checkbox.setAttribute('aria-label', `Select ${groupShortLabel(value, entry.groupId)} for merging`);
+    checkbox.addEventListener('click', click => click.stopPropagation());
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) mergeSelection.add(entry.groupId);
+      else mergeSelection.delete(entry.groupId);
+      renderOverview(renderedJob, true);
+    });
+    selectCell.append(checkbox);
     const groupCell = node('td', undefined, 'group-cell');
     groupCell.dataset.label = 'Group';
     const swatch = node('span', '', 'overview-group-swatch');
@@ -1001,10 +1152,24 @@ function renderGroupReview(value) {
     const labelWrap = node('span', undefined, 'group-label');
     labelWrap.append(node('span', state.target ? '★' : '', 'group-star'));
     labelWrap.append(node('span', groupShortLabel(value, entry.groupId), 'overview-group-name'));
+    if (entry.merged) {
+      const members = entry.memberIds.map(groupId => rawGroupShortLabel(value, groupId)).join(' + ');
+      labelWrap.append(node('span', `${entry.memberIds.length} groups`, 'merged-count'));
+      labelWrap.append(node('span', members, 'merged-members'));
+    }
     groupCell.append(swatch, labelWrap);
-    const end = Math.max(...entry.group.map(event => event.end_s));
-    const low = Math.min(...entry.group.map(event => event.band_hz[0]));
-    const high = Math.max(...entry.group.map(event => event.band_hz[1]));
+    if (entry.merged) {
+      const unmerge = node('button', 'Unmerge', 'secondary row-unmerge');
+      unmerge.type = 'button';
+      unmerge.title = `Restore the original member groups: ${entry.memberIds.join(', ')}`;
+      unmerge.addEventListener('click', click => {
+        click.stopPropagation();
+        unmergeGroup(entry.groupId);
+      });
+      groupCell.append(unmerge);
+    }
+    const end = groupEndTime(entry.group);
+    const [low, high] = groupBand(entry.group);
     const timeCell = node('td', `${formatEventSeconds(entry.start)}–${formatEventSeconds(end)} s`, 'group-meta');
     timeCell.dataset.label = 'Time';
     const bandCell = node('td', `${Math.round(low)}–${Math.round(high)} Hz`, 'group-meta');
@@ -1050,12 +1215,648 @@ function renderGroupReview(value) {
     const flagsCell = node('td');
     flagsCell.dataset.label = 'Flags';
     flagsCell.append(groupFlagsCell(entry, value));
-    row.append(groupCell, timeCell, bandCell, ridgeCell, curveCell, targetCell, flagsCell);
+    row.append(selectCell, groupCell, timeCell, bandCell, ridgeCell, curveCell, targetCell, flagsCell);
     tbody.append(row);
   }
   table.append(thead, tbody);
   tableWrap.append(table);
   container.append(tableWrap);
+}
+
+async function mergeGroupsSelected(button) {
+  if (!activeJob || mergeSelection.size < 2) return;
+  const memberIds = [...mergeSelection].sort();
+  button.disabled = true;
+  try {
+    const value = await api(`/api/jobs/${activeJob}/group-merges`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({member_ids: memberIds}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    groupMerges = value;
+    mergeSelection.clear();
+    evidenceKey = '';
+    const merged = value.merges.find(entry => entry.member_ids.join(',') === memberIds.join(','));
+    if (merged) selectedGroup = merged.merged_id;
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+  } catch (error) {
+    $('connection').textContent = `Could not merge groups: ${error.message}`;
+    button.disabled = false;
+  }
+}
+
+async function unmergeGroup(mergedId) {
+  if (!activeJob) return;
+  try {
+    const value = await api(`/api/jobs/${activeJob}/group-merges/unmerge`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({merged_id: mergedId}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    groupMerges = value;
+    for (const groupId of [...mergeSelection]) {
+      if (groupId === mergedId) mergeSelection.delete(groupId);
+    }
+    if (selectedGroup === mergedId) selectedGroup = null;
+    evidenceKey = '';
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+    if ($('group-focus')?.open) {
+      const fallback = groupIdentityEntries(renderedJob)[0]?.groupId;
+      if (fallback) openGroupFocus(fallback); else $('group-focus').close();
+    }
+  } catch (error) {
+    $('connection').textContent = `Could not unmerge groups: ${error.message}`;
+  }
+}
+
+const SOUND_SPEED_MPS = 343.0;
+
+function straightDoppler(time, f0, speed, slant, cpa) {
+  const c = SOUND_SPEED_MPS;
+  const u = time - cpa + slant / c;
+  const beta = speed / c;
+  const tau = (u - Math.sqrt((beta * u) ** 2 + (1 - beta * beta) * (slant / c) ** 2))
+    / (1 - beta * beta);
+  const radial = speed * speed * tau / Math.sqrt(slant * slant + (speed * tau) ** 2);
+  return f0 * c / (c + radial);
+}
+
+function entryForFocus(groupId = focusGroupId) {
+  if (!renderedJob || !groupId) return null;
+  return groupIdentityEntries(renderedJob).find(entry => entry.groupId === groupId) || null;
+}
+
+function focusCropMetaFor(jobId, groupId) {
+  if (!jobId || !groupId) return null;
+  return focusCropCache.get(`${jobId}:${groupId}`) || null;
+}
+
+async function loadFocusCrop(entry) {
+  const jobId = renderedJob?.job_id;
+  if (!jobId || !entry) return null;
+  const key = `${jobId}:${entry.groupId}`;
+  if (focusCropCache.has(key)) return focusCropCache.get(key);
+  if (focusCropPending.has(key)) return focusCropPending.get(key);
+  const request = api(`/api/jobs/${jobId}/group-spectrogram?group_id=${encodeURIComponent(entry.groupId)}`)
+    .then(value => {
+      if (!value || typeof value.image !== 'string'
+          || !Number.isFinite(value.start_s) || !Number.isFinite(value.end_s)
+          || !Array.isArray(value.frequency_hz) || value.frequency_hz.length !== 2
+          || !value.frequency_hz.every(Number.isFinite)
+          || !Number.isFinite(value.width) || !Number.isFinite(value.height)) return null;
+      const meta = {
+        image: value.image,
+        width: value.width,
+        height: value.height,
+        start_s: value.start_s,
+        end_s: value.end_s,
+        frequency_hz: value.frequency_hz.slice(),
+        scale: value.scale === 'linear' ? 'linear' : 'log',
+        source: typeof value.source === 'string' ? value.source : '',
+      };
+      focusCropCache.set(key, meta);
+      return meta;
+    })
+    .catch(() => {
+      // A job without decoded high-rate samples keeps the overview crop. Cache
+      // the miss so polling does not retry the render on every refresh.
+      focusCropCache.set(key, null);
+      return null;
+    })
+    .finally(() => focusCropPending.delete(key));
+  focusCropPending.set(key, request);
+  return request;
+}
+
+function focusFrequencyTicks(meta, crop) {
+  if (meta.scale !== 'linear') {
+    return [40, 80, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 4000, 6000, 8000]
+      .filter(frequency => frequency >= crop.f0 && frequency <= crop.f1);
+  }
+  const span = Math.max(1e-9, crop.f1 - crop.f0);
+  const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000];
+  const step = steps.find(candidate => span / candidate <= 8) || 10000;
+  const ticks = [];
+  const first = Math.ceil(crop.f0 / step) * step;
+  for (let frequency = first; frequency <= crop.f1 + 1e-9; frequency += step) {
+    ticks.push(Number(frequency.toFixed(6)));
+  }
+  return ticks;
+}
+
+function formatFrequencyTick(frequency) {
+  return Math.abs(frequency - Math.round(frequency)) < 1e-6
+    ? String(Math.round(frequency)) : frequency.toFixed(1);
+}
+
+function infoNumber(value, fallback = NaN) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function medianNumber(values) {
+  const ordered = values.filter(Number.isFinite).sort((left, right) => left - right);
+  return ordered.length ? ordered[Math.floor(ordered.length / 2)] : NaN;
+}
+
+function focusCrop(entry, meta) {
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const duration = Math.max(1e-9, meta.end_s - meta.start_s);
+  const timePad = Math.max(2, (end - start) * 0.12);
+  let t0 = Math.max(meta.start_s, start - timePad);
+  let t1 = Math.min(meta.end_s, end + timePad);
+  const minimumSpan = Math.max(3, (12 * duration) / Math.max(1, meta.width));
+  if (t1 - t0 < minimumSpan) {
+    const centre = 0.5 * (t0 + t1);
+    t0 = Math.max(meta.start_s, centre - minimumSpan / 2);
+    t1 = Math.min(meta.end_s, t0 + minimumSpan);
+    if (t1 - t0 < minimumSpan) t0 = Math.max(meta.start_s, t1 - minimumSpan);
+  }
+  const [metaLow, metaHigh] = meta.frequency_hz;
+  let f0 = Math.max(metaLow, bandLow * 0.85);
+  let f1 = Math.min(metaHigh, bandHigh * 1.18);
+  const minimumRatio = 1.04;
+  if (f1 / Math.max(1e-9, f0) < minimumRatio) {
+    const centre = Math.sqrt(Math.max(1e-9, f0) * f1);
+    f0 = Math.max(metaLow, centre / Math.sqrt(minimumRatio));
+    f1 = Math.min(metaHigh, centre * Math.sqrt(minimumRatio));
+  }
+  const fractions = {
+    left: (t0 - meta.start_s) / duration,
+    right: (t1 - meta.start_s) / duration,
+    top: overviewFreqY(meta, f1) / meta.height,
+    bottom: overviewFreqY(meta, f0) / meta.height,
+  };
+  return {
+    t0, t1, f0, f1,
+    x0: fractions.left * meta.width,
+    x1: fractions.right * meta.width,
+    y0: fractions.top * meta.height,
+    y1: fractions.bottom * meta.height,
+    cropW: Math.max(1e-9, (fractions.right - fractions.left) * meta.width),
+    cropH: Math.max(1e-9, (fractions.bottom - fractions.top) * meta.height),
+  };
+}
+
+function niceTimeStep(span) {
+  for (const step of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600]) {
+    if (span / step <= 7) return step;
+  }
+  return 900;
+}
+
+function formatClock(seconds) {
+  const minutes = Math.floor(Math.max(0, seconds) / 60);
+  const rest = Math.max(0, seconds) - minutes * 60;
+  return `${minutes}:${rest.toFixed(rest < 10 ? 1 : 0).padStart(rest < 10 ? 4 : 2, '0')}`;
+}
+
+function openGroupFocus(groupId) {
+  if (!renderedJob) return;
+  const entry = entryForFocus(groupId);
+  if (!entry) return;
+  const dialog = $('group-focus');
+  if (!dialog) return;
+  if (focusGroupId !== groupId) {
+    focusGroupId = groupId;
+    focusLine = null;
+    focusLineSaved = false;
+    focusLineGroup = null;
+    focusLineDirty = false;
+  }
+  if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
+  else dialog.hidden = false;
+  renderGroupFocus();
+  const jobId = renderedJob.job_id;
+  loadFocusCrop(entry).then(meta => {
+    if (!meta || activeJob !== jobId || focusGroupId !== entry.groupId) return;
+    renderGroupFocus();
+  });
+}
+
+function focusStep(step) {
+  const ids = visibleGroupIds();
+  const all = groupIdentityEntries(renderedJob).map(entry => entry.groupId);
+  const sequence = ids.length ? ids : all;
+  if (!sequence.length) return;
+  let index = sequence.indexOf(focusGroupId);
+  if (index < 0) index = 0;
+  const next = sequence[(index + step + sequence.length) % sequence.length];
+  focusGroupId = null;
+  selectGroup(next, {scroll: true});
+  openGroupFocus(next);
+}
+
+function drawFocusCurves() {
+  const svg = $('group-focus-svg');
+  if (!svg || !focusGeometry || !renderedJob) return;
+  const {entry, meta, crop, displayWidth} = focusGeometry;
+  svg.setAttribute('viewBox', `${crop.x0} ${crop.y0} ${crop.cropW} ${crop.cropH}`);
+  svg.replaceChildren();
+  const color = groupColor(entry.groupId, renderedJob);
+  const state = groupReviewFor(entry.groupId, renderedJob);
+  for (const event of entry.group) {
+    const ridge = event.ridge || [];
+    if (ridge.length < 2) continue;
+    const threshold = ridgeGapInfo(event).threshold;
+    const segments = [];
+    let current = [];
+    for (let index = 0; index < ridge.length; index += 1) {
+      if (index && ridge[index].time_s - ridge[index - 1].time_s > threshold) {
+        if (current.length) segments.push(current);
+        current = [];
+      }
+      current.push(ridge[index]);
+    }
+    if (current.length) segments.push(current);
+    for (const segment of segments) {
+      if (segment.length < 2) continue;
+      const points = segment.map(point => (
+        `${(point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width},`
+        + `${overviewFreqY(meta, point.frequency_hz)}`
+      )).join(' ');
+      const halo = svgElement('polyline');
+      halo.setAttribute('points', points);
+      halo.setAttribute('fill', 'none');
+      halo.setAttribute('stroke', '#000');
+      halo.setAttribute('stroke-width', state.real_curve === 'bad' ? '5' : '7');
+      halo.setAttribute('opacity', state.real_curve === 'bad' ? '0.5' : '0.85');
+      halo.setAttribute('stroke-linejoin', 'round');
+      halo.setAttribute('vector-effect', 'non-scaling-stroke');
+      const line = svgElement('polyline');
+      line.setAttribute('points', points);
+      line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', color);
+      line.setAttribute('stroke-width', state.real_curve === 'bad' ? '1.6' : '2.6');
+      line.setAttribute('opacity', state.real_curve === 'bad' ? '0.65' : '1');
+      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('stroke-linejoin', 'round');
+      line.setAttribute('vector-effect', 'non-scaling-stroke');
+      if (state.real_curve === 'bad') line.setAttribute('stroke-dasharray', '5 4');
+      svg.append(halo, line);
+    }
+  }
+  if (focusLine) {
+    const samples = [];
+    const count = 160;
+    for (let index = 0; index <= count; index += 1) {
+      const time = crop.t0 + (crop.t1 - crop.t0) * index / count;
+      const frequency = straightDoppler(time, focusLine.f0_hz, focusLine.speed_mps,
+        focusLine.slant_range_m, focusLine.cpa_receive_s);
+      if (!Number.isFinite(frequency)) continue;
+      samples.push([time, frequency]);
+    }
+    const points = samples.map(([time, frequency]) => (
+      `${(time - meta.start_s) / (meta.end_s - meta.start_s) * meta.width},`
+      + `${overviewFreqY(meta, frequency)}`
+    )).join(' ');
+    const halo = svgElement('polyline');
+    halo.setAttribute('points', points);
+    halo.setAttribute('fill', 'none');
+    halo.setAttribute('stroke', '#000');
+    halo.setAttribute('stroke-width', '6');
+    halo.setAttribute('opacity', '0.8');
+    halo.setAttribute('vector-effect', 'non-scaling-stroke');
+    const line = svgElement('polyline');
+    line.setAttribute('points', points);
+    line.setAttribute('fill', 'none');
+    line.setAttribute('stroke', '#ffe600');
+    line.setAttribute('stroke-width', '2.4');
+    line.setAttribute('stroke-dasharray', '7 4');
+    line.setAttribute('vector-effect', 'non-scaling-stroke');
+    line.setAttribute('data-manual-line', 'true');
+    svg.append(halo, line);
+  }
+  if (state.target) {
+    const first = entry.group.find(event => (event.ridge || []).length);
+    if (first) {
+      const point = first.ridge[0];
+      const star = svgElement('text');
+      star.setAttribute('x', (point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width);
+      star.setAttribute('y', overviewFreqY(meta, point.frequency_hz) - crop.cropH * 0.04);
+      star.setAttribute('fill', '#ffe600');
+      star.setAttribute('font-size', String(Math.max(0.3, 16 * crop.cropW / Math.max(1, displayWidth))));
+      star.setAttribute('font-weight', '700');
+      star.setAttribute('paint-order', 'stroke');
+      star.setAttribute('stroke', '#000');
+      star.setAttribute('stroke-width', '3');
+      star.textContent = '★';
+      svg.append(star);
+    }
+  }
+}
+
+function drawFocusAxes(meta, crop, displayWidth, displayHeight) {
+  const yAxis = $('group-focus-y-axis');
+  yAxis.replaceChildren();
+  yAxis.style.height = `${displayHeight}px`;
+  const ticks = focusFrequencyTicks(meta, crop);
+  for (const frequency of ticks) {
+    const label = node('span', formatFrequencyTick(frequency));
+    label.style.top = `${(overviewFreqY(meta, frequency) - crop.y0) / crop.cropH * displayHeight}px`;
+    yAxis.append(label);
+  }
+  const xAxis = $('group-focus-x-axis');
+  xAxis.replaceChildren();
+  xAxis.style.width = `${displayWidth}px`;
+  const span = crop.t1 - crop.t0;
+  const step = niceTimeStep(span);
+  const first = Math.ceil(crop.t0 / step) * step;
+  for (let time = first; time <= crop.t1 + 1e-9; time += step) {
+    const label = node('span', formatClock(time));
+    label.style.left = `${(time - crop.t0) / span * 100}%`;
+    xAxis.append(label);
+  }
+}
+
+function autoManualParameters(entry) {
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  let best = null, bestScore = -Infinity;
+  for (const event of entry.group) {
+    const quality = event.quality || {};
+    const score = Number.isFinite(quality.f0_hz) ? 1e6 + infoNumber(quality.sequence_score, 0)
+      : infoNumber(quality.sequence_score, 0);
+    if (score > bestScore) { best = event; bestScore = score; }
+  }
+  const quality = best?.quality || {};
+  const frequencies = entry.group.flatMap(event => (event.ridge || []).map(point => point.frequency_hz));
+  const minimumPoint = entry.group.flatMap(event => (event.ridge || []))
+    .reduce((lowest, point) => (!lowest || point.frequency_hz < lowest.frequency_hz ? point : lowest), null);
+  const clamp = (value, low, high, fallback) => (
+    Number.isFinite(value) ? Math.max(low, Math.min(high, value)) : fallback);
+  return {
+    f0_hz: clamp(infoNumber(quality.f0_hz), bandLow, bandHigh, medianNumber(frequencies)),
+    speed_mps: clamp(infoNumber(quality.speed_mps), 10, 300, 200),
+    slant_range_m: clamp(infoNumber(quality.slant_m ?? quality.slant_range_m), 100, 20000, 1000),
+    cpa_receive_s: clamp(infoNumber(quality.cpa_receive_s, infoNumber(best?.cpa_receive_s, minimumPoint?.time_s)),
+      start, end, 0.5 * (start + end)),
+  };
+}
+
+function manualResidual(entry, line) {
+  const residuals = [];
+  for (const event of entry.group) {
+    for (const point of event.ridge || []) {
+      if (!Number.isFinite(point.time_s) || !Number.isFinite(point.frequency_hz)) continue;
+      const predicted = straightDoppler(point.time_s, line.f0_hz, line.speed_mps,
+        line.slant_range_m, line.cpa_receive_s);
+      if (Number.isFinite(predicted)) residuals.push(Math.abs(point.frequency_hz - predicted));
+    }
+  }
+  if (!residuals.length) return null;
+  return {median: medianNumber(residuals), count: residuals.length};
+}
+
+function syncManualControls(entry) {
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const controls = {
+    f0: {element: $('manual-f0'), value: $('manual-f0-value'), min: bandLow, max: bandHigh, step: 0.5,
+      format: value => `${value.toFixed(1)} Hz`},
+    speed: {element: $('manual-speed'), value: $('manual-speed-value'), min: 10, max: 300, step: 1,
+      format: value => `${value.toFixed(0)} m/s`},
+    slant: {element: $('manual-slant'), value: $('manual-slant-value'), min: 100, max: 20000, step: 10,
+      format: value => `${(value / 1000).toFixed(2)} km`},
+    cpa: {element: $('manual-cpa'), value: $('manual-cpa-value'), min: start, max: end, step: 0.5,
+      format: value => `${value.toFixed(1)} s`},
+  };
+  const keys = {f0: 'f0_hz', speed: 'speed_mps', slant: 'slant_range_m', cpa: 'cpa_receive_s'};
+  for (const [key, control] of Object.entries(controls)) {
+    control.element.min = String(control.min);
+    control.element.max = String(control.max);
+    control.element.step = String(control.step);
+    const value = Math.max(control.min, Math.min(control.max, focusLine[keys[key]]));
+    focusLine[keys[key]] = value;
+    control.element.value = String(value);
+    control.value.textContent = control.format(value);
+  }
+}
+
+function updateManualStatus(entry) {
+  const status = $('manual-line-status');
+  if (!status) return;
+  if (!focusLineSaved && !focusLineDirty) {
+    status.textContent = 'No manual line saved; sliders show an automatic starting estimate.';
+    return;
+  }
+  if (focusLineDirty) {
+    status.textContent = focusLineSaved
+      ? 'Unsaved slider changes; Use this line replaces the saved line.'
+      : 'Unsaved manual line; Use this line to save it.';
+    return;
+  }
+  const residual = manualResidual(entry, focusLine);
+  status.textContent = residual
+    ? `Saved user-assisted line · median residual ${residual.median.toFixed(1)} Hz over ${residual.count} measured samples.`
+    : 'Saved user-assisted line.';
+}
+
+function renderGroupFocus() {
+  const dialog = $('group-focus');
+  const value = renderedJob;
+  if (!dialog?.open && dialog?.hidden !== false) return;
+  const entry = entryForFocus();
+  if (!entry || !value) {
+    if (dialog?.open) dialog.close();
+    return;
+  }
+  const state = groupReviewFor(entry.groupId, value);
+  const overview = overviewJob === value.job_id ? overviewMeta : null;
+  const cropMeta = focusCropMetaFor(value.job_id, entry.groupId);
+  const meta = cropMeta || overview;
+  $('group-focus-title').textContent = `${groupShortLabel(value, entry.groupId)} · ${entry.merged ? 'merged group' : 'group'}`;
+  $('group-focus-title').title = entry.merged ? entry.memberIds.join(', ') : entry.groupId;
+  const stateBadge = $('group-focus-state');
+  stateBadge.textContent = `${groupStateLabel(state.real_curve)}${state.target ? ' · target' : ''}`;
+  stateBadge.className = `badge ${state.real_curve}`;
+  const ids = visibleGroupIds();
+  const position = Math.max(0, ids.indexOf(entry.groupId));
+  $('group-focus-position').textContent = ids.length ? `${position + 1} / ${ids.length}` : '';
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [low, high] = groupBand(entry.group);
+  const flags = entry.group.filter(event => ridgeShape(event).warning).length;
+  $('group-focus-meta').textContent =
+    `${formatEventSeconds(start)}–${formatEventSeconds(end)} s · ${Math.round(low)}–${Math.round(high)} Hz · `
+    + `${entry.group.length} ridge${entry.group.length === 1 ? '' : 's'}`
+    + `${flags ? ` · ${flags} shape flag${flags === 1 ? '' : 's'}` : ''}`
+    + `${entry.merged ? ` · merged from ${entry.memberIds.length} groups` : ''}`
+    + `${cropMeta ? ' · high-resolution crop' : ''}`;
+  $('group-focus-flags').replaceChildren(...groupFlagsCell(entry, value).childNodes);
+  $('group-focus-curve').value = state.real_curve;
+  const target = $('group-focus-target');
+  target.checked = !!state.target;
+  target.disabled = state.real_curve !== 'good';
+  $('group-focus-merge-info').textContent = entry.merged
+    ? `Members: ${entry.memberIds.map(groupId => rawGroupShortLabel(value, groupId)).join(' + ')}`
+    : '';
+  $('group-focus-unmerge').hidden = !entry.merged;
+  const lineKey = `${value.job_id}:${entry.groupId}`;
+  if (focusLineGroup !== lineKey) {
+    const saved = manualLines.lines?.[entry.groupId];
+    focusLine = saved
+      ? {f0_hz: saved.f0_hz, speed_mps: saved.speed_mps,
+         slant_range_m: saved.slant_range_m, cpa_receive_s: saved.cpa_receive_s}
+      : autoManualParameters(entry);
+    focusLineSaved = !!saved;
+    focusLineGroup = lineKey;
+    focusLineDirty = false;
+  }
+  if (!meta) {
+    $('group-focus-image').removeAttribute('src');
+    $('group-focus-svg').replaceChildren();
+    $('group-focus-y-axis').replaceChildren();
+    $('group-focus-x-axis').replaceChildren();
+    $('group-focus-meta').textContent += ' · full-spectrogram overview unavailable for this job';
+    focusGeometry = null;
+    syncManualControls(entry);
+    updateManualStatus(entry);
+    return;
+  }
+  const crop = cropMeta
+    ? {t0: meta.start_s, t1: meta.end_s, f0: meta.frequency_hz[0], f1: meta.frequency_hz[1],
+       x0: 0, y0: 0, cropW: meta.width, cropH: meta.height}
+    : focusCrop(entry, meta);
+  const scroll = $('group-focus-scroll');
+  const available = Math.max(240, (dialog.clientWidth || window.innerWidth) - 92);
+  const displayWidth = Math.max(240, Math.min(available, 1200));
+  const maxHeight = Math.max(220, Math.min(480, Math.round(window.innerHeight * 0.46)));
+  const displayHeight = Math.max(230, Math.min(maxHeight, Math.round(displayWidth * 0.38)));
+  focusGeometry = {entry, meta, crop, displayWidth};
+  const wrap = $('group-focus-image-wrap');
+  wrap.style.width = `${displayWidth}px`;
+  wrap.style.height = `${displayHeight}px`;
+  wrap.classList.toggle('high-res-crop', !!cropMeta);
+  if (scroll) scroll.style.width = `${displayWidth}px`;
+  const scaleX = displayWidth / crop.cropW;
+  const scaleY = displayHeight / crop.cropH;
+  const stack = $('group-focus-image-stack');
+  if (cropMeta) {
+    stack.style.width = `${displayWidth}px`;
+    stack.style.height = `${displayHeight}px`;
+    stack.style.left = '0px';
+    stack.style.top = '0px';
+  } else {
+    stack.style.width = `${meta.width * scaleX}px`;
+    stack.style.height = `${meta.height * scaleY}px`;
+    stack.style.left = `${-crop.x0 * scaleX}px`;
+    stack.style.top = `${-crop.y0 * scaleY}px`;
+  }
+  const image = $('group-focus-image');
+  if (cropMeta) {
+    image.src = `${artifactUrl(value.job_id, cropMeta.image)}?v=${encodeURIComponent(cropMeta.image)}`;
+  } else {
+    const version = artifactVersion(value.job_id, 'discovery/overview.png');
+    image.src = `${artifactUrl(value.job_id, 'discovery/overview.png')}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+  }
+  image.alt = `Zoomed spectrogram ${formatEventSeconds(crop.t0)} to ${formatEventSeconds(crop.t1)} seconds and ${Math.round(crop.f0)} to ${Math.round(crop.f1)} hertz`;
+  drawFocusAxes(meta, crop, displayWidth, displayHeight);
+  syncManualControls(entry);
+  drawFocusCurves();
+  updateManualStatus(entry);
+}
+
+async function useManualLine(button) {
+  if (!activeJob || !focusGroupId || !focusLine) return;
+  const entry = entryForFocus();
+  if (!entry) return;
+  const previous = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Saving…';
+  try {
+    const value = await api(`/api/jobs/${activeJob}/manual-lines`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_id: focusGroupId, line: focusLine}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    manualLines = value;
+    focusLineSaved = true;
+    focusLineDirty = false;
+    const state = groupReviewFor(focusGroupId, renderedJob);
+    if (state.real_curve !== 'good') {
+      await saveGroupReview(focusGroupId, 'good', state.target);
+    } else {
+      evidenceKey = '';
+      renderOverview(renderedJob, true);
+      renderEvents(renderedJob, true);
+    }
+    if ($('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    $('connection').textContent = `Could not save the manual line: ${error.message}`;
+  } finally {
+    button.disabled = false;
+    button.textContent = previous;
+  }
+}
+
+async function resetManualLine(button) {
+  if (!activeJob || !focusGroupId || !focusLine) return;
+  const entry = entryForFocus();
+  if (!entry) return;
+  button.disabled = true;
+  try {
+    if (focusLineSaved) {
+      const value = await api(`/api/jobs/${activeJob}/manual-lines`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({group_id: focusGroupId, line: null}),
+      });
+      if (activeJob !== renderedJob?.job_id) return;
+      manualLines = value;
+    }
+    focusLine = autoManualParameters(entry);
+    focusLineSaved = false;
+    focusLineDirty = false;
+    evidenceKey = '';
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+    if ($('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    $('connection').textContent = `Could not reset the manual line: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function autoManualLine() {
+  const entry = entryForFocus();
+  if (!entry) return;
+  focusLine = autoManualParameters(entry);
+  focusLineDirty = true;
+  syncManualControls(entry);
+  drawFocusCurves();
+  updateManualStatus(entry);
+}
+
+function updateManualFromSlider() {
+  const entry = entryForFocus();
+  if (!entry || !focusLine) return;
+  const mapping = {
+    'manual-f0': ['f0_hz', value => `${value.toFixed(1)} Hz`],
+    'manual-speed': ['speed_mps', value => `${value.toFixed(0)} m/s`],
+    'manual-slant': ['slant_range_m', value => `${(value / 1000).toFixed(2)} km`],
+    'manual-cpa': ['cpa_receive_s', value => `${value.toFixed(1)} s`],
+  };
+  for (const [id, [key, format]] of Object.entries(mapping)) {
+    const element = $(id);
+    if (!element) continue;
+    const value = Number(element.value);
+    if (!Number.isFinite(value)) continue;
+    focusLine[key] = value;
+    $(`${id}-value`).textContent = format(value);
+  }
+  focusLineDirty = true;
+  drawFocusCurves();
+  updateManualStatus(entry);
 }
 
 async function saveGroupReview(groupId, realCurve, target) {
@@ -1071,6 +1872,7 @@ async function saveGroupReview(groupId, realCurve, target) {
     evidenceKey = '';
     renderOverview(renderedJob, true);
     renderEvents(renderedJob, true);
+    if (focusGroupId === groupId && $('group-focus')?.open) renderGroupFocus();
   } catch (error) {
     $('connection').textContent = `Could not save group review: ${error.message}`;
   }
@@ -1462,6 +2264,7 @@ document.addEventListener('keydown', event => {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
   if (editableTarget(event.target)) return;
   if ($('lightbox')?.open) return;
+  if ($('group-focus')?.open) return;
   if (!activeJob) return;
   if (GROUP_REVIEW_MODE) {
     handleGroupReviewKey(event);
@@ -1641,7 +2444,7 @@ function renderEvents(value, force = false) {
   if (!value) return;
   const activeCard = focusedEventCard();
   const activeEventId = activeCard?.dataset.eventId;
-  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${Object.keys(groupReviews.groups || {}).sort().map(id => `${id}:${groupReviews.groups[id].real_curve}:${groupReviews.groups[id].target}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${mediaIndex?.version ?? ''}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
+  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${Object.keys(groupReviews.groups || {}).sort().map(id => `${id}:${groupReviews.groups[id].real_curve}:${groupReviews.groups[id].target}`).join(',')}|${JSON.stringify(groupMerges.merges || [])}|${JSON.stringify(manualLines.lines || {})}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${mediaIndex?.version ?? ''}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
   if (!force && signature === eventsSignature) return;
   eventsSignature = signature;
   const container = $('events');
@@ -1966,6 +2769,46 @@ if (lightbox) {
   lightbox.addEventListener('click', click => {
     if (click.target === lightbox) lightbox.close();
   });
+}
+const focusDialog = $('group-focus');
+if (focusDialog) {
+  $('group-focus-close').addEventListener('click', () => focusDialog.close());
+  $('group-focus-prev').addEventListener('click', () => focusStep(-1));
+  $('group-focus-next').addEventListener('click', () => focusStep(1));
+  focusDialog.addEventListener('click', click => {
+    if (click.target === focusDialog) focusDialog.close();
+  });
+  focusDialog.addEventListener('close', () => {
+    focusGroupId = null; focusGeometry = null;
+    if (selectedGroup) drawOverview(renderedJob);
+  });
+  focusDialog.addEventListener('keydown', key => {
+    if (key.key === 'ArrowLeft' || key.key === 'k') {
+      key.preventDefault();
+      focusStep(-1);
+    } else if (key.key === 'ArrowRight' || key.key === 'j') {
+      key.preventDefault();
+      focusStep(1);
+    }
+  });
+  $('group-focus-curve').addEventListener('change', event => {
+    if (!focusGroupId) return;
+    saveGroupReview(focusGroupId, event.target.value,
+      event.target.value === 'good' ? $('group-focus-target').checked : false);
+  });
+  $('group-focus-target').addEventListener('change', event => {
+    if (!focusGroupId) return;
+    saveGroupReview(focusGroupId, 'good', event.target.checked);
+  });
+  $('group-focus-unmerge').addEventListener('click', () => {
+    if (focusGroupId) void unmergeGroup(focusGroupId);
+  });
+  $('manual-auto').addEventListener('click', autoManualLine);
+  $('manual-reset').addEventListener('click', event => resetManualLine(event.currentTarget));
+  $('manual-use').addEventListener('click', event => useManualLine(event.currentTarget));
+  for (const id of ['manual-f0', 'manual-speed', 'manual-slant', 'manual-cpa']) {
+    $(id).addEventListener('input', updateManualFromSlider);
+  }
 }
 $('new-analysis').addEventListener('click', leaveJob);
 $('overview-full-band').addEventListener('change', event => {

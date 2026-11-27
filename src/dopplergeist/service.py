@@ -1,6 +1,9 @@
 """Local upload/job API, sharing the automatic CLI's persistent job manager."""
+import hashlib
 import json
+import math
 import mimetypes
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -8,14 +11,122 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .event_reviews import apply_review, read_reviews
 from .geography import public_profiles
+from .group_merges import (
+    create_group_merge, expand_group_id, logical_group_ids,
+    read_group_merges, remove_group_merge,
+)
 from .group_reviews import apply_group_review, read_group_reviews
 from .jobs import JobManager, TERMINAL
+from .manual_lines import (
+    read_manual_lines, remove_manual_line, set_manual_line,
+    validate_bounds, validate_parameters,
+)
 
 _EXCLUDED_ARTIFACTS = {"operator.json", "cancel", ".control.lock"}
 _SENSITIVE_LOCATION_OUTPUTS = {"search", "refined-candidates.json", "decision.json", "spectral-comparison.json"}
 _RESTRICTED_RESULT_CODES = {"restricted_location", "region_policy_unavailable"}
 _INLINE_SUFFIXES = {".png", ".svg", ".wav", ".mp3", ".flac", ".m4a", ".ogg"}
 _JSON_BODY_LIMIT = 64 * 1024
+_CROP_LOCK = threading.Lock()
+
+
+def _raw_groups(events):
+    groups = {}
+    for event in events:
+        group_id = event.get("harmonic_group_id") or event["event_id"]
+        groups.setdefault(group_id, []).append(event)
+    return groups
+
+
+def _group_bounds(events, merges, group_id):
+    """Return the union time and frequency bounds of a logical group."""
+    groups = _raw_groups(events)
+    members = expand_group_id(group_id, merges)
+    selected = [event for member in members for event in groups.get(member, [])]
+    if not selected:
+        raise KeyError("Unknown group")
+    return {
+        "start_s": min(float(event["start_s"]) for event in selected),
+        "end_s": max(float(event["end_s"]) for event in selected),
+        "band_hz": [min(float(event["band_hz"][0]) for event in selected),
+                    max(float(event["band_hz"][1]) for event in selected)],
+    }
+
+
+def _duration_s(current, directory):
+    value = (current.get("recording") or {}).get("duration_s")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    try:
+        return float(json.loads((Path(directory) / "intake" / "recording.json").read_text())["duration_s"])
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _review_source_job(directory):
+    """Return the source job ID of a user-assisted reanalysis, if any."""
+    for name in ("request.json", "provenance.json", "result.json"):
+        try:
+            value = json.loads((Path(directory) / name).read_text())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        source = value.get("review_source_job_id") if isinstance(value, dict) else None
+        if isinstance(source, str) and source:
+            return source
+    return None
+
+
+def _crop_sample_source(directory, manager):
+    """Find the best decoded samples for a local crop.
+
+    A reanalysis job copies the overview but not the 24 kHz sample stream; its
+    source job still has the samples, so resolve through ``review_source_job_id``
+    instead of duplicating hundreds of megabytes per job. Prefer the high-rate
+    discovery intake and fall back to the normal intake.
+    """
+    bases = [Path(directory)]
+    source = _review_source_job(directory)
+    if source:
+        try:
+            bases.append(Path(manager.directory(source)))
+        except (KeyError, ValueError, OSError):
+            pass
+    for sub, label in (("discovery/intake_high", "intake_high"), ("intake", "intake")):
+        for base in bases:
+            metadata_path = base / sub / "recording.json"
+            samples_path = base / sub / "recording.f32"
+            if not metadata_path.is_file() or not samples_path.is_file():
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text())
+                rate = float(metadata["sample_rate_hz"])
+                duration = float(metadata["duration_s"])
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (math.isfinite(rate) and rate > 0
+                    and math.isfinite(duration) and duration > 0):
+                return samples_path, rate, duration, label
+    return None
+
+
+def _crop_bounds(events, merges, group_id, duration):
+    """Apply the same time/band padding as the browser's fallback crop."""
+    bounds = _group_bounds(events, merges, group_id)
+    start, end = bounds["start_s"], bounds["end_s"]
+    time_pad = max(2.0, (end - start) * 0.12)
+    t0 = max(0.0, start - time_pad)
+    t1 = min(float(duration), end + time_pad)
+    if t1 <= t0:
+        raise ValueError("The selected group has no usable time span")
+    low, high = bounds["band_hz"]
+    f0 = max(40.0, low * 0.85)
+    f1 = high * 1.18
+    minimum_ratio = 1.04
+    if f1 / f0 < minimum_ratio:
+        centre = math.sqrt(f0 * f1)
+        f0 = centre / math.sqrt(minimum_ratio)
+        f1 = centre * math.sqrt(minimum_ratio)
+    return t0, t1, f0, f1
 
 
 class JobServer(ThreadingHTTPServer):
@@ -136,9 +247,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and parts[3:] == ["group-reviews"]:
                 current = manager.get(job_id)
                 events = current.get("events", [])
-                known = sorted({event.get("harmonic_group_id") or event["event_id"] for event in events})
-                if not known:
+                raw_known = sorted({event.get("harmonic_group_id") or event["event_id"]
+                                    for event in events})
+                if not raw_known:
                     raise ValueError("This job has no curve groups to review")
+                merges = read_group_merges(manager.directory(job_id))["merges"]
+                known = logical_group_ids(raw_known, merges)
                 body = self._json_body()
                 if body.keys() - {"group_id", "real_curve", "target", "note"}:
                     raise ValueError("Group review body accepts only group_id, real_curve, target and note")
@@ -146,6 +260,108 @@ class Handler(BaseHTTPRequestHandler):
                     manager.directory(job_id), known, body.get("group_id"),
                     body.get("real_curve"), body.get("target", False), body.get("note"),
                     events=events))
+            if self.command == "GET" and parts[3:] == ["group-merges"]:
+                return self._reply(read_group_merges(manager.directory(job_id)))
+            if self.command == "POST" and parts[3:] == ["group-merges"]:
+                current = manager.get(job_id)
+                raw_known = sorted({event.get("harmonic_group_id") or event["event_id"]
+                                    for event in current.get("events", [])})
+                if not raw_known:
+                    raise ValueError("This job has no curve groups to merge")
+                body = self._json_body()
+                if set(body) != {"member_ids"}:
+                    raise ValueError("Group merge body accepts only member_ids")
+                return self._reply(create_group_merge(
+                    manager.directory(job_id), body["member_ids"], raw_known))
+            if (self.command == "POST" and len(parts) == 5
+                    and parts[3] == "group-merges" and parts[4] == "unmerge"):
+                body = self._json_body()
+                if set(body) != {"merged_id"}:
+                    raise ValueError("Unmerge body accepts only merged_id")
+                return self._reply(remove_group_merge(manager.directory(job_id),
+                                                      body["merged_id"]))
+            if self.command == "GET" and parts[3:] == ["manual-lines"]:
+                return self._reply(read_manual_lines(manager.directory(job_id)))
+            if self.command == "POST" and parts[3:] == ["manual-lines"]:
+                current = manager.get(job_id)
+                events = current.get("events", [])
+                raw_known = sorted({event.get("harmonic_group_id") or event["event_id"]
+                                    for event in events})
+                if not raw_known:
+                    raise ValueError("This job has no curve groups for a manual line")
+                directory = manager.directory(job_id)
+                merges = read_group_merges(directory)["merges"]
+                body = self._json_body()
+                if set(body) - {"group_id", "line"} or "group_id" not in body:
+                    raise ValueError("Manual line body requires group_id and accepts only line")
+                group_id = body["group_id"]
+                if group_id not in set(logical_group_ids(raw_known, merges)):
+                    raise ValueError(f"Unknown group ID: {group_id}")
+                if body.get("line") is None:
+                    return self._reply(remove_manual_line(directory, group_id))
+                bounds = _group_bounds(events, merges, group_id)
+                line = validate_parameters(body["line"])
+                validate_bounds(line, group_start=bounds["start_s"],
+                                group_end=bounds["end_s"], band_hz=bounds["band_hz"],
+                                duration_s=_duration_s(current, directory))
+                return self._reply(set_manual_line(directory, group_id, line))
+            if self.command == "GET" and parts[3:] == ["group-spectrogram"]:
+                current = manager.get(job_id)
+                events = current.get("events", [])
+                if not events:
+                    raise ValueError("This job has no curve groups to render")
+                directory = manager.directory(job_id)
+                query = parse_qs(urlsplit(self.path).query)
+                group_id = (query.get("group_id") or [""])[0]
+                if not group_id:
+                    raise ValueError("group_id is required")
+                merges = read_group_merges(directory)["merges"]
+                duration = _duration_s(current, directory)
+                source = _crop_sample_source(directory, manager)
+                if source is None:
+                    raise ValueError(
+                        "High-resolution decoded samples are unavailable for this job; "
+                        "the overview crop remains available.")
+                samples_path, rate, source_duration, source_label = source
+                if duration is None or not math.isfinite(duration) or duration <= 0:
+                    duration = source_duration
+                duration = min(float(duration), source_duration)
+                t0, t1, f0, f1 = _crop_bounds(events, merges, group_id, duration)
+                f1 = min(f1, 0.48 * rate, 8000.0)
+                if f1 <= f0:
+                    raise ValueError("The selected group is above the decoded sample range")
+                width, height = 1200, 600
+                try:
+                    samples_mtime = samples_path.stat().st_mtime_ns
+                except OSError:
+                    samples_mtime = 0
+                identity = json.dumps({
+                    "group_id": group_id, "start_s": round(t0, 6), "end_s": round(t1, 6),
+                    "f0": round(f0, 6), "f1": round(f1, 6), "width": width,
+                    "height": height, "samples_mtime_ns": samples_mtime,
+                }, sort_keys=True)
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+                slug = "".join(character if character.isalnum() or character in "-_" else "_"
+                               for character in group_id)[:80] or "group"
+                crop_dir = directory / "review-crops"
+                crop_dir.mkdir(parents=True, exist_ok=True)
+                image_path = crop_dir / f"{slug}-{digest}.png"
+                metadata_path = image_path.with_suffix(".json")
+                if not (image_path.is_file() and metadata_path.is_file()):
+                    with _CROP_LOCK:
+                        if not (image_path.is_file() and metadata_path.is_file()):
+                            from .overview import write_group_crop
+                            write_group_crop(
+                                samples_path, rate, duration, image_path,
+                                start_s=t0, end_s=t1, f_min=f0, f_max=f1,
+                                width=width, height=height)
+                try:
+                    payload = json.loads(metadata_path.read_text())
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"The rendered group crop is unreadable: {exc}") from exc
+                payload["image"] = f"review-crops/{image_path.name}"
+                payload["source"] = source_label
+                return self._reply(payload)
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
                 return self._reply(manager.reanalyze(job_id), 202)
             if self.command == "POST" and parts[3:] == ["reanalyze-groups"]:
