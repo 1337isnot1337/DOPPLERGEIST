@@ -84,13 +84,18 @@ def _crop_sample_source(directory, manager):
     instead of duplicating hundreds of megabytes per job. Prefer the high-rate
     discovery intake and fall back to the normal intake.
     """
-    bases = [Path(directory)]
-    source = _review_source_job(directory)
-    if source:
+    bases, seen = [], set()
+    current = Path(directory)
+    while current not in seen:
+        seen.add(current)
+        bases.append(current)
+        source = _review_source_job(current)
+        if not source:
+            break
         try:
-            bases.append(Path(manager.directory(source)))
+            current = Path(manager.directory(source))
         except (KeyError, ValueError, OSError):
-            pass
+            break
     for sub, label in (("discovery/intake_high", "intake_high"), ("intake", "intake")):
         for base in bases:
             metadata_path = base / sub / "recording.json"
