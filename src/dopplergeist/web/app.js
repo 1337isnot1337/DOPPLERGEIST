@@ -1004,9 +1004,15 @@ function entryFlaggedCount(entry, jobId) {
 function groupFlagsCell(entry, value) {
   const flags = node('div', undefined, 'group-flags');
   const shapeFlags = entry.group.filter(event => ridgeShape(event).warning).length;
+  const turnFlags = entry.group.filter(event => ridgeShape(event).warning === 'non-monotonic').length;
   if (shapeFlags) {
     const badge = node('span', `⚠ ${shapeFlags}`, 'badge warning');
     badge.title = `${shapeFlags} ridge${shapeFlags === 1 ? '' : 's'} with a gap or non-monotonic shape flag`;
+    flags.append(badge);
+  }
+  if (turnFlags) {
+    const badge = node('span', 'U/turn', 'badge error');
+    badge.title = `${turnFlags} ridge${turnFlags === 1 ? '' : 's'} reverse direction. A single straight pass cannot do this; the Doppler shape gate excludes sustained turns from location search.`;
     flags.append(badge);
   }
   for (const warning of entryEvidenceWarnings(entry, value.job_id)) {
