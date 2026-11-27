@@ -420,6 +420,15 @@ class JobManager:
                 duration = json.loads((directory / "intake" / "recording.json").read_text())["duration_s"]
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise ValueError(f"Saved recording duration is unreadable: {exc}") from exc
+        try:
+            saved_request = json.loads((directory / "request.json").read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Saved job input is unreadable: {exc}") from exc
+        # A reviewed event already carries the source group's measurement
+        # margin. Adding another 30 s on a reanalysis of a reanalysis compounds
+        # the window, includes unrelated flyovers and changes the ridge chosen
+        # by audio.measure. Add the margin only when starting from raw groups.
+        time_margin = 0.0 if saved_request.get("review_source_job_id") else 30.0
         reviewed = []
         for group_id in good:
             members = logical.get(group_id, [])
@@ -427,8 +436,8 @@ class JobManager:
                 continue
             member_group_ids = expand_group_id(group_id, merges)
             merged = group_id in merged_ids
-            start = max(0.0, min(event["start_s"] for event in members) - 30.0)
-            end = min(float(duration), max(event["end_s"] for event in members) + 30.0)
+            start = max(0.0, min(event["start_s"] for event in members) - time_margin)
+            end = min(float(duration), max(event["end_s"] for event in members) + time_margin)
             if end <= start:
                 continue
             def quality_score(event):
@@ -492,7 +501,7 @@ class JobManager:
         if not reviewed:
             raise ValueError("None of the good groups has usable event measurements")
         try:
-            request = read_json(directory / "request.json")
+            request = dict(saved_request)
             input_info = read_json(directory / "input.json")
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Saved job input is unreadable: {exc}") from exc
