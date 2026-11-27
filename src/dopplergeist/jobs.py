@@ -462,7 +462,11 @@ class JobManager:
                 "group_id": group_id,
                 "start_s": start,
                 "end_s": end,
-                "band_hz": [max(20.0, band_low * 0.90), min(8000.0, band_high * 1.10)],
+                # Keep the measured dominant-cluster band. An extra 10% band
+                # margin changed the ridge selected by audio.measure on the
+                # real reviewed groups and degraded the joint fit; the group
+                # band already contains the measured excursion.
+                "band_hz": [max(20.0, band_low), min(8000.0, band_high)],
                 "target": bool(reviews["groups"][group_id].get("target")),
                 "source_event_ids": [event["event_id"] for event in members],
                 "max_slope_hz_s": 15.0,
