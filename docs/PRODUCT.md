@@ -238,9 +238,9 @@ detailed spectrograms.
 The new request records `reviewed_groups` (the good group IDs, source event IDs,
 measurement window/band and target flags) and `review_source_job_id`. For each
 good group the program measures the group's dominant high-quality fundamental
-cluster over the measured cluster band; a raw group gets a 30 s time margin,
-while an already-reviewed event keeps its existing window so chained
-reanalyses do not compound the margin. Bad groups are excluded. The re-measured events are searched together, so real
+cluster. A raw group gets the documented 30 s time and 10% band measurement
+margins; an already-reviewed event keeps its existing window and band so
+chained reanalyses do not compound them. Bad groups are excluded. The re-measured events are searched together, so real
 non-target groups also constrain the shared recording clock and receiver
 location, while `target` groups identify the moments the reviewer cares about.
 The search still excludes jets and unknown aircraft; a good group whose best

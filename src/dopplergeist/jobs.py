@@ -428,7 +428,9 @@ class JobManager:
         # margin. Adding another 30 s on a reanalysis of a reanalysis compounds
         # the window, includes unrelated flyovers and changes the ridge chosen
         # by audio.measure. Add the margin only when starting from raw groups.
-        time_margin = 0.0 if saved_request.get("review_source_job_id") else 30.0
+        review_source = bool(saved_request.get("review_source_job_id"))
+        time_margin = 0.0 if review_source else 30.0
+        band_margin = 0.0 if review_source else 0.10
         reviewed = []
         for group_id in good:
             members = logical.get(group_id, [])
@@ -471,11 +473,11 @@ class JobManager:
                 "group_id": group_id,
                 "start_s": start,
                 "end_s": end,
-                # Keep the measured dominant-cluster band. An extra 10% band
-                # margin changed the ridge selected by audio.measure on the
-                # real reviewed groups and degraded the joint fit; the group
-                # band already contains the measured excursion.
-                "band_hz": [max(20.0, band_low), min(8000.0, band_high)],
+                # A raw group gets one 10% measurement margin. A reviewed event
+                # already carries it; padding again changed the ridge selected
+                # by audio.measure and degraded the real joint fit.
+                "band_hz": [max(20.0, band_low * (1.0 - band_margin)),
+                            min(8000.0, band_high * (1.0 + band_margin))],
                 "target": bool(reviews["groups"][group_id].get("target")),
                 "source_event_ids": [event["event_id"] for event in members],
                 "max_slope_hz_s": 15.0,
