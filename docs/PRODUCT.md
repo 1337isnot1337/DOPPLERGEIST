@@ -275,11 +275,14 @@ measurable without hiding the combined extent.
 The focus dialog also carries a **Manual Doppler line** panel with sliders for
 `f0_hz`, `speed_mps`, `slant_range_m` and `cpa_receive_s`, bounded to the group
 time and band. It draws the monotonic `geometry.straight_doppler` curve over the
-zoom and reports its median residual against measured ridge samples. **Use this
-line** persists the parameters in `manual-lines.json` and marks the group good;
-reanalysis uses the line instead of `audio.measure` and labels the event
-`manual_line: true`. This is explicitly user-assisted; it is not an automatic
-measurement.
+zoom and reports its median residual against measured ridge samples. **Auto from
+measurement** fits the straight-pass model to the longest ridge in the group's
+lowest-frequency cluster (bounded, multiple-start Levenberg-Marquardt) and shows
+the fit RMSE; a poor fit warns that the group may contain a turn or unrelated
+ridges. **Use this line** persists the parameters in `manual-lines.json` and
+marks the group good; reanalysis uses the line instead of `audio.measure` and
+labels the event `manual_line: true`. This is explicitly user-assisted; the fit
+is a review starting point, not a new measurement or independent evidence.
 
 The **Download review summary** link exports JSON
 or CSV with event/group metadata, quality fields, shape flags, both label sets,
