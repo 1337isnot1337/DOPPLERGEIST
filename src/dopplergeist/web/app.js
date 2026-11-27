@@ -7,6 +7,7 @@ let reviews = {schema_version: 1, labels: {}}, groupReviews = {schema_version: 1
 let groupMerges = {schema_version: 1, merges: []}, manualLines = {schema_version: 1, lines: {}};
 let mergeSelection = new Set(), focusGroupId = null, focusGeometry = null, focusLine = null, focusLineSaved = false, focusLineGroup = null, focusLineDirty = false;
 let focusCropCache = new Map(), focusCropPending = new Map();
+let focusLineAuto = null, autoFitCache = new Map();
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
 let selectedGroup = null, overviewJob = null, overviewMeta = null;
@@ -37,6 +38,7 @@ function resetEvidence() {
   manualLines = {schema_version: 1, lines: {}};
   mergeSelection = new Set(); focusGroupId = null; focusGeometry = null; focusLine = null; focusLineSaved = false; focusLineGroup = null; focusLineDirty = false;
   focusCropCache = new Map(); focusCropPending = new Map();
+  focusLineAuto = null; autoFitCache = new Map();
   const focusDialog = $('group-focus');
   if (focusDialog?.open) focusDialog.close();
   selectedGroup = null; overviewJob = null; overviewMeta = null;
@@ -1580,7 +1582,226 @@ function drawFocusAxes(meta, crop, displayWidth, displayHeight) {
   }
 }
 
+function solveLinear4(matrix, vector) {
+  const rows = matrix.map((row, index) => [...row, vector[index]]);
+  for (let column = 0; column < 4; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < 4; row += 1) {
+      if (Math.abs(rows[row][column]) > Math.abs(rows[pivot][column])) pivot = row;
+    }
+    if (Math.abs(rows[pivot][column]) < 1e-12) return null;
+    [rows[column], rows[pivot]] = [rows[pivot], rows[column]];
+    const divisor = rows[column][column];
+    for (let item = column; item < 5; item += 1) rows[column][item] /= divisor;
+    for (let row = 0; row < 4; row += 1) {
+      if (row === column) continue;
+      const factor = rows[row][column];
+      if (!factor) continue;
+      for (let item = column; item < 5; item += 1) {
+        rows[row][item] -= factor * rows[column][item];
+      }
+    }
+  }
+  return rows.map(row => row[4]);
+}
+
+// Fit a monotonic straight-pass curve to the dominant measured ridge. This is
+// a display/review starting point, not a new measurement: it only uses the
+// saved ridge samples and never replaces the source evidence.
+function straightPassFit(entry) {
+  const jobId = renderedJob?.job_id || '';
+  const key = `${jobId}:${entry.groupId}`;
+  if (autoFitCache.has(key)) return autoFitCache.get(key);
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const candidates = [];
+  for (const event of entry.group) {
+    const raw = (event.ridge || [])
+      .filter(point => Number.isFinite(point.time_s) && Number.isFinite(point.frequency_hz))
+      .sort((left, right) => left.time_s - right.time_s);
+    if (raw.length < 5) continue;
+    candidates.push({
+      eventId: event.event_id,
+      points: raw,
+      median: medianNumber(raw.map(point => point.frequency_hz)),
+      count: raw.length,
+    });
+  }
+  if (!candidates.length || !(end > start)) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  // A harmonic group can contain several octave-related ridges. Fit the
+  // lowest-frequency cluster, then take its longest ridge; this is the
+  // fundamental curve the reviewer is normally looking at.
+  const minimumMedian = Math.min(...candidates.map(item => item.median));
+  let pool = candidates.filter(item => item.median <= minimumMedian * 1.5);
+  if (!pool.length) pool = candidates;
+  pool.sort((left, right) => right.count - left.count);
+  const reference = pool[0];
+  let points = reference.points;
+  if (points.length > 120) {
+    const sampled = [];
+    for (let index = 0; index < 120; index += 1) {
+      sampled.push(points[Math.round(index * (points.length - 1) / 119)]);
+    }
+    points = sampled;
+  }
+  const times = points.map(point => point.time_s);
+  const frequencies = points.map(point => point.frequency_hz);
+  const count = points.length;
+  const smooth = frequencies.map((_, index) => {
+    let total = 0, samples = 0;
+    for (let item = Math.max(0, index - 2); item <= Math.min(count - 1, index + 2); item += 1) {
+      total += frequencies[item];
+      samples += 1;
+    }
+    return total / samples;
+  });
+  let cpa = times[Math.floor(count / 2)];
+  let steepest = Infinity;
+  for (let index = 1; index < count - 1; index += 1) {
+    const span = times[index + 1] - times[index - 1];
+    if (!(span > 0)) continue;
+    const slope = (smooth[index + 1] - smooth[index - 1]) / span;
+    if (slope < steepest) {
+      steepest = slope;
+      cpa = times[index];
+    }
+  }
+  if (!Number.isFinite(cpa)) {
+    const lowest = points.reduce((best, point) => (!best || point.frequency_hz < best.frequency_hz ? point : best), null);
+    cpa = lowest?.time_s ?? 0.5 * (start + end);
+  }
+  const frequencyAt = value => {
+    if (value <= times[0]) return frequencies[0];
+    if (value >= times[count - 1]) return frequencies[count - 1];
+    for (let index = 1; index < count; index += 1) {
+      if (times[index] >= value) {
+        const span = times[index] - times[index - 1];
+        const fraction = span > 0 ? (value - times[index - 1]) / span : 0;
+        return frequencies[index - 1] + fraction * (frequencies[index] - frequencies[index - 1]);
+      }
+    }
+    return frequencies[count - 1];
+  };
+  const initialF0 = frequencyAt(cpa);
+  const lower = [Math.max(20, bandLow * 0.7), 10, 50, start];
+  const upper = [Math.min(8000, Math.max(bandHigh * 1.2, bandLow * 0.7 + 1)), 342.9, 20000, end];
+  const clampVector = vector => vector.map((value, index) => (
+    Math.max(lower[index], Math.min(upper[index], value))));
+  const residual = vector => {
+    const values = new Array(count);
+    for (let index = 0; index < count; index += 1) {
+      const predicted = straightDoppler(times[index], vector[0], vector[1], vector[2], vector[3]);
+      if (!Number.isFinite(predicted)) return null;
+      values[index] = predicted - frequencies[index];
+    }
+    return values;
+  };
+  const costOf = vector => {
+    const values = residual(vector);
+    if (!values) return Infinity;
+    let total = 0;
+    for (const value of values) total += value * value;
+    return total;
+  };
+  const fitFrom = startVector => {
+    let parameters = clampVector(startVector);
+    let damping = 1e-3;
+    let best = parameters.slice();
+    let bestCost = costOf(parameters);
+    for (let iteration = 0; iteration < 30; iteration += 1) {
+      const values = residual(parameters);
+      if (!values) break;
+      const current = costOf(parameters);
+      const jacobian = Array.from({length: count}, () => [0, 0, 0, 0]);
+      for (let column = 0; column < 4; column += 1) {
+        const epsilon = Math.max(1e-6, Math.abs(parameters[column]) * 1e-6);
+        const shifted = parameters.slice();
+        shifted[column] += epsilon;
+        const shiftedValues = residual(shifted);
+        if (!shiftedValues) continue;
+        for (let row = 0; row < count; row += 1) {
+          jacobian[row][column] = (shiftedValues[row] - values[row]) / epsilon;
+        }
+      }
+      const normal = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+      const gradient = [0, 0, 0, 0];
+      for (let row = 0; row < count; row += 1) {
+        for (let left = 0; left < 4; left += 1) {
+          gradient[left] += jacobian[row][left] * values[row];
+          for (let right = 0; right < 4; right += 1) {
+            normal[left][right] += jacobian[row][left] * jacobian[row][right];
+          }
+        }
+      }
+      let accepted = false;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const system = normal.map((row, left) => row.map((value, right) => (
+          left === right ? value + damping * Math.max(Math.abs(normal[left][left]), 1e-9) : value)));
+        const step = solveLinear4(system, gradient.map(value => -value));
+        if (!step) {
+          damping *= 10;
+          continue;
+        }
+        const candidate = clampVector(parameters.map((value, index) => value + step[index]));
+        const candidateCost = costOf(candidate);
+        if (candidateCost < current) {
+          parameters = candidate;
+          if (candidateCost < bestCost) {
+            bestCost = candidateCost;
+            best = parameters.slice();
+          }
+          damping = Math.max(1e-9, damping * 0.5);
+          accepted = true;
+          break;
+        }
+        damping *= 4;
+      }
+      if (!accepted) break;
+    }
+    return {parameters: best, cost: bestCost};
+  };
+  let best = null;
+  for (const speed of [80, 140, 220, 300]) {
+    for (const slant of [800, 2500, 6000, 15000]) {
+      const candidate = fitFrom([initialF0, speed, slant, cpa]);
+      if (candidate && (!best || candidate.cost < best.cost)) best = candidate;
+    }
+  }
+  if (!best || !Number.isFinite(best.cost)) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  const line = {
+    f0_hz: Math.max(bandLow, Math.min(bandHigh, best.parameters[0])),
+    speed_mps: Math.max(10, Math.min(300, best.parameters[1])),
+    slant_range_m: Math.max(100, Math.min(20000, best.parameters[2])),
+    cpa_receive_s: Math.max(start, Math.min(end, best.parameters[3])),
+  };
+  const residuals = points.map(point => Math.abs(
+    point.frequency_hz - straightDoppler(point.time_s, line.f0_hz, line.speed_mps,
+      line.slant_range_m, line.cpa_receive_s))).filter(Number.isFinite);
+  if (!residuals.length) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  const fit = {
+    line,
+    rmse: Math.sqrt(residuals.reduce((total, value) => total + value * value, 0) / residuals.length),
+    median: medianNumber(residuals),
+    points: count,
+    eventId: reference.eventId,
+  };
+  autoFitCache.set(key, fit);
+  return fit;
+}
+
 function autoManualParameters(entry) {
+  const fit = straightPassFit(entry);
+  if (fit) return fit.line;
   const start = groupStartTime(entry.group);
   const end = groupEndTime(entry.group);
   const [bandLow, bandHigh] = groupBand(entry.group);
@@ -1625,13 +1846,13 @@ function syncManualControls(entry) {
   const end = groupEndTime(entry.group);
   const [bandLow, bandHigh] = groupBand(entry.group);
   const controls = {
-    f0: {element: $('manual-f0'), value: $('manual-f0-value'), min: bandLow, max: bandHigh, step: 0.5,
+    f0: {element: $('manual-f0'), value: $('manual-f0-value'), min: bandLow, max: bandHigh, step: 0.01,
       format: value => `${value.toFixed(1)} Hz`},
-    speed: {element: $('manual-speed'), value: $('manual-speed-value'), min: 10, max: 300, step: 1,
+    speed: {element: $('manual-speed'), value: $('manual-speed-value'), min: 10, max: 300, step: 0.1,
       format: value => `${value.toFixed(0)} m/s`},
-    slant: {element: $('manual-slant'), value: $('manual-slant-value'), min: 100, max: 20000, step: 10,
+    slant: {element: $('manual-slant'), value: $('manual-slant-value'), min: 100, max: 20000, step: 1,
       format: value => `${(value / 1000).toFixed(2)} km`},
-    cpa: {element: $('manual-cpa'), value: $('manual-cpa-value'), min: start, max: end, step: 0.5,
+    cpa: {element: $('manual-cpa'), value: $('manual-cpa-value'), min: start, max: end, step: 0.01,
       format: value => `${value.toFixed(1)} s`},
   };
   const keys = {f0: 'f0_hz', speed: 'speed_mps', slant: 'slant_range_m', cpa: 'cpa_receive_s'};
@@ -1640,9 +1861,10 @@ function syncManualControls(entry) {
     control.element.max = String(control.max);
     control.element.step = String(control.step);
     const value = Math.max(control.min, Math.min(control.max, focusLine[keys[key]]));
-    focusLine[keys[key]] = value;
     control.element.value = String(value);
-    control.value.textContent = control.format(value);
+    const snapped = Number(control.element.value);
+    focusLine[keys[key]] = Number.isFinite(snapped) ? snapped : value;
+    control.value.textContent = control.format(focusLine[keys[key]]);
   }
 }
 
@@ -1650,7 +1872,10 @@ function updateManualStatus(entry) {
   const status = $('manual-line-status');
   if (!status) return;
   if (!focusLineSaved && !focusLineDirty) {
-    status.textContent = 'No manual line saved; sliders show an automatic starting estimate.';
+    status.textContent = focusLineAuto
+      ? `Automatic starting fit · RMSE ${focusLineAuto.rmse.toFixed(1)} Hz over ${focusLineAuto.points} measured samples; adjust and use.`
+        + (focusLineAuto.rmse > 1.5 ? ' Poor straight-pass fit; check the curve shape.' : '')
+      : 'No manual line saved; sliders show an automatic starting estimate.';
     return;
   }
   if (focusLineDirty) {
@@ -1708,10 +1933,12 @@ function renderGroupFocus() {
   const lineKey = `${value.job_id}:${entry.groupId}`;
   if (focusLineGroup !== lineKey) {
     const saved = manualLines.lines?.[entry.groupId];
+    const fit = saved ? null : straightPassFit(entry);
     focusLine = saved
       ? {f0_hz: saved.f0_hz, speed_mps: saved.speed_mps,
          slant_range_m: saved.slant_range_m, cpa_receive_s: saved.cpa_receive_s}
-      : autoManualParameters(entry);
+      : (fit ? fit.line : autoManualParameters(entry));
+    focusLineAuto = fit;
     focusLineSaved = !!saved;
     focusLineGroup = lineKey;
     focusLineDirty = false;
@@ -1819,7 +2046,9 @@ async function resetManualLine(button) {
       if (activeJob !== renderedJob?.job_id) return;
       manualLines = value;
     }
-    focusLine = autoManualParameters(entry);
+    const fit = straightPassFit(entry);
+    focusLineAuto = fit;
+    focusLine = fit ? fit.line : autoManualParameters(entry);
     focusLineSaved = false;
     focusLineDirty = false;
     evidenceKey = '';
@@ -1836,7 +2065,9 @@ async function resetManualLine(button) {
 function autoManualLine() {
   const entry = entryForFocus();
   if (!entry) return;
-  focusLine = autoManualParameters(entry);
+  const fit = straightPassFit(entry);
+  focusLineAuto = fit;
+  focusLine = fit ? fit.line : autoManualParameters(entry);
   focusLineDirty = true;
   syncManualControls(entry);
   drawFocusCurves();
