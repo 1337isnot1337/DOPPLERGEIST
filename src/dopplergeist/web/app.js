@@ -8,6 +8,7 @@ let groupMerges = {schema_version: 1, merges: []}, manualLines = {schema_version
 let mergeSelection = new Set(), focusGroupId = null, focusGeometry = null, focusLine = null, focusLineSaved = false, focusLineGroup = null, focusLineDirty = false;
 let focusCropCache = new Map(), focusCropPending = new Map();
 let focusLineAuto = null, autoFitCache = new Map();
+let focusAudioKey = '', focusAudioBusy = false;
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
 let selectedGroup = null, overviewJob = null, overviewMeta = null;
@@ -39,6 +40,7 @@ function resetEvidence() {
   mergeSelection = new Set(); focusGroupId = null; focusGeometry = null; focusLine = null; focusLineSaved = false; focusLineGroup = null; focusLineDirty = false;
   focusCropCache = new Map(); focusCropPending = new Map();
   focusLineAuto = null; autoFitCache = new Map();
+  focusAudioKey = ''; focusAudioBusy = false;
   const focusDialog = $('group-focus');
   if (focusDialog?.open) focusDialog.close();
   selectedGroup = null; overviewJob = null; overviewMeta = null;
@@ -1991,6 +1993,100 @@ function updateManualStatus(entry) {
     : 'Saved user-assisted line.';
 }
 
+function groupAudioEvent(entry) {
+  const events = (entry.group || []).filter(event => (event.ridge || []).length);
+  if (!events.length) return null;
+  return events.reduce((best, event) => (
+    !best || (event.ridge || []).length > (best.ridge || []).length ? event : best), null);
+}
+
+function focusAudioUrl(jobId, path) {
+  const version = artifactVersion(jobId, path) ?? (mediaJob === jobId ? mediaIndex?.version : null);
+  return `${artifactUrl(jobId, path)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+}
+
+function appendGroupAudioPlayer(container, jobId, path, label, ariaLabel) {
+  container.append(node('span', label, 'help'));
+  const player = document.createElement('audio');
+  player.controls = true;
+  player.preload = 'metadata';
+  player.src = focusAudioUrl(jobId, path);
+  player.setAttribute('aria-label', ariaLabel);
+  container.append(player);
+}
+
+async function renderGroupAudio(entry, value) {
+  const container = $('group-audio');
+  const meta = $('group-audio-meta');
+  if (!container) return;
+  const event = groupAudioEvent(entry);
+  if (!event) {
+    if (meta) meta.textContent = '';
+    container.textContent = 'No measured ridge is available for audio.';
+    return;
+  }
+  if (mediaJob !== value.job_id) await loadMediaIndex(value.job_id);
+  if (activeJob !== value.job_id || focusGroupId !== entry.groupId || !$('group-focus')?.open) return;
+  const media = mediaJob === value.job_id ? mediaIndex?.events?.[event.event_id] || null : null;
+  const audio = media?.audio || null;
+  const rawPath = audio?.raw ? `discovery/${audio.raw}` : `discovery/${event.event_id}-audio.wav`;
+  const rawAvailable = !!audio?.raw || hasArtifact(value.job_id, rawPath);
+  const bandPath = audio?.band_limited ? `discovery/${audio.band_limited}` : null;
+  const bandAvailable = !!bandPath && hasArtifact(value.job_id, bandPath);
+  const signature = `${value.job_id}:${entry.groupId}:${event.event_id}:${rawAvailable}:${bandAvailable}:${focusAudioBusy}`;
+  if (signature === focusAudioKey) return;
+  focusAudioKey = signature;
+  container.replaceChildren();
+  if (meta) {
+    meta.textContent = `Representative ridge ${event.event_id} · ${formatEventSeconds(event.start_s)}–${formatEventSeconds(event.end_s)} s`;
+  }
+  const bounds = `${formatEventSeconds(event.start_s)}–${formatEventSeconds(event.end_s)} s`;
+  if (rawAvailable) {
+    appendGroupAudioPlayer(container, value.job_id, rawPath,
+      `Raw excerpt · ${bounds}${audio?.truncated ? ' · centered excerpt' : ''}`,
+      `Raw audio excerpt for ${entry.groupId}`);
+  }
+  if (bandAvailable) {
+    appendGroupAudioPlayer(container, value.job_id, bandPath,
+      'Band-limited excerpt · illustrative, not used for detection or scoring',
+      `Band-limited audio excerpt for ${entry.groupId}`);
+  }
+  if (!rawAvailable) {
+    const box = node('div', undefined, 'group-audio-actions');
+    box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
+    const button = node('button', focusAudioBusy ? 'Generating…' : 'Generate group audio', 'secondary');
+    button.type = 'button';
+    button.disabled = focusAudioBusy;
+    button.addEventListener('click', () => generateGroupAudio(event, value, button));
+    box.append(button);
+    container.append(box);
+  }
+}
+
+async function generateGroupAudio(event, value, button) {
+  if (focusAudioBusy) return;
+  focusAudioBusy = true;
+  focusAudioKey = '';
+  button.disabled = true;
+  button.textContent = 'Generating…';
+  try {
+    await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(event.event_id)}/audio`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    mediaJob = null;
+    await refreshEvidence(value.job_id, renderedJob, true);
+    focusAudioBusy = false;
+    focusAudioKey = '';
+    if (activeJob === value.job_id && $('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    focusAudioBusy = false;
+    focusAudioKey = '';
+    button.disabled = false;
+    button.textContent = 'Generate group audio';
+    $('connection').textContent = `Could not generate group audio: ${error.message}`;
+  }
+}
+
 function renderGroupFocus() {
   const dialog = $('group-focus');
   const value = renderedJob;
@@ -2053,6 +2149,7 @@ function renderGroupFocus() {
     focusGeometry = null;
     syncManualControls(entry);
     updateManualStatus(entry);
+    renderGroupAudio(entry, value);
     return;
   }
   const crop = cropMeta
@@ -2096,6 +2193,7 @@ function renderGroupFocus() {
   syncManualControls(entry);
   drawFocusCurves();
   updateManualStatus(entry);
+  renderGroupAudio(entry, value);
 }
 
 async function useManualLine(button) {

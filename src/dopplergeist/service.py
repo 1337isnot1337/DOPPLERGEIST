@@ -76,6 +76,25 @@ def _review_source_job(directory):
     return None
 
 
+def _high_rate_job(directory, manager):
+    """Return the nearest job with preserved high-rate decoded samples."""
+    current = Path(directory)
+    seen = set()
+    while current not in seen:
+        seen.add(current)
+        if ((current / "discovery" / "intake_high" / "recording.json").is_file()
+                and (current / "discovery" / "intake_high" / "recording.f32").is_file()):
+            return current
+        source = _review_source_job(current)
+        if not source:
+            break
+        try:
+            current = Path(manager.directory(source))
+        except (KeyError, ValueError, OSError):
+            break
+    return None
+
+
 def _crop_sample_source(directory, manager):
     """Find the best decoded samples for a local crop.
 
@@ -382,8 +401,10 @@ class Handler(BaseHTTPRequestHandler):
                 overwrite = body.get("overwrite", False)
                 if type(overwrite) is not bool:
                     raise ValueError("overwrite must be true or false")
-                entry = generate_event_audio(manager.directory(job_id), parts[4],
-                                             overwrite=overwrite)
+                directory = manager.directory(job_id)
+                samples_dir = _high_rate_job(directory, manager)
+                entry = generate_event_audio(directory, parts[4],
+                                             overwrite=overwrite, samples_dir=samples_dir)
                 return self._reply({"audio": entry})
             if self.command == "GET" and parts[3:] == ["guidance"]:
                 from .guidance import explain_job

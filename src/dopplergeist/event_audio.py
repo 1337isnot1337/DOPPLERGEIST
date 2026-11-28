@@ -212,12 +212,14 @@ def _write_media_atomic(path, media):
         raise ValueError(f"Could not serialize event media index {path}: {exc}") from exc
 
 
-def generate_event_audio(job_dir, event_id, *, overwrite=False):
+def generate_event_audio(job_dir, event_id, *, overwrite=False, samples_dir=None):
     """Generate one event's raw/band-limited excerpts and update its media entry.
 
     ``job_dir`` is an existing analysis job or CLI result directory. The event is
     looked up in ``result.json`` first and ``discovery/discovery.json`` second.
     The high-rate recording must be preserved under ``discovery/intake_high``.
+    A user-assisted reanalysis job can pass ``samples_dir`` to read that stream
+    from its source job while keeping the generated WAV and media entry local.
     Repeating the call without ``overwrite`` returns the existing audio entry
     without touching its WAVs or the media index.
     """
@@ -228,6 +230,7 @@ def generate_event_audio(job_dir, event_id, *, overwrite=False):
     event = _validated_event(job_dir, event_id)
     discovery = job_dir / "discovery"
     media_path = discovery / "event-media.json"
+    samples_job = Path(samples_dir) if samples_dir is not None else job_dir
     with _LOCK:
         media = _read_media(media_path)
         entry = media["events"].get(event_id)
@@ -236,7 +239,7 @@ def generate_event_audio(job_dir, event_id, *, overwrite=False):
         existing = _existing_audio(media, event_id, discovery)
         if existing is not None and not overwrite:
             return existing
-        recording = _load_high_rate(discovery)
+        recording = _load_high_rate(samples_job / "discovery")
         audio = _render_and_install(recording, event, discovery, event_id)
         if entry is None:
             entry = {}

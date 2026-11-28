@@ -5,6 +5,7 @@ detection or location-accuracy claim.
 """
 import json
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -110,6 +111,20 @@ def test_generates_raw_and_band_audio_and_preserves_media(tmp_path):
     assert entry["image"] == original["events"]["event-0001"]["image"]
     assert entry["ridge_csv"] == original["events"]["event-0001"]["ridge_csv"]
     assert entry["plot"] == original["events"]["event-0001"]["plot"]
+
+
+def test_reviewed_job_can_render_from_source_high_rate(tmp_path):
+    job, _ = _job(tmp_path)
+    source = tmp_path / "source"
+    source_discovery = source / "discovery"
+    source_discovery.mkdir(parents=True)
+    shutil.move(str(job / "discovery" / "intake_high"), source_discovery / "intake_high")
+
+    audio = generate_event_audio(job, "event-0001", samples_dir=source)
+
+    assert (job / "discovery" / audio["raw"]).is_file()
+    assert (job / "discovery" / audio["band_limited"]).is_file()
+    assert not (job / "discovery" / "intake_high").exists()
 
 
 def test_second_call_is_idempotent_and_overwrite_regenerates(tmp_path, monkeypatch):
