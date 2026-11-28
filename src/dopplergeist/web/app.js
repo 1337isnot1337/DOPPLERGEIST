@@ -14,7 +14,7 @@ let selectedGroup = null, overviewJob = null, overviewMeta = null;
 const GROUP_REVIEW_MODE = true;
 let groupSort = 'time', sourceReview = null, keyboardHelpVisible = false;
 let groupFilter = 'all', overviewFullBand = false;
-let searchMap = null;
+let searchMap = null, candidateSignature = '';
 try { hideFalsePositives = localStorage.getItem('dopplergeist-hide-false') === '1'; } catch (_) { /* optional */ }
 try { hideFlaggedShapes = localStorage.getItem('dopplergeist-hide-flagged') === '1'; } catch (_) { /* optional */ }
 try {
@@ -47,6 +47,8 @@ function resetEvidence() {
   if (fullBand) fullBand.checked = false;
   groupFilter = 'all';
   evidenceKey = '';
+  candidateSignature = '';
+  if (searchMap) { searchMap.remove(); searchMap = null; }
   collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
 function hasArtifact(id, path) {
@@ -339,6 +341,103 @@ function candidateCard(candidate, index) {
   return card;
 }
 
+function hypothesisColor(fraction) {
+  return `hsl(${Math.round(120 * (1 - Math.max(0, Math.min(1, fraction))))} 85% 50%)`;
+}
+
+function hypothesisPopup(candidate, rank) {
+  const popup = node('div', undefined, 'hypothesis-popup');
+  popup.append(node('strong', `Rank ${rank + 1}`));
+  popup.append(node('p', `${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
+  popup.append(node('p', `Score ${candidate.score.toPrecision(5)} (relative rank, not a probability)`));
+  if (candidate.flight_ids?.length) {
+    popup.append(node('p', `Flights: ${candidate.flight_ids.join(', ')}`));
+  }
+  return popup;
+}
+
+function renderHypothesisMap(container, candidates) {
+  if (searchMap) {
+    searchMap.remove();
+    searchMap = null;
+  }
+  const points = candidates
+    .filter(candidate => Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon))
+    .slice()
+    .sort((left, right) => right.score - left.score);
+  if (!points.length) {
+    container.textContent = 'No finite candidate coordinates to map.';
+    return;
+  }
+  const map = L.map(container, {scrollWheelZoom: false, worldCopyJump: true});
+  searchMap = map;
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+  const coordinates = [];
+  const ranked = points.map((candidate, index) => ({candidate, index}));
+  ranked.forEach(({candidate, index}) => {
+    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
+    const latlng = [candidate.lat, candidate.lon];
+    coordinates.push(latlng);
+    // A soft halo plus a small core reads as a density map while keeping every
+    // ranked hypothesis individually inspectable.
+    L.circleMarker(latlng, {
+      radius: 16, stroke: false, fillColor: hypothesisColor(fraction), fillOpacity: 0.07,
+      interactive: false,
+    }).addTo(map);
+  });
+  // Draw the lowest-ranked points first and the best last, so the green core
+  // remains visible when most hypotheses share almost the same coordinates.
+  ranked.slice().reverse().forEach(({candidate, index}) => {
+    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
+    const color = hypothesisColor(fraction);
+    const marker = L.circleMarker([candidate.lat, candidate.lon], {
+      radius: index === 0 ? 9 : 6 - 2.5 * fraction,
+      color: index === 0 ? '#ffffff' : color,
+      weight: index === 0 ? 2.5 : 1,
+      fillColor: color,
+      fillOpacity: 0.92,
+    });
+    marker.bindPopup(hypothesisPopup(candidate, index));
+    marker.addTo(map);
+  });
+  if (coordinates.length === 1) {
+    map.setView(coordinates[0], 13);
+  } else {
+    map.fitBounds(L.latLngBounds(coordinates).pad(0.14), {maxZoom: 13});
+  }
+  const legend = L.control({position: 'bottomright'});
+  legend.onAdd = () => {
+    const box = L.DomUtil.create('div', 'hypothesis-legend');
+    box.append(node('strong', 'Rank'));
+    for (const [cls, label] of [['rank-best', 'best'], ['rank-mid', 'middle'], ['rank-low', 'lowest']]) {
+      const row = node('span');
+      row.append(node('i', undefined, cls), document.createTextNode(label));
+      box.append(row);
+    }
+    return box;
+  };
+  legend.addTo(map);
+}
+
+function hypothesisMapPanel(candidates, jobId) {
+  const panel = node('section', undefined, 'hypothesis-map-panel');
+  const head = node('div', undefined, 'hypothesis-map-head');
+  head.append(node('strong', 'Hypothesis map'),
+    node('span', 'Green is the highest-ranked candidate, yellow the middle and red the lowest. Relative rank, not a calibrated probability.', 'help'));
+  const mapElement = node('div', undefined, 'hypothesis-map');
+  mapElement.setAttribute('role', 'img');
+  mapElement.setAttribute('aria-label', 'Map of ranked location hypotheses colored from green to red');
+  panel.append(head, mapElement);
+  setTimeout(() => {
+    if (renderedJob?.job_id !== jobId || !document.body.contains(mapElement)) return;
+    renderHypothesisMap(mapElement, candidates);
+  }, 0);
+  return panel;
+}
+
 function setJobMode(active) {
   document.body.classList.toggle('job-active', active);
   const action = $('new-analysis');
@@ -356,7 +455,9 @@ function leaveJob() {
   $('empty').hidden = false;
   $('group-review').replaceChildren();
   $('overview').hidden = true;
+  if (searchMap) { searchMap.remove(); searchMap = null; }
   $('candidates').replaceChildren();
+  candidateSignature = '';
   $('coverage').replaceChildren();
   $('review-assist').hidden = true;
   $('guidance-details').hidden = true;
@@ -397,15 +498,15 @@ function render(value) {
   $('required').textContent = value.required_fields?.length ? `Required input: ${value.required_fields.join(', ')}. Add the evidence to a new analysis; this run is preserved.` : '';
   $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
   renderCoverage(value.coverage, value.status);
-  $('candidates').replaceChildren();
-  if (value.candidates?.length) {
-    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
-    $('candidates').append(candidateCard(value.candidates[0], 0));
-    if (value.candidates.length > 1) {
-      const additional = node('details', undefined, 'all-hypotheses');
-      additional.append(node('summary', `Show all ${value.candidates.length} hypotheses`));
-      value.candidates.slice(1).forEach((candidate, index) => additional.append(candidateCard(candidate, index + 1)));
-      $('candidates').append(additional);
+  const signature = `${value.status}|${JSON.stringify(value.candidates || [])}`;
+  if (signature !== candidateSignature) {
+    candidateSignature = signature;
+    if (searchMap) { searchMap.remove(); searchMap = null; }
+    $('candidates').replaceChildren();
+    if (value.candidates?.length) {
+      $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
+      $('candidates').append(candidateCard(value.candidates[0], 0));
+      $('candidates').append(hypothesisMapPanel(value.candidates, value.job_id));
     }
   }
   const assist = $('review-assist');
