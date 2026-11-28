@@ -311,7 +311,7 @@ function stageLabel(value) {
   const index = STAGES.findIndex(([name]) => name === value.stage);
   const label = index < 0 ? (value.stage || '').replaceAll('_', ' ')
     : `Step ${index + 1}/${STAGES.length}: ${STAGES[index][1]}`;
-  const elapsed = Number.isFinite(value.elapsed_seconds) ? ` � ${formatDuration(value.elapsed_seconds)} elapsed` : '';
+  const elapsed = Number.isFinite(value.elapsed_seconds) ? ` · ${formatDuration(value.elapsed_seconds)} elapsed` : '';
   return `${label}${elapsed}`;
 }
 
