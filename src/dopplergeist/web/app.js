@@ -399,7 +399,7 @@ function render(value) {
   renderCoverage(value.coverage, value.status);
   $('candidates').replaceChildren();
   if (value.candidates?.length) {
-    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Location hypotheses · inconclusive'));
+    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
     $('candidates').append(candidateCard(value.candidates[0], 0));
     if (value.candidates.length > 1) {
       const additional = node('details', undefined, 'all-hypotheses');
