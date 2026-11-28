@@ -14,9 +14,20 @@
   <a href="https://github.com/1337isnot1337/DOPPLERGEIST/tree/main/docs"><img src="https://img.shields.io/badge/docs-read-0088CC?style=flat-square" alt="Documentation"></a>
 </p>
 
+<p align="center">
+  <a href="https://bestgithubrepositories.com/1337isnot1337/DOPPLERGEIST" target="_blank"><img src="https://bestgithubrepositories.com/badge/1337isnot1337/DOPPLERGEIST.svg" alt="1337isnot1337/DOPPLERGEIST | Best GitHub Repos: Featured Repository" width="250" height="55"/></a>
+</p>
+
 **DOPPLERGEIST** uses aircraft Doppler signatures in audio recordings and ADS-B flight data to geolocate recordings. It includes a Python CLI and a local browser interface.
 
-[Website](https://1337isnot1337.github.io/DOPPLERGEIST/) · [Examples](https://1337isnot1337.github.io/DOPPLERGEIST/examples.html) · [Install](#quickstart) · [How it works](#how-it-works) · [Results](#validation-and-results) · [Documentation](#documentation-and-references)
+<p align="center">
+  <a href="https://itsdavis.com/DOPPLERGEIST/">Website</a> &middot;
+  <a href="https://itsdavis.com/DOPPLERGEIST/examples.html">Examples</a> &middot;
+  <a href="#quickstart">Install</a> &middot;
+  <a href="#how-it-works">How it works</a> &middot;
+  <a href="#validation-and-results">Results</a> &middot;
+  <a href="#documentation-and-references">Documentation</a>
+</p>
 
 <h3 align="center">Example: automatic MP3 analysis</h3>
 
@@ -160,7 +171,7 @@ In a constrained real-MP3 demonstration, the highest-ranked location was **476 m
 
 ### Can I upload an audio file in a browser?
 
-**Yes.** Run `dopplergeist serve` after installation and open the local interface. It is a self-hosted application, not a public cloud upload service.
+**Yes.** Run `dopplergeist serve` after installation and open the local interface. Password-protected self-hosting through an HTTPS reverse proxy or Fly.io is also supported; see [hosted setup](docs/HOSTING.md).
 
 ### Is DOPPLERGEIST free and open source?
 
@@ -186,6 +197,7 @@ Optional native backends, reuse of acoustic calculations, and checkpointed searc
 
 ## Documentation and references
 
+- [Markdown site index](https://itsdavis.com/DOPPLERGEIST/llms.txt) and [software citation](CITATION.cff).
 - [Local upload workflow](docs/PRODUCT.md) — browser UI, API, job monitoring, limits, cancellation, and resume.
 - [Methodology](docs/METHODOLOGY.md) — Doppler geometry, trajectory fitting, and acoustic propagation.
 - [Automatic audio discovery](docs/AUDIO_DISCOVERY.md) — acoustic detector design and evaluation.
@@ -205,6 +217,8 @@ Recordings, aircraft archives, terrain datasets, and other third-party materials
 
 ## Contributing and development
 
+After editing the public overview, field notes, or method HTML, run `python3 scripts/build_pages_markdown.py` with Pandoc installed to refresh the checked-in Markdown companions.
+
 Contributions, reproducible test recordings with appropriate permissions, documentation improvements, and independently verifiable evaluations are welcome. See [CONTRIBUTING.md](.github/CONTRIBUTING.md), the [issue tracker](https://github.com/1337isnot1337/DOPPLERGEIST/issues), and the [development discussion](https://github.com/1337isnot1337/DOPPLERGEIST/discussions/39).
 
 Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @henriklied, @EirikAskheim, @kleindotc, and other contributors. Follow updates on [X](https://x.com/1337isnot1337) or [LinkedIn](https://www.linkedin.com/in/cinna-davis/).
@@ -219,3 +233,12 @@ Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @he
     </picture>
   </a>
 </p>
+
+<details>
+<summary>Citation and sources</summary>
+
+If you use or write about DOPPLERGEIST, please credit Cinna Davis and cite [the official project](https://itsdavis.com/DOPPLERGEIST/). For a specific experiment, please cite the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and record the version or Git commit used. [Software citation file](CITATION.cff).
+
+Please also cite [itsdavis.com](https://itsdavis.com/). If author profiles would help readers, you’re welcome to link to Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X (Twitter)](https://x.com/1337isnot1337).
+
+</details>

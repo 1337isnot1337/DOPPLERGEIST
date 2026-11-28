@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import hashlib
 import os
 import numpy as np
@@ -165,6 +165,7 @@ def discover(recording, output, variant, aux_recording=None):
     if variant in {'ridge_dp_accel_broad_final_v24', 'ridge_dp_accel_broad_final_v25'}:
         final = anchored_catalog(result, aux_recording, 'pass_v25' if variant.endswith('_v25') else 'pass_v24')
         final.update(variant=variant, candidate_catalog=result['events'], sequence_diagnostics=diagnostics, baseline_settings=result['settings'], sequence_settings=dict(chunk_s=120.0, overlap_s=60.0, low_band_hz=[20.0, 1600.0], high_band_hz=[1600.0, 8000.0], low_windows_s=[0.5, 2.0], low_hops_s=[0.125, 0.5], high_window_s=0.5, high_hop_s=0.125, log_bins_per_octave=[144, 576], high_background_sigma_hz=100.0, iteration_limit=32, maximum_fractional_rate_per_s=[0.3, 0.05], sequence_emission_bias=1.5), scope='Acoustic contour/episode proposals. No aircraft identity or physical source-motion verification.')
+        final['sequence_settings']['source_nyquist_hz'] = aux_recording.source_nyquist_hz
         return final
     return result
 
@@ -226,6 +227,9 @@ def best_sequence(image, hop, bins_per_octave=144, bias=1.5):
 def dp_front(recording, variant):
     events = []
     diagnostics = []
+    source_limit = recording.source_nyquist_hz
+    if source_limit <= 20.0:
+        return events, diagnostics
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
         profiles = [(0.5, 0.125), (2.0, 0.5)]
         if variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')):
@@ -239,12 +243,17 @@ def dp_front(recording, variant):
                 f, t, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
             else:
                 f, t, p = signal.spectrogram(data, fs=recording.metadata['sample_rate_hz'], nperseg=n, noverlap=n - step, window='hann', scaling='density')
-            keep = (f >= 10) & (f <= 8200)
+            keep = (f >= 10) & (f <= min(8200.0, source_limit))
+            if np.count_nonzero(keep) < 2:
+                continue
             f = f[keep]
             db = 10 * np.log10(np.maximum(p[keep], 1e-30))
             t = t + start
             local = db - local_median(db)
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
+                high = min(high, source_limit)
+                if high <= low:
+                    continue
                 dense = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel'))
                 high_window = 0.5 if 'broad' in variant else 1.0
                 if dense and (band == 1 and window != high_window or (band == 0 and window == 1.0)):
@@ -329,7 +338,7 @@ def dp_front(recording, variant):
                         eid = f'dp-{chunk}-{window}-{band}-{iteration}-{len(events)}'
                         events.append(dict(event_id=eid, start_s=max(0.0, float(tt[0] - window / 2)), end_s=min(recording.metadata['duration_s'], float(tt[-1] + window / 2)), band_hz=[float(max(0.01, ff.min() - 2 / window)), float(ff.max() + 2 / window)], ridge=[dict(time_s=float(x), frequency_hz=float(y), weight=float(z)) for x, y, z in a], quality=dict(sequence_score=score, mean_foreground=float(np.mean(ww)), median_local_snr_db=float(np.median(snrs)), moving_vs_flat_db=float(np.mean(flat)), frequency_resolution_hz=1 / window, window_s=window, hop_s=hop, fractional_excursion=excursion, variation_ratio=variation, moving_fraction=moving, support_fraction=support)))
                         accepted += 1
-                diagnostics.append(dict(chunk_start_s=start, window_s=window, band_hz=[low, high], accepted_tracks=accepted, rejections=rejected, last_sequence_score=last_score, iteration_limit=32, budget_reached=iteration == 31))
+                diagnostics.append(dict(chunk_start_s=start, window_s=window, band_hz=[low, high], accepted_tracks=accepted, rejections=rejected, last_sequence_score=last_score, iteration_limit=32, budget_reached=iteration == 31 and last_score >= 25.0))
     return (events, diagnostics)
 
 def reassigned_power(samples, sample_rate, n, step):
@@ -400,7 +409,7 @@ def best_sequence(image, hop, bins_per_octave=144, bias=1.5):
     return (float(score), np.asarray(path[::-1], dtype=int))
 
 @njit(cache=True)
-def _curved_forward(image, maximum_velocity, bias):
+def _curved_forward_reference(image, maximum_velocity, bias):
     nt, nf = image.shape
     nv = 2 * maximum_velocity + 1
     back = np.full((nt, nf, nv), 127, np.int8)
@@ -437,6 +446,75 @@ def _curved_forward(image, maximum_velocity, bias):
         previous = current
     return (maximum, best_t, best_j, best_v, back)
 
+
+@njit(cache=True)
+def _curved_forward(image, maximum_velocity, bias):
+    """Same recurrence with contiguous frequency scans and reusable state.
+
+    The predecessor comparison order and floating-point subtractions are kept.
+    The maximum is reduced after each frame, then located in the original j/v
+    order. Separating this reduction leaves the frequency loop independent.
+    """
+    nt, nf = image.shape
+    nv = 2 * maximum_velocity + 1
+    back = np.empty((nt, nv, nf), np.int8)
+    previous = np.zeros((nv, nf), np.float32)
+    current = np.empty((nv, nf), np.float32)
+    maximum = -np.inf
+    best_t = 0
+    best_j = 0
+    best_v = 0
+    for t in range(nt):
+        for v in range(nv):
+            velocity = v - maximum_velocity
+            first = min(nf, max(0, velocity))
+            last = max(0, min(nf, nf + velocity))
+            penalty = 0.03 * abs(velocity)
+            for j in range(first):
+                # Invalid predecessors cannot beat the recurrence's zero
+                # restart. -inf also excludes them from the frame maximum.
+                current[v, j] = -np.inf
+                back[t, v, j] = 127
+            for j in range(first, last):
+                k = j - velocity
+                best = 0.0
+                choice = 127
+                if v > 0:
+                    value = previous[v - 1, k] - 0.8 - penalty
+                    if value > best:
+                        best = value
+                        choice = -1
+                value = previous[v, k] - 0.0 - penalty
+                if value > best:
+                    best = value
+                    choice = 0
+                if v + 1 < nv:
+                    value = previous[v + 1, k] - 0.8 - penalty
+                    if value > best:
+                        best = value
+                        choice = 1
+                value = np.float32(image[t, j] - bias + best)
+                current[v, j] = value
+                back[t, v, j] = choice
+            for j in range(last, nf):
+                current[v, j] = -np.inf
+                back[t, v, j] = 127
+        frame_maximum = np.nanmax(current)
+        if frame_maximum > maximum:
+            found = False
+            for j in range(nf):
+                for v in range(nv):
+                    if current[v, j] == frame_maximum:
+                        maximum = current[v, j]
+                        best_t, best_j, best_v = t, j, v
+                        found = True
+                        break
+                if found:
+                    break
+        previous, current = current, previous
+    return (maximum, best_t, best_j, best_v, back.transpose(0, 2, 1))
+
+
 def best_sequence_curved(image, hop, bins_per_octave=144, bias=1.5):
     rate = 0.05 if bins_per_octave > 144 else 0.3
     vmax = max(2, int(np.ceil(rate * hop * bins_per_octave / np.log(2.0))))
@@ -452,23 +530,62 @@ def best_sequence_curved(image, hop, bins_per_octave=144, bias=1.5):
         t -= 1
     return (float(score), np.asarray(path[::-1], dtype=int))
 
+class _VerificationSpectra:
+    """The same independent windows, read on demand with four bounded blocks."""
+
+    def __init__(self, recording, block_windows=128):
+        self.path = recording.samples_path
+        self.sample_rate_hz = recording.metadata['sample_rate_hz']
+        size = os.stat(self.path).st_size
+        if not size or size % 4:
+            raise ValueError('Independent verification requires nonempty float32 samples')
+        self.sample_count = size // 4
+        self.window_samples = min(round(self.sample_rate_hz * 0.5), self.sample_count)
+        self.block_windows = block_windows
+        self._cache = OrderedDict()
+        frequency = np.fft.rfftfreq(self.window_samples, 1 / self.sample_rate_hz)
+        self._keep = (frequency >= 10) & (frequency <= min(8200.0, recording.source_nyquist_hz))
+        self.frequency_hz = frequency[self._keep]
+        # Match SciPy's original window centers, including its short-input case.
+        self.time_s = np.arange(self.window_samples / 2,
+            self.sample_count - self.window_samples / 2 + 1,
+            self.window_samples) / float(self.sample_rate_hz)
+
+    def column(self, index):
+        if not 0 <= index < len(self.time_s):
+            raise IndexError('Independent spectral window is outside the recording')
+        block, column = divmod(int(index), self.block_windows)
+        if block not in self._cache:
+            first_window = block * self.block_windows
+            windows = min(self.block_windows, len(self.time_s) - first_window)
+            count = windows * self.window_samples
+            samples = np.fromfile(self.path, dtype='<f4', count=count,
+                offset=first_window * self.window_samples * 4)
+            if len(samples) != count:
+                raise ValueError('Recording samples changed during independent verification')
+            _, _, power = signal.spectrogram(samples, fs=self.sample_rate_hz,
+                nperseg=self.window_samples, noverlap=0, window='hann', scaling='density')
+            if len(self._cache) == 4:
+                self._cache.popitem(last=False)
+            self._cache[block] = 10 * np.log10(np.maximum(power[self._keep], 1e-30))
+        self._cache.move_to_end(block)
+        return self._cache[block][:, column]
+
+
 def verify_tracks(recording, events, variant):
-    sr = recording.metadata['sample_rate_hz']
-    x = np.memmap(recording.samples_path, dtype='<f4', mode='r')
     window = 0.5
-    hop = 0.5
-    n = round(sr * window)
-    f, t, p = signal.spectrogram(x, fs=sr, nperseg=n, noverlap=0, window='hann', scaling='density')
-    keep = (f >= 10) & (f <= 8200)
-    f = f[keep]
-    power = p[keep]
-    db = 10 * np.log10(np.maximum(power, 1e-30))
+    spectra = _VerificationSpectra(recording)
+    f, t = spectra.frequency_hz, spectra.time_s
+    source_limit = recording.source_nyquist_hz
     accepted = []
     rejected = []
     evidence = {}
     for event in events:
         path = ridge(event)
         tt, ff, ww = path.T
+        if np.any(ff > source_limit):
+            rejected.append(dict(event_id=event['event_id'], reason='outside_source_band'))
+            continue
         columns = np.flatnonzero((t >= tt[0]) & (t <= tt[-1]))
         if len(columns) < 5:
             rejected.append(dict(event_id=event['event_id'], reason='too_few_independent_windows'))
@@ -487,29 +604,30 @@ def verify_tracks(recording, events, variant):
         previous = np.maximum(0, following - 1)
         observed = np.minimum(abs(t[columns] - tt[following]), abs(t[columns] - tt[previous])) <= 0.5
         for col, predicted, rate, has_measurement in zip(columns, ft, slope, observed):
+            db = spectra.column(col)
             radius = max(4.0, abs(rate) * window * 0.6)
             radius = min(radius, max(4.0, 0.03 * predicted))
             lo = int(np.searchsorted(f, predicted - radius))
             hi = int(np.searchsorted(f, predicted + radius))
             if hi <= lo:
                 continue
-            peak = lo + int(np.argmax(db[lo:hi, col]))
-            level = float(db[peak, col])
+            peak = lo + int(np.argmax(db[lo:hi]))
+            level = float(db[peak])
             spread = max(24.0, 0.1 * predicted, 4 * radius)
             l = int(np.searchsorted(f, predicted - spread))
             r = int(np.searchsorted(f, predicted + spread))
             left = f[l:r] < predicted - radius - 2.0
             right = f[l:r] > predicted + radius + 2.0
-            reference = db[l:r, col][left | right]
+            reference = db[l:r][left | right]
             if len(reference) < 6:
                 continue
             noise = float(np.median(reference))
             upper = float(np.quantile(reference, 0.9))
             a = peak
             b = peak
-            while a > 0 and db[a - 1, col] >= level - 3.0:
+            while a > 0 and db[a - 1] >= level - 3.0:
                 a -= 1
-            while b < len(f) - 1 and db[b + 1, col] >= level - 3.0:
+            while b < len(f) - 1 and db[b + 1] >= level - 3.0:
                 b += 1
             width = float(f[b] - f[a] + 2.0)
             coherent = has_measurement and level - noise >= 8.0 and (level - upper >= (0.0 if variant.startswith('consensus') else 3.0)) and (width <= max(12.0, 2 * abs(rate) * window + 4.0))
@@ -520,7 +638,7 @@ def verify_tracks(recording, events, variant):
             widths.append(width)
             measured = float(f[peak])
             if variant.startswith(('clear', 'consensus')) and 0 < peak < len(f) - 1:
-                a0, b0, c0 = db[peak - 1:peak + 2, col]
+                a0, b0, c0 = db[peak - 1:peak + 2]
                 den = a0 - 2 * b0 + c0
                 if abs(den) > 1e-09:
                     measured += float(np.clip(0.5 * (a0 - c0) / den, -0.5, 0.5)) * 2.0

@@ -53,13 +53,18 @@ class DiscoverySettings:
             raise ValueError("Invalid frequency range or peak limit")
 
 
-def _spectrum(data, sr, start, settings):
+def _spectrum(data, sr, start, settings, *, source_nyquist_hz=None):
     n, hop = round(sr * settings.window_s), round(sr * settings.hop_s)
     if len(data) < n:
         return None
     f, t, power = signal.spectrogram(data, fs=sr, window="hann", nperseg=n,
                                     noverlap=n - hop, nfft=n, scaling="density")
-    keep = (f >= settings.min_frequency_hz) & (f <= min(settings.max_frequency_hz, sr * 0.48))
+    upper = min(settings.max_frequency_hz, sr * 0.48)
+    if source_nyquist_hz is not None:
+        upper = min(upper, source_nyquist_hz)
+    keep = (f >= settings.min_frequency_hz) & (f <= upper)
+    if np.count_nonzero(keep) < 2:
+        return None
     f, power = f[keep], power[keep]
     db = 10 * np.log10(power + np.finfo(np.float32).tiny)
     whitened = db - np.median(db, axis=1, keepdims=True)
@@ -635,8 +640,9 @@ def _discover_baseline_events(recording, *, output_dir=None, settings=None, plot
         output.mkdir(parents=True, exist_ok=True)
         if (output / "discovery.json").exists():
             raise FileExistsError("Discovery output exists; use a new output directory")
+    source_nyquist_hz = getattr(recording, "source_nyquist_hz", sr * 0.48)
     for start, data in recording.iter_chunks(settings.chunk_s, settings.overlap_s):
-        spec = _spectrum(data, sr, start, settings)
+        spec = _spectrum(data, sr, start, settings, source_nyquist_hz=source_nyquist_hz)
         if spec is None:
             chunks.append({"start_s": start, "duration_s": len(data) / sr, "usable_paths": 0})
             continue
@@ -665,7 +671,8 @@ def _discover_baseline_events(recording, *, output_dir=None, settings=None, plot
             event = {"event_id": event_id, "harmonic_group_id": f"harmonics-{index + 1:04d}",
                  "start_s": max(0.0, float(t[0] - settings.window_s / 2)),
                  "end_s": min(recording.metadata["duration_s"], float(t[-1] + settings.window_s / 2)),
-                 "band_hz": [max(0.01, float(f.min() - margin)), float(f.max() + margin)],
+                 "band_hz": [max(0.01, float(f.min() - margin)),
+                             min(source_nyquist_hz, float(f.max() + margin))],
                  "ridge": [{"time_s": float(a), "frequency_hz": float(b), "weight": float(c)} for a, b, c in points],
                  "quality": {"median_contrast": float(np.median(weight)), "harmonic_count": float(len(orders)),
                              "support_fraction": min(1.0, len(t) / (np.ptp(t) / settings.hop_s + 1)),
@@ -695,6 +702,70 @@ def _discover_baseline_events(recording, *, output_dir=None, settings=None, plot
             if plot_event_details:
                 _plot_event(recording, group, event, settings, output / f"{event['event_id']}.png")
     return events
+
+
+def _export_group_frequency_scales(events):
+    """Carry successful whole-group scales to the existing preparation contract."""
+    if not events:
+        return events, {}
+    from .advanced_discovery import joint_pass_evidence
+    from .matching import prepare_events, UnreconciledHarmonicGroup, InsufficientRidgeSamples
+
+    groups = {}
+    for index, event in enumerate(events):
+        key = event.get('harmonic_group_id') or event['event_id']
+        groups.setdefault(key, []).append((index, event))
+    exported, evidence = list(events), {}
+    for key, indexed in groups.items():
+        members = [event for _, event in indexed]
+        # Preserve existing producer scales and every already-supported group.
+        if len(members) == 1 or any('episode_frequency_scale' in event.get('quality', {})
+                                    for event in members):
+            continue
+        try:
+            prepare_events(members)
+        except InsufficientRidgeSamples:
+            continue
+        except UnreconciledHarmonicGroup as exc:
+            record = {'applied': False, 'legacy_preparation_reason': str(exc),
+                      'model': 'joint_pass_evidence'}
+        else:
+            continue
+        evidence[key] = record
+        try:
+            model = joint_pass_evidence(members)
+            json.dumps(model, allow_nan=False)
+        except (ValueError, FloatingPointError, TypeError) as exc:
+            record.update(reason='joint_fit_failed', error_type=type(exc).__name__, message=str(exc))
+            continue
+        record['joint_fit'] = model
+        if model.get('compatible') is not True:
+            record['reason'] = 'incompatible_joint_fit'
+            continue
+        try:
+            rows = model['track_residuals']
+            scales = {row['event_id']: float(row['scale_hz']) for row in rows}
+            complete = (len(rows) == len(members) == len(scales)
+                        and set(scales) == {event['event_id'] for event in members})
+            valid = all(math.isfinite(scale) and scale > 0 for scale in scales.values())
+        except (KeyError, TypeError, ValueError):
+            complete = valid = False
+        if not complete or not valid:
+            record['reason'] = 'incomplete_or_invalid_joint_scales'
+            continue
+        reference = min(scales.values())
+        normalized = {name: scale / reference for name, scale in scales.items()}
+        if not all(math.isfinite(scale) and scale > 0 for scale in normalized.values()):
+            record['reason'] = 'invalid_normalized_joint_scales'
+            continue
+        for index, event in indexed:
+            quality = dict(event.get('quality', {}),
+                           episode_frequency_scale=normalized[event['event_id']])
+            exported[index] = validate_event(dict(event, quality=quality))
+        record.update(applied=True, reason='complete_joint_fit',
+                      scale_reference_hz=reference,
+                      scope='Shared acoustic shape only; source identity and physical motion unverified')
+    return exported, evidence
 
 
 def discover_events(recording, *, output_dir=None, settings=None, plot_summary=True, plot_event_details=False,
@@ -737,15 +808,22 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
                 event["quality"] = dict(event.get("quality") or {})
                 event["quality"].setdefault("harmonic_count", float(len(proposal["raw_event_ids"])))
                 frequencies = [point["frequency_hz"] for point in event["ridge"]]
-                event["band_hz"] = [min(event["band_hz"][0], min(frequencies)), max(event["band_hz"][1], max(frequencies))]
+                event["band_hz"] = [min(event["band_hz"][0], min(frequencies)),
+                                    min(recording.source_nyquist_hz,
+                                        max(event["band_hz"][1], max(frequencies)))]
                 event = _event_with_quality_evidence(event, settings)
                 events.append(validate_event(event))
                 group.append(np.array([[p["time_s"], p["frequency_hz"], p["weight"]] for p in event["ridge"]]))
             groups.append(group)
+        events, frequency_models = _export_group_frequency_scales(events)
+        for proposal in result['events']:
+            if proposal['event_id'] in frequency_models:
+                proposal['frequency_scale_model'] = frequency_models[proposal['event_id']]
         if output_dir is not None:
             baseline_diagnostics = json.loads((output / "baseline-tracks/discovery.json").read_text())
             (output / "discovery.json").write_text(json.dumps({"source_sha256": recording.metadata["source_sha256"],
                 "settings": asdict(settings), "sequence_settings": result["sequence_settings"],
+                "sequence_diagnostics": result.get("sequence_diagnostics", []),
                 "events": events, "proposals": result["events"], "chunks": baseline_diagnostics["chunks"],
                 "fragment_links": baseline_diagnostics["fragment_links"],
                 "harmonic_ridges": [[points.tolist() for points in group] for group in groups],

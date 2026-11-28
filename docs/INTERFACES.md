@@ -85,6 +85,13 @@ points. Each point has `time_s`, `frequency_hz` and an optional nonnegative `wei
 lie within its band. Times are relative to the beginning of the decoded recording,
 not to the beginning of an analysis chunk. Chunked discovery must add its offset.
 
+Contract validity and matching support are separate: matching requires at least
+ten pooled ridge samples in a group. When matching is attempted, a valid
+shorter group produces an
+`inconclusive / unreconciled_discovery_group` outcome, preserving saved discovery
+and identifying the group and sample count before data acquisition or search.
+Malformed observations remain validation failures.
+
 Optional `harmonic_group_id` is the canonical acoustic proposal key. Related
 measured components contribute once as an episode, with physical source
 multiplicity unresolved; a group does not establish a flyover or source motion.
@@ -269,6 +276,25 @@ and `source`; the image itself is served through the normal artifact route. A
 reanalysis job uses its `review_source_job_id` source samples when it has no
 local decoded stream. The crop is display evidence, not measurement data, and
 does not change the result, scores or decision.
+
+## Separate experimental acoustic categories
+
+The explicit `scripts/diagnose_aircraft_category.py` command reads saved discovery
+and matching original audio. Its report remains outside `DetectedEvent` and the
+job-result contract. Normal discovery and localization never import it.
+The base annotation has exactly `label`, a nonempty `method`, and
+`experimental: true`. Labels are `jet_like`, `fixed_wing_propeller_like`,
+`helicopter_like` or `unknown`; the current baseline does not recognize helicopters.
+`aircraft_category.validate_annotation` rejects invalid base annotations.
+
+The separate version-one report binds the source and model, records the feature
+version and global window allowance, and contains event IDs/intervals with their
+annotations, scored-window counts and reasons. Complete model outputs also carry
+uncalibrated mean scores. Insufficient audio and exhausted work remain unknown;
+incomplete reports state `complete: false`. These are acoustic interpretations,
+never identities, probabilities or inputs to flight selection, ranking or event
+independence. See [the diagnostic contract](experimental-aircraft-category.md)
+and its public held-out evaluation for failure rates and replay commands.
 
 ## Compatibility and ownership
 

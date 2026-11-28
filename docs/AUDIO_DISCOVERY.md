@@ -4,7 +4,40 @@
 
 Intake decodes the original audio at 4 kHz and 24 kHz. Discovery combines ridge tracking and time-frequency sequence analysis, verifies measured tracks, and groups related tracks into proposals. The lower-rate ridge finder remains an internal component of this detector. The two decodes are checked against the same source hash.
 
+Upsampling adds no measured bandwidth. Both discovery paths and independent
+track verification respect the input file's Nyquist frequency. The saved
+`sequence_settings.source_nyquist_hz` and per-profile diagnostic bands show the
+effective limit. A file whose bandwidth falls below the configured analysis band
+can yield no supported events without a processing error. This limit describes
+the file's sampling capacity; microphone response and earlier processing remain
+separate provenance questions.
+
+Independent track verification reads the same nonoverlapping half-second spectra
+on demand. It caches at most four blocks of 128 windows, avoiding a full-recording
+spectrogram allocation. Every requested window keeps its original sample alignment
+and frequency bins; this changes memory use without changing the verification rules.
+
 `discovery/discovery.json` contains the input hash, detector settings, canonical proposal intervals and measured child tracks. Tracks belonging to a proposal share a `harmonic_group_id`; downstream association should count the group once while retaining its measured tracks. Times are relative to the first decoded sample. `--plot-summary` renders a track overview and `--plot-event-details` renders individual track plots. Use a new output directory for each run.
+
+If legacy harmonic preparation rejects a previously unscaled group, export can
+carry scales from the existing shared-shape model after it accepts every original
+member. A proposal's `frequency_scale_model` records the full fit, its application
+status and the original preparation failure. Successful fits supply the existing
+numeric `quality.episode_frequency_scale` field; raw ridge measurements stay
+unchanged and the canonical group still counts once. Failed or incomplete fits
+remain unsupported, existing producer scales are preserved, and supported legacy
+groups keep their previous preparation. This uses the production joint model;
+the experimental episode detector remains separate. Shared acoustic shape does
+not establish aircraft identity, physical motion, recording UTC or a location.
+Audio checkpoint compatibility includes the matching preparation implementation,
+so a changed preparation contract cannot reuse earlier exported scale decisions.
+
+The artifact also retains `sequence_diagnostics` for each analyzed chunk, window
+and band: accepted-track and rejection counts, the last sequence score, the
+32-evaluation limit and `budget_reached`. A limit hit means the last allowed
+evaluation still found a candidate meeting the score floor. Falling below it on the
+last evaluation is normal termination and leaves `budget_reached` false. These
+diagnostics describe the bounded proposal search, not aircraft completeness.
 
 Automatic analyses also write per-ridge spectrogram crops, ridge CSVs, bounded raw audio excerpts, illustrative band-limited excerpts, one compounded curve drawing per harmonic group, and `discovery/event-media.json`. The group drawing overlays every measured ridge in the group on a shared time/frequency axis, using a log frequency axis for wide-band groups, covering the full observed duration and breaking each ridge at its measured gaps. Raw and band-limited audio excerpts are generated on demand from `discovery/intake_high` through the local service; the automatic upload path may also write bounded excerpts. The raw excerpt is the primary listening evidence; the band-limited excerpt is not used for detection or scoring. Media failures are recorded in the index and do not stop the analysis. `discover` can render per-event plots with `--plot-event-details`.
 
