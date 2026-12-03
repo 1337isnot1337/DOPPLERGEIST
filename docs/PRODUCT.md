@@ -154,23 +154,32 @@ An inconclusive result may retain candidate hypotheses for inspection.
 Automatic jobs write one media record per discovered ridge in `discovery/`:
 
 - `{event_id}.png`: a spectrogram crop with the measured ridge overlaid;
-- `{event_id}-audio.wav`: a bounded excerpt of the preserved recording, with
-  1.5 s of padding and at most 60 s of audio;
-- `{event_id}-band.wav`: an illustrative band-limited excerpt for listening;
 - `{event_id}.csv`: the measured ridge points;
 - `event-media.json`: an index of the generated media and any per-event render
-  errors, including one compounded group-curve image per harmonic group.
+  errors, including one compounded group-curve image per harmonic group;
+- `overview.png` and `overview.json`: the full-recording display spectrogram and
+  its time/frequency axes; curves are overlaid by the browser as SVG;
+- `{event_id}-audio.wav` and `{event_id}-band.wav`: bounded listening excerpts,
+  generated **on demand** from the preserved high-rate recording.
 
-The raw excerpt is the primary listening evidence. The band-limited excerpt is
-not used for detection, scoring or acceptance. A media-rendering failure is
-recorded in `event-media.json` and does not fail the analysis. Jobs analyzed
-before this feature show the measured ridge chart and data, with a note that
-media generation requires a new analysis.
+New analyses no longer write every per-event WAV during discovery. The browser
+shows **Generate audio excerpts** on each event that has none; the clip is
+created from `discovery/intake_high` and added to the media index. Existing jobs
+with clips keep them. The raw excerpt is the primary listening evidence; the
+band-limited excerpt is not used for detection, scoring or acceptance. A
+media-rendering failure is recorded in `event-media.json` and does not fail the
+analysis. Jobs analyzed before this feature show the measured ridge chart and
+data, with a note that media generation requires a new analysis.
 
 The spectrogram crop uses the event's own detector window when the discovery
 producer recorded it, so high-band proposals are not replotted with
 the low-band 2 s window. The display is oversampled to at most 400 time columns
 with a 0.05 s minimum hop; this adds visual detail, not detector information.
+A dashed polynomial curve through the measured points is drawn as an
+**approximate display fit** where at least six points are available. It bridges
+gaps visually, is never used for matching/scoring and is not a measured sample.
+Exact duplicate ridges emitted by overlapping discovery windows are removed
+before search; the dropped IDs are recorded in `provenance.duplicate_event_ids`.
 The saved plot geometry, window, hop, gap threshold and column count are stored
 in `event-media.json`, and the card caption reports them. Click a crop to open
 the full-resolution image in the browser rather than judging the card thumbnail.
@@ -186,28 +195,111 @@ uses a log frequency axis when the group spans more than about 8× in frequency,
 and it breaks each ridge at its measured gaps. Individual cards follow with
 their own spectrogram crops.
 
+The group header exposes the recorded group evidence when present: shared
+observation fraction, rational harmonic support, time overlap, frequency span,
+flagged-ridge count, plausibility score, grouping basis and source-multiplicity
+state. These are report-only heuristics, not probabilities or acceptance gates.
+Groups can be sorted by time, most flagged, plausibility or ridge count; the
+choice is stored in the browser. A warning appears for very wide or weakly
+shared groups, but it never hides the group automatically.
+
 Cards also flag measured-ridge discontinuities (gaps greater than the detector
 hop, capped to 0.5–1.5 s) and non-monotonic direction. The line is broken at
-those gaps, and a **Hide flagged shapes** filter is available. These are review
-flags, not automatic rejection: a maneuvering aircraft or a changing source
-frequency can produce a non-monotonic tone, and the flag does not prove the
-proposal is a false positive. A simple straight-pass Doppler curve is
-monotonic, so a reversal is useful evidence for manual review.
+those gaps, and a **Hide flagged shapes** filter is available. Gap and direction
+flags remain review aids; a changing source frequency can produce a
+non-monotonic tone. A single straight, constant-speed pass, however, has a
+monotonic received-frequency curve, so a sustained U/turn or a clearly
+increasing ridge is rejected by the explicit Doppler shape gate before
+matching. Short fragments, flat jitter and small plateaus remain usable. Partial
+exclusions are listed in coverage, and an all-excluded search is inconclusive
+rather than a false location.
 
-The browser groups ridges by harmonic group and lets a local reviewer label each
-ridge, or all ridges in a group, as `confirmed` or `false_positive`, with an
-optional note. Labels are stored in `event-reviews.json` in the job directory.
-They are annotations: they never change that job's scores, candidates, status,
-coverage or displayed location. The labels are downloadable with the other job
-artifacts.
+The browser's primary review unit is the harmonic group. Each group has two
+independent labels: `real_curve` (`good`, `bad`, or unreviewed) and `target`
+(boolean, valid only for a good curve). Labels are stored in
+`group-reviews.json` in the job directory. They are annotations and never change
+the source job's scores, candidates, status, coverage or displayed location.
+When a job has no group-review file, the UI seeds the group state from the older
+per-ridge `event-reviews.json` labels: all ridges confirmed → good, all false
+positive → bad, mixed/unreviewed → unreviewed. The old per-ridge labels remain
+readable and exportable.
 
-**Re-analyze without N false positives** starts a new job from the preserved
-original upload. The new request records `excluded_event_ids` and
-`review_source_job_id`; after discovery, only the explicitly marked event IDs are
-removed before search. The new job reports `review.user_assisted: true` and its
-provenance records the exclusion. The original job and its result remain
-unchanged. A reviewed exclusion is a user-assisted analysis, not an automatic
-result, and must not be presented as independent automatic validation.
+The full-recording spectrogram is the review background.
+`discovery/overview.png` is a display-only full-recording spectrogram generated
+from the preserved 24 kHz intake, with a 40–8000 Hz log frequency axis and a
+0.5 s display hop. `discovery/overview.json` records the image dimensions,
+time/frequency axes and scale. The browser draws every measured group curve over
+the image as a high-contrast SVG polyline: group colors are stable, bad groups
+are dimmed, the selected group is white, and target groups carry a star. The
+viewer scrolls horizontally and keeps the frequency axis visible. The overview
+is display evidence, not a measurement surface; the per-event crops remain the
+detailed spectrograms.
+
+**Analyze good groups** creates a new job from the preserved original upload.
+The new request records `reviewed_groups` (the good group IDs, source event IDs,
+measurement window/band and target flags) and `review_source_job_id`. For each
+good group the program measures the group's dominant high-quality fundamental
+cluster. A raw group gets the documented 30 s time and 10% band measurement
+margins; an already-reviewed event keeps its existing window and band so
+chained reanalyses do not compound them. Bad groups are excluded. The re-measured events are searched together, so real
+non-target groups also constrain the shared recording clock and receiver
+location, while `target` groups identify the moments the reviewer cares about.
+The search still excludes jets and unknown aircraft; a good group whose best
+track is a jet remains a coverage limit. The new job reports `group_review` with
+the measured event IDs and target IDs. The source job and its result remain
+unchanged. This is a user-assisted analysis, not an automatic result and not
+independent validation.
+
+The group list shows the group label, time, band, ridge count, quality warnings
+and the two controls. Group-level review is the primary path; individual cards
+retain the measured ridge, quality, gap and shape evidence but no longer carry
+the primary review controls. Clicking a group row opens a zoomed focus dialog
+with the frequency and time labels kept, high-contrast measured curves, a target
+star, previous/next navigation and the group controls. The service renders a
+local high-resolution crop from the preserved decoded samples on first use
+(linear frequency axis over the group band, 1200×600, cached under
+`review-crops/`). A reanalysis job resolves the samples through its
+`review_source_job_id`, so it does not duplicate the recording. If decoded
+samples are unavailable, the dialog falls back to a crop of
+`discovery/overview.png`. The main full-width overview remains unchanged.
+
+The table supports selecting two or more groups and **Merge selected**. A merged
+group is one persistent review/search unit with a deterministic
+`merged-<hash>` ID; its row shows member count, union time/band and ridge count,
+one color and one review/target state. Member rows are hidden while merged and
+**Unmerge** restores them. Merges live in `group-merges.json`. Reanalysis expands
+a good merged group to all member events and still measures the dominant
+fundamental cluster, while reporting the union time and band as
+`merged_band_hz`. A merged group whose members are unrelated therefore remains
+measurable without hiding the combined extent.
+
+The focus dialog also carries a **Manual Doppler line** panel with sliders for
+`f0_hz`, `speed_mps`, `slant_range_m` and `cpa_receive_s`, bounded to the group
+time and band. It draws the monotonic `geometry.straight_doppler` curve over the
+zoom and reports its median residual against measured ridge samples. **Auto from
+measurement** fits the straight-pass model to the longest ridge in the group's
+lowest-frequency cluster (bounded, multiple-start Levenberg-Marquardt) and shows
+the fit RMSE; a poor fit warns that the group may contain a turn or unrelated
+ridges. **Use this line** persists the parameters in `manual-lines.json` and
+marks the group good; reanalysis uses the line instead of `audio.measure` and
+labels the event `manual_line: true`. This is explicitly user-assisted; the fit
+is a review starting point, not a new measurement or independent evidence.
+
+The **Download review summary** link exports JSON
+or CSV with event/group metadata, quality fields, shape flags, both label sets,
+merged group IDs, manual-line parameters and media paths.
+
+When a job is a user-assisted re-analysis, the UI shows an **Excluded by review**
+panel built from the source job for the older per-ridge flow: excluded event IDs,
+times, bands, group IDs, labels and notes, plus a link back to the source job.
+The newer group flow shows a **Reviewed curve groups** notice with the source
+job, good-group count and target count. The panels are unavailable if the source
+job cannot be read, and the current job’s result is unchanged.
+
+The older per-ridge **Re-analyze without N false positives** endpoint remains
+available for saved jobs and API clients: it starts a new job with
+`excluded_event_ids` and `review_source_job_id`. The browser's primary flow uses
+`POST /api/jobs/{id}/reanalyze-groups` instead.
 
 ## HTTP surface
 
@@ -219,19 +311,50 @@ result, and must not be presented as independent automatic validation.
 - `GET /api/jobs/{id}`: the current shared `JobResult`.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
 - `POST /api/jobs/{id}/resume`: explicitly continue a stopped job with a valid completed audio checkpoint.
-- `GET /api/jobs/{id}/artifacts`: relative file paths and byte counts.
+- `GET /api/jobs/{id}/artifacts`: relative file paths, byte counts and
+  `mtime_ns` values used for cache-busted media URLs.
 - `GET /api/jobs/{id}/artifacts/{path}`: download one artifact. Private operator
   configuration is excluded. Paths cannot escape the job directory. PNG, SVG,
   WAV, MP3, FLAC, M4A and OGG artifacts are served inline; other files download.
+- `POST /api/jobs/{id}/events/{event_id}/audio`: generate that event’s raw and
+  band-limited WAVs from `discovery/intake_high`. Optional JSON body
+  `{"overwrite": false}`. Returns `{"audio": {...}}`; updates the media index.
+  Returns an explicit error if the preserved high-rate recording is unavailable.
 - `GET /api/jobs/{id}/reviews`: saved `confirmed` / `false_positive` labels and
   optional notes for this job.
 - `POST /api/jobs/{id}/reviews`: JSON body
   `{"label":"confirmed|false_positive|unreviewed","event_ids":["..."],"note":"optional"}`.
   The label applies to every listed event. Unknown event IDs or labels are
   rejected. This changes annotations only, never the result file.
+- `GET /api/jobs/{id}/review-export?format=json|csv`: read-only review summary
+  with event/group metadata, labels, quality, flags and media paths.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.
+- `GET /api/jobs/{id}/group-reviews`: group-level `real_curve` and `target`
+  labels, seeded from per-event labels when no group-review file exists.
+- `POST /api/jobs/{id}/group-reviews`: JSON body
+  `{"group_id":"...","real_curve":"good|bad|unreviewed","target":true|false,"note":"optional"}`.
+  Merged group IDs are accepted.
+- `GET /api/jobs/{id}/group-merges`: merged group records, if any.
+- `POST /api/jobs/{id}/group-merges`: JSON body `{"member_ids":["...","..."]}`;
+  returns the updated `schema_version: 1` document with deterministic merged IDs.
+- `POST /api/jobs/{id}/group-merges/unmerge`: JSON body `{"merged_id":"..."}`;
+  removes the merge and restores the member groups without changing their labels.
+- `GET /api/jobs/{id}/manual-lines`: persisted user-assisted straight-pass lines.
+- `POST /api/jobs/{id}/manual-lines`: JSON body
+  `{"group_id":"...","line":{"f0_hz":...,"speed_mps":...,"slant_range_m":...,"cpa_receive_s":...}}`
+  to save, or `{"group_id":"...","line":null}` to clear. The line is validated
+  against the group time/band and must be a monotonic subsonic straight pass.
+- `GET /api/jobs/{id}/group-spectrogram?group_id=...`: render (or reuse) a
+  high-resolution linear-frequency crop for a raw or merged review group.
+  Returns the image path under `review-crops/`, dimensions, exact start/end,
+  frequency range, scale, window/hop and source (`intake_high` or `intake`).
+  Uses the source job's decoded samples for a user-assisted reanalysis. The
+  browser falls back to the overview crop if this endpoint is unavailable.
+- `POST /api/jobs/{id}/reanalyze-groups`: create a new job that re-measures the
+  good groups and searches them. Requires at least one good group; merged groups
+  produce one reviewed entry and manual lines replace audio measurement.
 
 Upload example (header metadata uses actual JSON, not a string-encoded file):
 

@@ -2,24 +2,63 @@
 const $ = id => document.getElementById(id);
 const terminal = new Set(['needs_input', 'succeeded', 'inconclusive', 'failed', 'cancelled']);
 let activeJob = null, renderedJob = null, timer = null, maxBytes = 100 * 1024 * 1024;
-let artifactJob = null, artifactPaths = new Set(), mediaJob = null, mediaIndex = null;
-let reviews = {schema_version: 1, labels: {}}, evidenceKey = '';
+let artifactJob = null, artifactPaths = new Set(), artifactMeta = new Map(), mediaJob = null, mediaIndex = null;
+let reviews = {schema_version: 1, labels: {}}, groupReviews = {schema_version: 1, groups: {}}, evidenceKey = '';
+let groupMerges = {schema_version: 1, merges: []}, manualLines = {schema_version: 1, lines: {}};
+let mergeSelection = new Set(), focusGroupId = null, focusGeometry = null, focusLine = null, focusLineSaved = false, focusLineGroup = null, focusLineDirty = false;
+let focusCropCache = new Map(), focusCropPending = new Map();
+let focusLineAuto = null, autoFitCache = new Map();
+let focusAudioKey = '', focusAudioBusy = false;
 let hideFalsePositives = false, hideFlaggedShapes = false, reanalysisPending = false;
 let collapsedGroups = new Set(), groupsInitializedForJob = null;
+let selectedGroup = null, overviewJob = null, overviewMeta = null;
+const GROUP_REVIEW_MODE = true;
+let groupSort = 'time', sourceReview = null, keyboardHelpVisible = false;
+let groupFilter = 'all', overviewFullBand = false;
+let hypothesisMap = null, candidateSignature = '';
 try { hideFalsePositives = localStorage.getItem('dopplergeist-hide-false') === '1'; } catch (_) { /* optional */ }
 try { hideFlaggedShapes = localStorage.getItem('dopplergeist-hide-flagged') === '1'; } catch (_) { /* optional */ }
+try {
+  const savedSort = localStorage.getItem('dopplergeist-group-sort');
+  if (['time', 'flagged', 'plausibility', 'ridges'].includes(savedSort)) groupSort = savedSort;
+} catch (_) { /* optional */ }
+const GROUP_SORTS = {time: 'Time', flagged: 'Most flagged', plausibility: 'Plausibility', ridges: 'Most ridges'};
+const LOW_SHARED_OBSERVATION_FRACTION = 0.25;
+const BROAD_FREQUENCY_SPAN_RATIO = 8;
 const node = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
 const artifactUrl = (id, path) => `/api/jobs/${id}/artifacts/${path.split('/').map(encodeURIComponent).join('/')}`;
 const REVIEW_LABELS = {confirmed: 'Confirmed curve', false_positive: 'False positive', unreviewed: 'Unreviewed'};
 const reviewLabel = event => reviews.labels?.[event.event_id]?.label || 'unreviewed';
 const reviewNote = event => reviews.labels?.[event.event_id]?.note || '';
 function resetEvidence() {
-  artifactJob = null; artifactPaths = new Set(); mediaJob = null; mediaIndex = null;
-  reviews = {schema_version: 1, labels: {}}; evidenceKey = '';
-  collapsedGroups = new Set(); groupsInitializedForJob = null;
+  artifactJob = null; artifactPaths = new Set(); artifactMeta = new Map();
+  mediaJob = null; mediaIndex = null;
+  reviews = {schema_version: 1, labels: {}};
+  groupReviews = {schema_version: 1, groups: {}};
+  groupMerges = {schema_version: 1, merges: []};
+  manualLines = {schema_version: 1, lines: {}};
+  mergeSelection = new Set(); focusGroupId = null; focusGeometry = null; focusLine = null; focusLineSaved = false; focusLineGroup = null; focusLineDirty = false;
+  focusCropCache = new Map(); focusCropPending = new Map();
+  focusLineAuto = null; autoFitCache = new Map();
+  focusAudioKey = ''; focusAudioBusy = false;
+  const focusDialog = $('group-focus');
+  if (focusDialog?.open) focusDialog.close();
+  selectedGroup = null; overviewJob = null; overviewMeta = null;
+  overviewFullBand = false;
+  const fullBand = $('overview-full-band');
+  if (fullBand) fullBand.checked = false;
+  groupFilter = 'all';
+  evidenceKey = '';
+  candidateSignature = '';
+  if (hypothesisMap) { hypothesisMap.remove(); hypothesisMap = null; }
+  collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
 function hasArtifact(id, path) {
   return artifactJob === id && artifactPaths.has(path);
+}
+function artifactVersion(id, path) {
+  if (artifactJob !== id) return null;
+  return artifactMeta.get(path)?.mtime_ns ?? null;
 }
 function openLightbox(src, alt) {
   const dialog = $('lightbox'), image = $('lightbox-image');
@@ -78,14 +117,24 @@ function setCountryProfiles(values, defaultCountry = 'US') {
 }
 
 function renderCoverage(coverage, status) {
-  $('coverage').replaceChildren();
-  const card = node('div', undefined, 'candidate');
-  card.append(node('strong', 'Search & data coverage'));
+  const container = $('coverage');
+  container.replaceChildren();
   if (!coverage) {
-    card.append(node('p', 'Search and data coverage are not established.'));
-    $('coverage').append(card);
+    const card = node('div', undefined, 'coverage-card');
+    card.append(node('p', 'Search and data coverage are not established.', 'coverage-line'));
+    container.append(card);
     return;
   }
+  const card = node('div', undefined, 'coverage-card');
+  const running = status === 'queued' || status === 'running';
+  const line = node('p', undefined, 'coverage-line');
+  line.append(node('strong', 'Coverage'));
+  line.append(document.createTextNode(running
+    ? ` · search ${status === 'queued' ? 'queued' : 'in progress'} · data coverage assessed when processing finishes`
+    : ` · search ${coverage.search_complete ? 'complete' : 'incomplete'} · data ${coverage.data_status}`));
+  card.append(line);
+  const details = node('details', undefined, 'coverage-details');
+  details.append(node('summary', 'Coverage details'));
   const area = coverage.requested_area;
   if (area) {
     const profile = countryProfiles.find(item => (!area.country || item.country === area.country)
@@ -94,21 +143,20 @@ function renderCoverage(coverage, status) {
       || ({conus: CONUS_PROFILE.name, germany: 'Germany'})[area.coverage] || area.country || area.coverage || 'unspecified';
     const bounds = area.bounds_wsen;
     const full = bounds && profile && bounds.every((value, index) => value === profile.bounds_wsen[index]);
-    const label = bounds && !full
+    details.append(node('p', bounds && !full
       ? `Requested ${name} bounds (west, south, east, north): ${bounds.map(value => typeof value === 'number' ? value.toFixed(6) : value).join(', ')}`
-      : `Requested area: ${name}`;
-    card.append(node('p', label));
+      : `Requested area: ${name}`, 'help'));
   }
-  if (status === 'queued' || status === 'running') {
-    card.append(node('p', status === 'queued'
+  if (running) {
+    details.append(node('p', status === 'queued'
       ? 'Search queued · data coverage will be assessed after processing starts.'
-      : 'Search in progress · final data coverage will be reported when processing finishes.'));
+      : 'Search in progress · final data coverage will be reported when processing finishes.', 'help'));
   } else {
-    card.append(node('p', `Search ${coverage.search_complete ? 'complete' : 'incomplete'} · Data ${coverage.data_status}`));
-    for (const limitation of coverage.limitations || []) card.append(node('p', limitation));
-    if (coverage.missing_data?.length) card.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`));
+    for (const limitation of coverage.limitations || []) details.append(node('p', limitation, 'help'));
+    if (coverage.missing_data?.length) details.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`, 'help'));
   }
-  $('coverage').append(card);
+  card.append(details);
+  container.append(card);
 }
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -137,6 +185,7 @@ function renderRecent() {
 }
 function renderArtifacts(id, items, status) {
   artifactJob = id; artifactPaths = new Set(items.map(item => item.path));
+  artifactMeta = new Map(items.map(item => [item.path, item]));
   $('resume').hidden = !['cancelled', 'failed', 'inconclusive'].includes(status)
     || !artifactPaths.has('resume.json');
   $('artifacts').replaceChildren(); $('diagnostics').replaceChildren();
@@ -153,6 +202,8 @@ function renderArtifacts(id, items, status) {
       figure.append(img, node('figcaption', item.path)); $('diagnostics').append(figure);
     }
   }
+  const diagnostics = $('diagnostics-details');
+  if (diagnostics) diagnostics.hidden = !$('diagnostics').children.length;
 }
 
 async function loadMediaIndex(id) {
@@ -171,19 +222,40 @@ async function refreshEvidence(id, value, force = false) {
   if (!force && key === evidenceKey) return;
   evidenceKey = key;
   try {
-    const [reviewValue, artifactValue] = await Promise.all([
+    const [reviewValue, artifactValue, groupValue, mergeValue, lineValue] = await Promise.all([
       api(`/api/jobs/${id}/reviews`),
       api(`/api/jobs/${id}/artifacts`),
+      api(`/api/jobs/${id}/group-reviews`).catch(() => ({schema_version: 1, groups: {}})),
+      api(`/api/jobs/${id}/group-merges`).catch(() => ({schema_version: 1, merges: []})),
+      api(`/api/jobs/${id}/manual-lines`).catch(() => ({schema_version: 1, lines: {}})),
     ]);
     if (id !== activeJob) return;
     reviews = reviewValue;
+    groupReviews = groupValue;
+    groupMerges = mergeValue;
+    manualLines = lineValue;
     renderArtifacts(id, artifactValue.artifacts, value.status);
     await loadMediaIndex(id);
+    await loadOverview(id);
     if (id !== activeJob) return;
+    renderOverview(value);
     renderEvents(value);
   } catch (error) {
     evidenceKey = '';
     if (id === activeJob) $('connection').textContent = `Could not read curve evidence: ${error.message}`;
+  }
+}
+
+async function loadOverview(id) {
+  if (overviewJob === id) return;
+  overviewJob = id;
+  overviewMeta = null;
+  if (!hasArtifact(id, 'discovery/overview.json')) return;
+  try {
+    const value = await api(artifactUrl(id, 'discovery/overview.json'));
+    if (overviewJob === id && value && typeof value === 'object') overviewMeta = value;
+  } catch (_) {
+    // Older jobs may not have the full-spectrogram overview.
   }
 }
 function coordinateCopyControl(lat, lon) {
@@ -241,14 +313,168 @@ function stageLabel(value) {
   const index = STAGES.findIndex(([name]) => name === value.stage);
   const label = index < 0 ? (value.stage || '').replaceAll('_', ' ')
     : `Step ${index + 1}/${STAGES.length}: ${STAGES[index][1]}`;
-  const elapsed = Number.isFinite(value.elapsed_seconds) ? ` � ${formatDuration(value.elapsed_seconds)} elapsed` : '';
+  const elapsed = Number.isFinite(value.elapsed_seconds) ? ` · ${formatDuration(value.elapsed_seconds)} elapsed` : '';
   return `${label}${elapsed}`;
+}
+
+function candidateCard(candidate, index) {
+  const card = node('div', undefined, `candidate${index === 0 ? ' top-candidate' : ''}`);
+  card.append(node('strong', `${index + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
+  const facts = node('p', undefined, 'candidate-facts');
+  facts.append(node('span', `Score ${candidate.score.toPrecision(5)} (${candidate.score_kind.replaceAll('_', ' ')}; not a probability).`));
+  if (candidate.uncertainty) {
+    const u = candidate.uncertainty;
+    facts.append(node('span', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
+    if (u.coverage_probability !== undefined) facts.append(node('span', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
+  } else facts.append(node('span', 'Location uncertainty was not established.'));
+  card.append(facts);
+  const trip = node('p', undefined, 'candidate-trip');
+  trip.append(node('span', `Flights: ${candidate.flight_ids.join(', ')}`));
+  trip.append(node('span', `Recording start: ${candidate.recording_start_utc}`));
+  card.append(trip);
+  const links = node('div', undefined, 'candidate-links');
+  const map = node('a', 'OpenStreetMap');
+  map.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
+  map.target = '_blank'; map.rel = 'noopener noreferrer'; links.append(map);
+  if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon)) {
+    links.append(coordinateCopyControl(candidate.lat, candidate.lon));
+  }
+  card.append(links);
+  return card;
+}
+
+function hypothesisColor(fraction) {
+  return `hsl(${Math.round(120 * (1 - Math.max(0, Math.min(1, fraction))))} 85% 50%)`;
+}
+
+function hypothesisPopup(candidate, rank) {
+  const popup = node('div', undefined, 'hypothesis-popup');
+  popup.append(node('strong', `Rank ${rank + 1}`));
+  popup.append(node('p', `${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
+  popup.append(node('p', `Score ${candidate.score.toPrecision(5)} (relative rank, not a probability)`));
+  if (candidate.flight_ids?.length) {
+    popup.append(node('p', `Flights: ${candidate.flight_ids.join(', ')}`));
+  }
+  return popup;
+}
+
+function renderHypothesisMap(container, candidates) {
+  if (hypothesisMap) {
+    hypothesisMap.remove();
+    hypothesisMap = null;
+  }
+  const points = candidates
+    .filter(candidate => Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon))
+    .slice()
+    .sort((left, right) => right.score - left.score);
+  if (!points.length) {
+    container.textContent = 'No finite candidate coordinates to map.';
+    return;
+  }
+  const map = L.map(container, {scrollWheelZoom: false, worldCopyJump: true});
+  hypothesisMap = map;
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+  const coordinates = [];
+  const ranked = points.map((candidate, index) => ({candidate, index}));
+  ranked.forEach(({candidate, index}) => {
+    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
+    const latlng = [candidate.lat, candidate.lon];
+    coordinates.push(latlng);
+    // A soft halo plus a small core reads as a density map while keeping every
+    // ranked hypothesis individually inspectable.
+    L.circleMarker(latlng, {
+      radius: 16, stroke: false, fillColor: hypothesisColor(fraction), fillOpacity: 0.07,
+      interactive: false,
+    }).addTo(map);
+  });
+  // Draw the lowest-ranked points first and the best last, so the green core
+  // remains visible when most hypotheses share almost the same coordinates.
+  ranked.slice().reverse().forEach(({candidate, index}) => {
+    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
+    const color = hypothesisColor(fraction);
+    const marker = L.circleMarker([candidate.lat, candidate.lon], {
+      radius: index === 0 ? 9 : 6 - 2.5 * fraction,
+      color: index === 0 ? '#ffffff' : color,
+      weight: index === 0 ? 2.5 : 1,
+      fillColor: color,
+      fillOpacity: 0.92,
+    });
+    marker.bindPopup(hypothesisPopup(candidate, index));
+    marker.addTo(map);
+  });
+  if (coordinates.length === 1) {
+    map.setView(coordinates[0], 13);
+  } else {
+    map.fitBounds(L.latLngBounds(coordinates).pad(0.14), {maxZoom: 13});
+  }
+  const legend = L.control({position: 'bottomright'});
+  legend.onAdd = () => {
+    const box = L.DomUtil.create('div', 'hypothesis-legend');
+    box.append(node('strong', 'Rank'));
+    for (const [cls, label] of [['rank-best', 'best'], ['rank-mid', 'middle'], ['rank-low', 'lowest']]) {
+      const row = node('span');
+      row.append(node('i', undefined, cls), document.createTextNode(label));
+      box.append(row);
+    }
+    return box;
+  };
+  legend.addTo(map);
+}
+
+function hypothesisMapPanel(candidates, jobId) {
+  const panel = node('section', undefined, 'hypothesis-map-panel');
+  const head = node('div', undefined, 'hypothesis-map-head');
+  head.append(node('strong', 'Hypothesis map'),
+    node('span', 'Green is the highest-ranked candidate, yellow the middle and red the lowest. Relative rank, not a calibrated probability.', 'help'));
+  const mapElement = node('div', undefined, 'hypothesis-map');
+  mapElement.setAttribute('role', 'img');
+  mapElement.setAttribute('aria-label', 'Map of ranked location hypotheses colored from green to red');
+  panel.append(head, mapElement);
+  setTimeout(() => {
+    if (renderedJob?.job_id !== jobId || !document.body.contains(mapElement)) return;
+    renderHypothesisMap(mapElement, candidates);
+  }, 0);
+  return panel;
+}
+
+function setJobMode(active) {
+  document.body.classList.toggle('job-active', active);
+  const action = $('new-analysis');
+  if (action) action.hidden = !active;
+}
+
+function leaveJob() {
+  clearTimeout(timer); timer = null;
+  activeJob = null;
+  resetEvidence();
+  renderedJob = null;
+  if (typeof eventsSignature !== 'undefined') eventsSignature = '';
+  setJobMode(false);
+  $('job').hidden = true;
+  $('empty').hidden = false;
+  $('group-review').replaceChildren();
+  $('overview').hidden = true;
+  $('candidates').replaceChildren();
+  $('coverage').replaceChildren();
+  $('review-assist').hidden = true;
+  $('guidance-details').hidden = true;
+  $('guidance').replaceChildren();
+  $('events').replaceChildren();
+  $('source-review').replaceChildren();
+  history.replaceState(null, '', '/');
+  window.scrollTo({top: 0});
+  requestAnimationFrame(() => areaControl?.invalidateSize());
 }
 
 function render(value) {
   renderedJob = value;
+  setJobMode(true);
   $('empty').hidden = true; $('job').hidden = false;
-  $('job-id').textContent = `JOB ${value.job_id}`;
+  $('job-id').textContent = `JOB ${value.job_id.slice(0, 12)}`;
+  $('job-id').title = value.job_id;
   $('status').textContent = value.status.replaceAll('_', ' ');
   $('stage').textContent = stageLabel(value);
   const progress = $('progress');
@@ -263,39 +489,25 @@ function render(value) {
   $('resume').hidden = true;
   const staleAge = Number.isFinite(value.progress_age_seconds)
     ? ` Last progress update was ${formatDuration(value.progress_age_seconds)} ago; the worker may have stopped.` : '';
-  $('message').textContent = value.progress_stale
+  const message = value.progress_stale
     ? `${value.message || 'The saved percentage is stale and hidden.'}${staleAge}`
     : (value.message || 'Analysis is running. You can return to this job using its saved link.');
+  $('message').textContent = message;
+  $('message').title = message;
   $('required').hidden = !value.required_fields?.length;
   $('required').textContent = value.required_fields?.length ? `Required input: ${value.required_fields.join(', ')}. Add the evidence to a new analysis; this run is preserved.` : '';
-  $('guidance').replaceChildren(); $('guidance').hidden = true;
+  $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
   renderCoverage(value.coverage, value.status);
-  $('candidates').replaceChildren();
-  if (value.candidates?.length) {
-    $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location & alternatives' : 'Location hypotheses · result remains inconclusive'));
-    let additional = null;
-    value.candidates.forEach((candidate, i) => {
-      const card = node('div', undefined, 'candidate');
-      card.append(node('strong', `${i + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
-      if (candidate.uncertainty) {
-        const u = candidate.uncertainty;
-        card.append(node('p', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
-        if (u.coverage_probability !== undefined) card.append(node('p', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
-      } else card.append(node('p', 'Location uncertainty was not established.'));
-      card.append(node('p', `Score ${candidate.score.toPrecision(5)} (${candidate.score_kind.replaceAll('_', ' ')}); not a probability.`));
-      card.append(node('p', `Flights: ${candidate.flight_ids.join(', ')} · Recording start: ${candidate.recording_start_utc}`));
-      const map = node('a', 'View coordinate on OpenStreetMap');
-      map.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
-      map.target = '_blank'; map.rel = 'noopener noreferrer'; card.append(map);
-      if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon)) {
-        card.append(coordinateCopyControl(candidate.lat, candidate.lon));
-      }
-      if (i < 5) $('candidates').append(card);
-      else {
-        if (!additional) { additional = node('details'); additional.append(node('summary', `${value.candidates.length - 5} additional hypotheses`)); $('candidates').append(additional); }
-        additional.append(card);
-      }
-    });
+  const signature = `${value.status}|${JSON.stringify(value.candidates || [])}`;
+  if (signature !== candidateSignature) {
+    candidateSignature = signature;
+    if (hypothesisMap) { hypothesisMap.remove(); hypothesisMap = null; }
+    $('candidates').replaceChildren();
+    if (value.candidates?.length) {
+      $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
+      $('candidates').append(candidateCard(value.candidates[0], 0));
+      $('candidates').append(hypothesisMapPanel(value.candidates, value.job_id));
+    }
   }
   const assist = $('review-assist');
   if (value.review?.user_assisted) {
@@ -303,10 +515,19 @@ function render(value) {
     const source = value.review.source_job_id ? ` from job ${value.review.source_job_id.slice(0, 12)}` : '';
     assist.textContent = `User-assisted re-analysis${source}: ${excluded} curve${excluded === 1 ? '' : 's'} marked false positive ${excluded === 1 ? 'was' : 'were'} excluded before search. This is not an automatic result.`;
     assist.hidden = false;
+  } else if (value.group_review) {
+    const groups = value.group_review.groups?.length || 0;
+    const targets = value.group_review.target_event_ids?.length || 0;
+    const source = value.group_review.source_job_id ? ` from job ${value.group_review.source_job_id.slice(0, 12)}` : '';
+    assist.textContent = `Reviewed curve groups${source}: ${groups} good group${groups === 1 ? '' : 's'} re-measured and searched, ${targets} target${targets === 1 ? '' : 's'}. This is a user-assisted result.`;
+    assist.hidden = false;
   } else {
     assist.textContent = ''; assist.hidden = true;
   }
+  $('keyboard-help').hidden = GROUP_REVIEW_MODE;
+  void loadSourceReview(value);
   renderEvents(value);
+  renderOverview(value);
 }
 const svgNode = (tag, attributes = {}) => {
   const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -374,6 +595,1737 @@ function eventGroups(value) {
     groups.get(key).push(event);
   }
   return groups;
+}
+
+function mergeEntries() {
+  return Array.isArray(groupMerges?.merges) ? groupMerges.merges : [];
+}
+
+function mergedMemberIds(groupId) {
+  const entry = mergeEntries().find(item => item.merged_id === groupId);
+  return entry ? entry.member_ids.slice() : null;
+}
+
+function memberToMerge() {
+  const mapping = new Map();
+  for (const entry of mergeEntries()) {
+    for (const member of entry.member_ids || []) mapping.set(member, entry.merged_id);
+  }
+  return mapping;
+}
+
+function logicalGroupEntries(value) {
+  const raw = eventGroups(value);
+  const memberMap = memberToMerge();
+  const entries = [];
+  let order = 0;
+  for (const [groupId, group] of raw) {
+    if (memberMap.has(groupId)) continue;
+    entries.push({groupId, group, memberIds: [groupId], merged: false, order: order++});
+  }
+  for (const merge of mergeEntries()) {
+    const memberIds = (merge.member_ids || []).filter(groupId => raw.has(groupId));
+    if (!memberIds.length) continue;
+    entries.push({
+      groupId: merge.merged_id,
+      group: memberIds.flatMap(groupId => raw.get(groupId)),
+      memberIds,
+      merged: true,
+      order: order++,
+    });
+  }
+  return entries;
+}
+
+function logicalGroupEntriesOrdered(value) {
+  const entries = logicalGroupEntries(value);
+  const byId = new Map(entries.map(entry => [entry.groupId, entry]));
+  return orderedGroups(new Map(entries.map(entry => [entry.groupId, entry.group])), value.job_id)
+    .map(([groupId]) => byId.get(groupId))
+    .filter(Boolean);
+}
+
+function groupEndTime(group) {
+  let end = -Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.end_s)) end = Math.max(end, event.end_s);
+  }
+  return end;
+}
+
+function groupBand(group) {
+  let low = Infinity, high = -Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.band_hz?.[0])) low = Math.min(low, event.band_hz[0]);
+    if (Number.isFinite(event.band_hz?.[1])) high = Math.max(high, event.band_hz[1]);
+  }
+  return [low, high];
+}
+
+function rawGroupShortLabel(value, groupId) {
+  const ids = [...eventGroups(value).keys()];
+  const index = ids.indexOf(groupId);
+  return index < 0 ? 'G?' : `G${index + 1}`;
+}
+
+function groupMediaFor(groupId, jobId) {
+  return mediaJob === jobId ? mediaIndex?.groups?.[groupId] || null : null;
+}
+
+function groupQualityFor(groupId, jobId) {
+  const quality = groupMediaFor(groupId, jobId)?.quality;
+  return quality && typeof quality === 'object' ? quality : {};
+}
+
+function formatFraction(value) {
+  if (!Number.isFinite(value)) return String(value);
+  return `${Number((value * 100).toPrecision(4))}%`;
+}
+
+function groupEvidenceWarnings(quality) {
+  const warnings = [];
+  if (Number.isFinite(quality?.frequency_span_ratio)
+      && quality.frequency_span_ratio > BROAD_FREQUENCY_SPAN_RATIO) {
+    warnings.push({
+      label: 'Broad frequency span',
+      note: `Frequency span ratio ${formatQuality(quality.frequency_span_ratio)} exceeds ${BROAD_FREQUENCY_SPAN_RATIO}; the group may combine unrelated ridge components.`,
+    });
+  }
+  if (Number.isFinite(quality?.shared_observation_fraction)
+      && quality.shared_observation_fraction < LOW_SHARED_OBSERVATION_FRACTION) {
+    warnings.push({
+      label: 'Low shared observations',
+      note: `Shared observation fraction ${formatFraction(quality.shared_observation_fraction)} is below ${formatFraction(LOW_SHARED_OBSERVATION_FRACTION)}; harmonic grouping support is weak.`,
+    });
+  }
+  return warnings;
+}
+
+function groupEvidenceDetails(groupId, jobId) {
+  const media = groupMediaFor(groupId, jobId);
+  const quality = groupQualityFor(groupId, jobId);
+  const warnings = groupEvidenceWarnings(quality);
+  const details = node('details', undefined, 'group-evidence');
+  details.append(node('summary', 'Group evidence'));
+  const rows = [];
+  if (Number.isFinite(quality.shared_observation_fraction)) {
+    rows.push(['Shared observation fraction', formatFraction(quality.shared_observation_fraction)]);
+  }
+  if (quality.harmonic_support !== undefined) {
+    rows.push(['Harmonic support', formatQuality(quality.harmonic_support)]);
+  }
+  if (Number.isFinite(quality.time_overlap_fraction)) {
+    rows.push(['Time overlap fraction', formatFraction(quality.time_overlap_fraction)]);
+  }
+  if (Number.isFinite(quality.frequency_span_ratio)) {
+    rows.push(['Frequency span ratio', formatQuality(quality.frequency_span_ratio)]);
+  }
+  if (quality.flagged_ridges !== undefined) {
+    rows.push(['Flagged ridges', formatQuality(quality.flagged_ridges)]);
+  }
+  if (Number.isFinite(quality.plausibility_score)) {
+    rows.push(['Plausibility score', formatQuality(quality.plausibility_score)]);
+  }
+  if (media && typeof media.grouping_basis === 'string' && media.grouping_basis.trim()) {
+    rows.push(['Grouping basis', media.grouping_basis]);
+  }
+  if (media && typeof media.physical_source_multiplicity === 'string'
+      && media.physical_source_multiplicity.trim()) {
+    rows.push(['Physical source multiplicity', media.physical_source_multiplicity]);
+  }
+  if (rows.length) {
+    const list = node('ul');
+    for (const [label, value] of rows) {
+      list.append(node('li', `${label}: ${value}`));
+    }
+    details.append(list);
+  } else {
+    details.append(node('p', 'No group quality fields were recorded for this group.', 'help'));
+  }
+  for (const warning of warnings) {
+    details.append(node('p', warning.note, 'help shape-warning'));
+  }
+  return details;
+}
+
+function groupStartTime(group) {
+  let start = Infinity;
+  for (const event of group) {
+    if (Number.isFinite(event.start_s)) start = Math.min(start, event.start_s);
+  }
+  return start;
+}
+
+function groupFlaggedCount(group, quality) {
+  if (Number.isFinite(quality?.flagged_ridges)) return quality.flagged_ridges;
+  return group.filter(event => ridgeShape(event).warning).length;
+}
+
+function orderedGroups(groups, jobId) {
+  const entries = [...groups.entries()].map(([groupId, group], order) => ({
+    groupId, group, order, start: groupStartTime(group),
+  }));
+  const byTime = (left, right) => (left.start - right.start) || (left.order - right.order);
+  entries.sort((left, right) => {
+    if (groupSort === 'flagged') {
+      const difference = groupFlaggedCount(right.group, groupQualityFor(right.groupId, jobId))
+        - groupFlaggedCount(left.group, groupQualityFor(left.groupId, jobId));
+      return difference || byTime(left, right);
+    }
+    if (groupSort === 'plausibility') {
+      const leftScore = groupQualityFor(left.groupId, jobId).plausibility_score;
+      const rightScore = groupQualityFor(right.groupId, jobId).plausibility_score;
+      const leftKnown = Number.isFinite(leftScore), rightKnown = Number.isFinite(rightScore);
+      if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+      if (leftKnown && leftScore !== rightScore) return rightScore - leftScore;
+      return byTime(left, right);
+    }
+    if (groupSort === 'ridges') {
+      return (right.group.length - left.group.length) || byTime(left, right);
+    }
+    return byTime(left, right);
+  });
+  return entries.map(entry => [entry.groupId, entry.group]);
+}
+
+const GROUP_COLORS = ['#39ff14', '#00e5ff', '#ffe600', '#ff3df2', '#ff7a00',
+  '#ffffff', '#7cff9b', '#00ffb3', '#ff5c8a', '#b6ff00', '#00b3ff', '#ffb000'];
+const svgElement = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+
+function groupIdentityEntries(value) {
+  const entries = logicalGroupEntries(value);
+  return entries
+    .map(entry => ({...entry, start: groupStartTime(entry.group)}))
+    .sort((left, right) => (left.start - right.start) || (left.order - right.order));
+}
+
+function groupReviewFor(groupId, value = renderedJob) {
+  const entry = groupReviews.groups?.[groupId];
+  if (entry && (entry.real_curve === 'good' || entry.real_curve === 'bad')) {
+    return {real_curve: entry.real_curve, target: !!entry.target, note: entry.note || ''};
+  }
+  const group = eventGroups(value).get(groupId) || [];
+  if (group.length && group.every(event => reviewLabel(event) === 'confirmed')) {
+    return {real_curve: 'good', target: false, note: ''};
+  }
+  if (group.length && group.every(event => reviewLabel(event) === 'false_positive')) {
+    return {real_curve: 'bad', target: false, note: ''};
+  }
+  return {real_curve: 'unreviewed', target: false, note: ''};
+}
+
+function groupShortLabel(value, groupId) {
+  const index = groupIdentityEntries(value).findIndex(entry => entry.groupId === groupId);
+  const entry = groupIdentityEntries(value)[index];
+  return index < 0 ? 'G?' : `${entry?.merged ? 'M' : 'G'}${index + 1}`;
+}
+
+function groupStateLabel(state) {
+  return state === 'good' ? 'Good' : state === 'bad' ? 'Bad' : 'Unreviewed';
+}
+
+function groupColor(groupId, value = renderedJob) {
+  const state = groupReviewFor(groupId, value);
+  if (state.real_curve === 'bad') return '#69747a';
+  const index = groupIdentityEntries(value).findIndex(entry => entry.groupId === groupId);
+  return index < 0 ? GROUP_COLORS[0] : GROUP_COLORS[index % GROUP_COLORS.length];
+}
+
+function overviewFreqY(meta, frequency) {
+  const [low, high] = meta.frequency_hz;
+  const fraction = meta.scale === 'log'
+    ? Math.log(Math.max(frequency, low) / low) / Math.log(high / low)
+    : (frequency - low) / (high - low);
+  return meta.height - Math.min(1, Math.max(0, fraction)) * meta.height;
+}
+
+function overviewRange(value, meta) {
+  const [low, high] = meta.frequency_hz;
+  if (overviewFullBand) return [low, high];
+  let maxBand = low;
+  for (const event of value?.events || []) {
+    if (Number.isFinite(event.band_hz?.[1])) maxBand = Math.max(maxBand, event.band_hz[1]);
+  }
+  return [low, Math.min(high, Math.max(2500, maxBand * 1.2))];
+}
+
+function overviewFractions(meta, range) {
+  const [low, high] = range;
+  const top = overviewFreqY(meta, high) / meta.height;
+  const bottom = overviewFreqY(meta, low) / meta.height;
+  return {top, bottom: Math.max(top + 1e-9, bottom)};
+}
+
+function overviewDisplayY(meta, frequency, displayHeight, range) {
+  const fractions = overviewFractions(meta, range);
+  const share = (overviewFreqY(meta, frequency) / meta.height - fractions.top)
+    / (fractions.bottom - fractions.top);
+  return Math.max(0, Math.min(1, share)) * displayHeight;
+}
+
+function sizeOverview(value, meta) {
+  const wrap = $('overview-image-wrap');
+  if (!wrap || !meta) return {displayHeight: 420, width: 0, range: meta?.frequency_hz || [40, 8000]};
+  const displayHeight = Math.min(560, Math.max(400, Math.round(window.innerHeight * 0.58)));
+  const range = overviewRange(value, meta);
+  const fractions = overviewFractions(meta, range);
+  const imageHeight = displayHeight / (fractions.bottom - fractions.top);
+  const aspect = meta.width / meta.height;
+  const scroll = $('overview-scroll');
+  const available = Math.max(280, scroll?.clientWidth || 0);
+  const width = Math.max(available, Math.round(imageHeight * aspect));
+  wrap.style.width = `${width}px`;
+  wrap.style.height = `${displayHeight}px`;
+  wrap.dataset.displayHeight = String(displayHeight);
+  const stack = $('overview-image-stack');
+  if (stack) {
+    stack.style.width = `${width}px`;
+    stack.style.height = `${imageHeight}px`;
+    stack.style.top = `${-fractions.top * imageHeight}px`;
+  }
+  const yAxis = $('overview-y-axis');
+  if (yAxis) yAxis.style.height = `${displayHeight}px`;
+  return {displayHeight, width, range};
+}
+
+function renderOverviewAxes(meta, displayHeight, range) {
+  const yAxis = $('overview-y-axis');
+  if (yAxis) {
+    yAxis.replaceChildren();
+    const [low, high] = range;
+    const ticks = [40, 100, 200, 500, 1000, 2000, 4000, 8000]
+      .filter(frequency => frequency >= low && frequency <= high);
+    for (const frequency of ticks) {
+      const label = node('span', `${frequency}`);
+      label.style.top = `${overviewDisplayY(meta, frequency, displayHeight, range)}px`;
+      yAxis.append(label);
+    }
+  }
+  const xAxis = $('overview-x-axis');
+  if (xAxis) {
+    xAxis.replaceChildren();
+    const duration = meta.end_s - meta.start_s;
+    const step = duration > 1800 ? 600 : 300;
+    for (let time = 0; time <= duration + 1e-6; time += step) {
+      const minutes = Math.floor(time / 60);
+      const seconds = Math.round(time % 60);
+      const label = node('span', `${minutes}:${String(seconds).padStart(2, '0')}`);
+      label.style.left = `${100 * time / duration}%`;
+      xAxis.append(label);
+    }
+  }
+}
+
+function focusGroupInOverview(groupId) {
+  if (!groupId || !renderedJob) return;
+  const scroll = $('overview-scroll');
+  const wrap = $('overview-image-wrap');
+  const meta = overviewJob === renderedJob.job_id ? overviewMeta : null;
+  if (!scroll || !wrap || !meta) return;
+  const entry = groupIdentityEntries(renderedJob).find(item => item.groupId === groupId);
+  if (!entry || !Number.isFinite(entry.start)) return;
+  const width = wrap.offsetWidth || parseFloat(wrap.style.width) || 0;
+  if (!width) return;
+  const fraction = (entry.start - meta.start_s) / Math.max(1e-9, meta.end_s - meta.start_s);
+  const x = fraction * width;
+  const left = Math.max(0, Math.min(x - scroll.clientWidth / 2, scroll.scrollWidth - scroll.clientWidth));
+  scroll.scrollLeft = left;
+}
+
+function focusGroupRow(groupId) {
+  const row = [...document.querySelectorAll('.group-row')].find(item => item.dataset.groupId === groupId);
+  if (row) row.focus({preventScroll: false});
+}
+
+function selectGroup(groupId, options = {}) {
+  selectedGroup = groupId;
+  for (const row of document.querySelectorAll('.group-row')) {
+    const selected = row.dataset.groupId === groupId;
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-selected', String(selected));
+  }
+  if (renderedJob) drawOverview(renderedJob);
+  if (options.scroll !== false) focusGroupInOverview(groupId);
+  if (options.focus) focusGroupRow(groupId);
+}
+
+function visibleGroupIds() {
+  return [...document.querySelectorAll('.group-row')].map(row => row.dataset.groupId);
+}
+
+function stepGroup(step) {
+  const ids = visibleGroupIds();
+  if (!ids.length) return;
+  let index = ids.indexOf(selectedGroup);
+  if (index < 0) index = step > 0 ? -1 : 0;
+  selectGroup(ids[(index + step + ids.length) % ids.length], {scroll: true, focus: true});
+}
+
+function reviewedGroupId() {
+  const focused = document.activeElement instanceof Element
+    ? document.activeElement.closest('.group-row') : null;
+  return selectedGroup || focused?.dataset.groupId || null;
+}
+
+function drawOverview(value) {
+  const svg = $('overview-svg');
+  const meta = overviewMeta;
+  if (!svg || !meta || overviewJob !== value.job_id) return;
+  svg.setAttribute('viewBox', `0 0 ${meta.width} ${meta.height}`);
+  svg.replaceChildren();
+  const entries = groupIdentityEntries(value);
+  for (const entry of entries) {
+    const state = groupReviewFor(entry.groupId, value);
+    const selected = entry.groupId === selectedGroup;
+    const bad = state.real_curve === 'bad';
+    const color = selected ? '#ffffff' : groupColor(entry.groupId, value);
+    const groupNode = svgElement('g');
+    groupNode.dataset.groupId = entry.groupId;
+    for (const event of entry.group) {
+      const ridge = event.ridge || [];
+      if (ridge.length < 2) continue;
+      const threshold = ridgeGapInfo(event).threshold;
+      const segments = [];
+      let current = [];
+      for (let index = 0; index < ridge.length; index += 1) {
+        if (index && ridge[index].time_s - ridge[index - 1].time_s > threshold) {
+          if (current.length) segments.push(current);
+          current = [];
+        }
+        current.push(ridge[index]);
+      }
+      if (current.length) segments.push(current);
+      for (const segment of segments) {
+        if (segment.length < 2) continue;
+        const points = segment.map(point => (
+          `${(point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width},`
+          + `${overviewFreqY(meta, point.frequency_hz)}`
+        )).join(' ');
+        const halo = svgElement('polyline');
+        halo.setAttribute('points', points);
+        halo.setAttribute('fill', 'none');
+        halo.setAttribute('stroke', '#000');
+        halo.setAttribute('stroke-width', bad ? '2.5' : '4.5');
+        halo.setAttribute('opacity', bad ? '0.25' : '0.6');
+        halo.setAttribute('vector-effect', 'non-scaling-stroke');
+        const line = svgElement('polyline');
+        line.setAttribute('points', points);
+        line.setAttribute('fill', 'none');
+        line.setAttribute('stroke', color);
+        line.setAttribute('stroke-width', selected ? '3' : (bad ? '1' : '2'));
+        line.setAttribute('opacity', bad ? '0.35' : '0.95');
+        line.setAttribute('stroke-linecap', 'round');
+        line.setAttribute('stroke-linejoin', 'round');
+        line.setAttribute('vector-effect', 'non-scaling-stroke');
+        if (bad) line.setAttribute('stroke-dasharray', '4 4');
+        groupNode.append(halo, line);
+      }
+    }
+    svg.append(groupNode);
+  }
+  for (const entry of entries) {
+    const first = entry.group.find(event => (event.ridge || []).length);
+    if (!first) continue;
+    const point = first.ridge[0];
+    const label = svgElement('text');
+    label.setAttribute('x', (point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width + 4);
+    label.setAttribute('y', overviewFreqY(meta, point.frequency_hz) - 5);
+    label.setAttribute('fill', entry.groupId === selectedGroup ? '#ffffff' : groupColor(entry.groupId, value));
+    label.setAttribute('font-size', '13');
+    label.setAttribute('font-family', 'ui-monospace,monospace');
+    label.setAttribute('font-weight', '700');
+    label.setAttribute('paint-order', 'stroke');
+    label.setAttribute('stroke', '#000');
+    label.setAttribute('stroke-width', '3');
+    const groupState = groupReviewFor(entry.groupId, value);
+    label.textContent = `${groupState.target ? '★ ' : ''}${groupShortLabel(value, entry.groupId)}`;
+    svg.append(label);
+  }
+}
+
+function renderOverview(value, force = false) {
+  const section = $('overview');
+  if (!section) return;
+  if (!value?.events?.length) {
+    section.hidden = true;
+    $('group-review').replaceChildren();
+    return;
+  }
+  section.hidden = false;
+  const scroll = $('overview-scroll');
+  const left = scroll?.scrollLeft || 0;
+  const image = $('overview-image');
+  const meta = overviewJob === value.job_id ? overviewMeta : null;
+  const fullBand = $('overview-full-band');
+  if (fullBand) fullBand.disabled = !meta;
+  if (meta) {
+    const label = $('overview-band-label');
+    if (label) label.textContent = `Full ${meta.frequency_hz[0]}–${meta.frequency_hz[1]} Hz`;
+    const {displayHeight, range} = sizeOverview(value, meta);
+    renderOverviewAxes(meta, displayHeight, range);
+    const version = artifactVersion(value.job_id, 'discovery/overview.png');
+    image.src = `${artifactUrl(value.job_id, 'discovery/overview.png')}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+    image.alt = `Full-recording spectrogram from ${meta.start_s.toFixed(0)} to ${meta.end_s.toFixed(0)} seconds`;
+    drawOverview(value);
+    $('overview-status').textContent = `${range[0].toFixed(0)}–${range[1].toFixed(0)} Hz (${meta.scale}) · 0–${(meta.end_s / 60).toFixed(0)} min · ${groupIdentityEntries(value).length} groups`;
+  } else {
+    image.removeAttribute('src');
+    $('overview-svg').replaceChildren();
+    $('overview-status').textContent = hasArtifact(value.job_id, 'discovery/overview.json')
+      ? 'Loading full spectrogram…'
+      : 'Full spectrogram not generated for this job; the group review and detailed curves below are still available.';
+  }
+  renderGroupReview(value);
+  if (focusGroupId && $('group-focus')?.open) renderGroupFocus();
+  if (scroll && !force) scroll.scrollLeft = left;
+}
+
+function entryEvidenceWarnings(entry, jobId) {
+  const warnings = [];
+  const seen = new Set();
+  for (const groupId of entry.memberIds || [entry.groupId]) {
+    for (const warning of groupEvidenceWarnings(groupQualityFor(groupId, jobId))) {
+      if (seen.has(warning.label)) continue;
+      seen.add(warning.label);
+      warnings.push(warning);
+    }
+  }
+  return warnings;
+}
+
+function entryFlaggedCount(entry, jobId) {
+  let total = null;
+  for (const groupId of entry.memberIds || [entry.groupId]) {
+    const quality = groupQualityFor(groupId, jobId);
+    if (Number.isFinite(quality?.flagged_ridges)) {
+      total = (total || 0) + quality.flagged_ridges;
+    }
+  }
+  return total ?? entry.group.filter(event => ridgeShape(event).warning).length;
+}
+
+function groupFlagsCell(entry, value) {
+  const flags = node('div', undefined, 'group-flags');
+  const shapeFlags = entry.group.filter(event => ridgeShape(event).warning).length;
+  const turnFlags = entry.group.filter(event => ridgeShape(event).warning === 'non-monotonic').length;
+  if (shapeFlags) {
+    const badge = node('span', `⚠ ${shapeFlags}`, 'badge warning');
+    badge.title = `${shapeFlags} ridge${shapeFlags === 1 ? '' : 's'} with a gap or non-monotonic shape flag`;
+    flags.append(badge);
+  }
+  if (turnFlags) {
+    const badge = node('span', 'U/turn', 'badge error');
+    badge.title = `${turnFlags} ridge${turnFlags === 1 ? '' : 's'} reverse direction. A single straight pass cannot do this; the Doppler shape gate excludes sustained turns from location search.`;
+    flags.append(badge);
+  }
+  for (const warning of entryEvidenceWarnings(entry, value.job_id)) {
+    const badge = node('span', warning.label === 'Broad frequency span' ? 'wide span' : 'low shared', 'badge warning');
+    badge.title = warning.note;
+    flags.append(badge);
+  }
+  if (manualLines.lines?.[entry.groupId]) {
+    const badge = node('span', 'manual', 'badge warning');
+    badge.title = 'A user-assisted manual Doppler line is saved for this group.';
+    flags.append(badge);
+  }
+  if (!flags.children.length) flags.append(node('span', '—', 'muted'));
+  return flags;
+}
+
+function renderGroupReview(value) {
+  const container = $('group-review');
+  if (!container) return;
+  container.replaceChildren();
+  const entries = logicalGroupEntriesOrdered(value).map(entry => ({
+    ...entry, start: groupStartTime(entry.group),
+  }));
+  if (!entries.length) return;
+  const counts = {all: entries.length, good: 0, bad: 0, unreviewed: 0, targets: 0};
+  for (const entry of entries) {
+    const state = groupReviewFor(entry.groupId, value);
+    counts[state.real_curve] += 1;
+    if (state.target) counts.targets += 1;
+  }
+  const matches = entry => {
+    const state = groupReviewFor(entry.groupId, value);
+    if (groupFilter === 'targets') return state.target;
+    return groupFilter === 'all' || state.real_curve === groupFilter;
+  };
+  const toolbar = node('div', undefined, 'review-toolbar');
+  toolbar.setAttribute('role', 'toolbar');
+  toolbar.setAttribute('aria-label', 'Curve group review');
+  const countsLine = node('div', undefined, 'review-counts');
+  countsLine.append(node('strong', `${counts.all} groups`));
+  countsLine.append(node('span', `${counts.good} good`, 'count-good'));
+  countsLine.append(node('span', `${counts.bad} bad`, 'count-bad'));
+  countsLine.append(node('span', `${counts.unreviewed} unreviewed`, 'count-unreviewed'));
+  countsLine.append(node('span', `★ ${counts.targets} target${counts.targets === 1 ? '' : 's'}`, 'count-targets'));
+  const filterRow = node('div', undefined, 'review-filters');
+  filterRow.setAttribute('role', 'group');
+  filterRow.setAttribute('aria-label', 'Group filters');
+  for (const [key, label, count] of [
+    ['all', 'All', counts.all], ['unreviewed', 'Unreviewed', counts.unreviewed],
+    ['good', 'Good', counts.good], ['bad', 'Bad', counts.bad], ['targets', 'Targets', counts.targets],
+  ]) {
+    const button = node('button', undefined, 'filter-button');
+    button.type = 'button';
+    button.dataset.filter = key;
+    button.setAttribute('aria-pressed', String(groupFilter === key));
+    button.append(document.createTextNode(label), node('span', String(count), 'filter-count'));
+    button.addEventListener('click', () => {
+      groupFilter = key;
+      if (renderedJob) renderOverview(renderedJob, true);
+    });
+    filterRow.append(button);
+  }
+  const mergeControls = node('div', undefined, 'merge-controls');
+  const selectedCount = mergeSelection.size;
+  const mergeButton = node('button', `Merge selected${selectedCount ? ` (${selectedCount})` : ''}`,
+    'secondary merge-button');
+  mergeButton.type = 'button';
+  mergeButton.disabled = selectedCount < 2;
+  mergeButton.title = 'Merge two or more groups into one persistent review and search unit.';
+  mergeButton.addEventListener('click', () => mergeGroupsSelected(mergeButton));
+  const clearSelection = node('button', 'Clear', 'secondary clear-selection');
+  clearSelection.type = 'button';
+  clearSelection.disabled = selectedCount === 0;
+  clearSelection.addEventListener('click', () => {
+    mergeSelection.clear();
+    if (renderedJob) renderOverview(renderedJob, true);
+  });
+  mergeControls.append(mergeButton, clearSelection);
+  const shortcut = node('span', 'j/k move · g good · b bad · t target', 'shortcut-hint');
+  shortcut.setAttribute('aria-hidden', 'true');
+  const analyze = node('button', `Analyze good groups (${counts.good})`, 'analyze-button');
+  analyze.id = 'overview-analyze';
+  analyze.type = 'button';
+  analyze.disabled = counts.good === 0 || reanalysisPending;
+  analyze.addEventListener('click', () => startGroupReanalysis(counts.good, analyze));
+  const toolbarTop = node('div', undefined, 'review-toolbar-top');
+  toolbarTop.append(countsLine, filterRow, mergeControls, shortcut);
+  toolbar.append(toolbarTop, analyze);
+  container.append(toolbar);
+
+  const tableWrap = node('div', undefined, 'group-table-wrap');
+  const table = node('table', undefined, 'group-table');
+  const thead = node('thead');
+  const headRow = node('tr');
+  for (const [label, cls] of [['Sel', 'col-select'], ['Group', 'col-group'], ['Time', 'col-time'],
+    ['Band', 'col-band'], ['Ridges', 'col-ridges'], ['Real curve', 'col-curve'],
+    ['Target', 'col-target'], ['Flags', 'col-flags']]) {
+    const th = node('th', label, cls);
+    th.scope = 'col';
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = node('tbody');
+  const visible = entries.filter(matches);
+  for (const entry of visible) {
+    const state = groupReviewFor(entry.groupId, value);
+    const row = node('tr', undefined, `group-row ${state.real_curve}${state.target ? ' target' : ''}${entry.merged ? ' merged' : ''}${entry.groupId === selectedGroup ? ' selected' : ''}`);
+    row.dataset.groupId = entry.groupId;
+    row.title = entry.merged ? `Merged from ${entry.memberIds.join(', ')}` : entry.groupId;
+    row.tabIndex = 0;
+    row.setAttribute('aria-selected', String(entry.groupId === selectedGroup));
+    row.addEventListener('click', click => {
+      if (click.target.closest('input, select, button, a')) return;
+      selectGroup(entry.groupId, {scroll: true});
+      openGroupFocus(entry.groupId);
+    });
+    row.addEventListener('keydown', key => {
+      if (key.key === 'Enter' || key.key === ' ') {
+        key.preventDefault();
+        selectGroup(entry.groupId, {scroll: true});
+        openGroupFocus(entry.groupId);
+      }
+    });
+    const selectCell = node('td', undefined, 'group-select');
+    selectCell.dataset.label = 'Select';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'merge-check';
+    checkbox.dataset.groupId = entry.groupId;
+    checkbox.checked = mergeSelection.has(entry.groupId);
+    checkbox.setAttribute('aria-label', `Select ${groupShortLabel(value, entry.groupId)} for merging`);
+    checkbox.addEventListener('click', click => click.stopPropagation());
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) mergeSelection.add(entry.groupId);
+      else mergeSelection.delete(entry.groupId);
+      renderOverview(renderedJob, true);
+    });
+    selectCell.append(checkbox);
+    const groupCell = node('td', undefined, 'group-cell');
+    groupCell.dataset.label = 'Group';
+    const swatch = node('span', '', 'overview-group-swatch');
+    swatch.style.background = groupColor(entry.groupId, value);
+    const labelWrap = node('span', undefined, 'group-label');
+    labelWrap.append(node('span', state.target ? '★' : '', 'group-star'));
+    labelWrap.append(node('span', groupShortLabel(value, entry.groupId), 'overview-group-name'));
+    if (entry.merged) {
+      const members = entry.memberIds.map(groupId => rawGroupShortLabel(value, groupId)).join(' + ');
+      labelWrap.append(node('span', `${entry.memberIds.length} groups`, 'merged-count'));
+      labelWrap.append(node('span', members, 'merged-members'));
+    }
+    groupCell.append(swatch, labelWrap);
+    if (entry.merged) {
+      const unmerge = node('button', 'Unmerge', 'secondary row-unmerge');
+      unmerge.type = 'button';
+      unmerge.title = `Restore the original member groups: ${entry.memberIds.join(', ')}`;
+      unmerge.addEventListener('click', click => {
+        click.stopPropagation();
+        unmergeGroup(entry.groupId);
+      });
+      groupCell.append(unmerge);
+    }
+    const end = groupEndTime(entry.group);
+    const [low, high] = groupBand(entry.group);
+    const timeCell = node('td', `${formatEventSeconds(entry.start)}–${formatEventSeconds(end)} s`, 'group-meta');
+    timeCell.dataset.label = 'Time';
+    const bandCell = node('td', `${Math.round(low)}–${Math.round(high)} Hz`, 'group-meta');
+    bandCell.dataset.label = 'Band';
+    const ridgeCell = node('td', String(entry.group.length), 'group-meta');
+    ridgeCell.dataset.label = 'Ridges';
+    const curveCell = node('td', undefined, 'group-curve');
+    curveCell.dataset.label = 'Real curve';
+    const select = node('select', undefined, 'review-select');
+    select.dataset.groupId = entry.groupId;
+    select.setAttribute('aria-label', `Real curve for ${groupShortLabel(value, entry.groupId)}`);
+    for (const [optionValue, optionLabel] of [['good', 'Good'], ['bad', 'Bad'], ['unreviewed', 'Unreviewed']]) {
+      const option = node('option', optionLabel);
+      option.value = optionValue;
+      select.append(option);
+    }
+    select.value = state.real_curve;
+    select.addEventListener('click', event => event.stopPropagation());
+    select.addEventListener('change', () => {
+      selectGroup(entry.groupId, {scroll: true});
+      const realCurve = select.value;
+      target.disabled = realCurve !== 'good';
+      if (realCurve !== 'good') target.checked = false;
+      saveGroupReview(entry.groupId, realCurve, target.checked);
+    });
+    curveCell.append(select);
+    const targetCell = node('td', undefined, 'group-target');
+    targetCell.dataset.label = 'Target';
+    const target = document.createElement('input');
+    target.type = 'checkbox';
+    target.className = 'target-check';
+    target.dataset.groupId = entry.groupId;
+    target.checked = !!state.target;
+    target.disabled = state.real_curve !== 'good';
+    target.setAttribute('aria-label', `Target ${groupShortLabel(value, entry.groupId)}`);
+    target.title = 'Mark this good group as a reanalysis target';
+    target.addEventListener('click', event => event.stopPropagation());
+    target.addEventListener('change', () => {
+      selectGroup(entry.groupId, {scroll: true});
+      saveGroupReview(entry.groupId, 'good', target.checked);
+    });
+    targetCell.append(target);
+    const flagsCell = node('td');
+    flagsCell.dataset.label = 'Flags';
+    flagsCell.append(groupFlagsCell(entry, value));
+    row.append(selectCell, groupCell, timeCell, bandCell, ridgeCell, curveCell, targetCell, flagsCell);
+    tbody.append(row);
+  }
+  table.append(thead, tbody);
+  tableWrap.append(table);
+  container.append(tableWrap);
+}
+
+async function mergeGroupsSelected(button) {
+  if (!activeJob || mergeSelection.size < 2) return;
+  const memberIds = [...mergeSelection].sort();
+  button.disabled = true;
+  try {
+    const value = await api(`/api/jobs/${activeJob}/group-merges`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({member_ids: memberIds}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    groupMerges = value;
+    mergeSelection.clear();
+    evidenceKey = '';
+    const merged = value.merges.find(entry => entry.member_ids.join(',') === memberIds.join(','));
+    if (merged) selectedGroup = merged.merged_id;
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+  } catch (error) {
+    $('connection').textContent = `Could not merge groups: ${error.message}`;
+    button.disabled = false;
+  }
+}
+
+async function unmergeGroup(mergedId) {
+  if (!activeJob) return;
+  try {
+    const value = await api(`/api/jobs/${activeJob}/group-merges/unmerge`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({merged_id: mergedId}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    groupMerges = value;
+    for (const groupId of [...mergeSelection]) {
+      if (groupId === mergedId) mergeSelection.delete(groupId);
+    }
+    if (selectedGroup === mergedId) selectedGroup = null;
+    evidenceKey = '';
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+    if ($('group-focus')?.open) {
+      const fallback = groupIdentityEntries(renderedJob)[0]?.groupId;
+      if (fallback) openGroupFocus(fallback); else $('group-focus').close();
+    }
+  } catch (error) {
+    $('connection').textContent = `Could not unmerge groups: ${error.message}`;
+  }
+}
+
+const SOUND_SPEED_MPS = 343.0;
+
+function straightDoppler(time, f0, speed, slant, cpa) {
+  const c = SOUND_SPEED_MPS;
+  const u = time - cpa + slant / c;
+  const beta = speed / c;
+  const tau = (u - Math.sqrt((beta * u) ** 2 + (1 - beta * beta) * (slant / c) ** 2))
+    / (1 - beta * beta);
+  const radial = speed * speed * tau / Math.sqrt(slant * slant + (speed * tau) ** 2);
+  return f0 * c / (c + radial);
+}
+
+function entryForFocus(groupId = focusGroupId) {
+  if (!renderedJob || !groupId) return null;
+  return groupIdentityEntries(renderedJob).find(entry => entry.groupId === groupId) || null;
+}
+
+function focusCropMetaFor(jobId, groupId) {
+  if (!jobId || !groupId) return null;
+  return focusCropCache.get(`${jobId}:${groupId}`) || null;
+}
+
+async function loadFocusCrop(entry) {
+  const jobId = renderedJob?.job_id;
+  if (!jobId || !entry) return null;
+  const key = `${jobId}:${entry.groupId}`;
+  if (focusCropCache.has(key)) return focusCropCache.get(key);
+  if (focusCropPending.has(key)) return focusCropPending.get(key);
+  const request = api(`/api/jobs/${jobId}/group-spectrogram?group_id=${encodeURIComponent(entry.groupId)}`)
+    .then(value => {
+      if (!value || typeof value.image !== 'string'
+          || !Number.isFinite(value.start_s) || !Number.isFinite(value.end_s)
+          || !Array.isArray(value.frequency_hz) || value.frequency_hz.length !== 2
+          || !value.frequency_hz.every(Number.isFinite)
+          || !Number.isFinite(value.width) || !Number.isFinite(value.height)) return null;
+      const meta = {
+        image: value.image,
+        width: value.width,
+        height: value.height,
+        start_s: value.start_s,
+        end_s: value.end_s,
+        frequency_hz: value.frequency_hz.slice(),
+        scale: value.scale === 'linear' ? 'linear' : 'log',
+        source: typeof value.source === 'string' ? value.source : '',
+      };
+      focusCropCache.set(key, meta);
+      return meta;
+    })
+    .catch(() => {
+      // A job without decoded high-rate samples keeps the overview crop. Cache
+      // the miss so polling does not retry the render on every refresh.
+      focusCropCache.set(key, null);
+      return null;
+    })
+    .finally(() => focusCropPending.delete(key));
+  focusCropPending.set(key, request);
+  return request;
+}
+
+function focusFrequencyTicks(meta, crop) {
+  if (meta.scale !== 'linear') {
+    return [40, 80, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 4000, 6000, 8000]
+      .filter(frequency => frequency >= crop.f0 && frequency <= crop.f1);
+  }
+  const span = Math.max(1e-9, crop.f1 - crop.f0);
+  const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000];
+  const step = steps.find(candidate => span / candidate <= 8) || 10000;
+  const ticks = [];
+  const first = Math.ceil(crop.f0 / step) * step;
+  for (let frequency = first; frequency <= crop.f1 + 1e-9; frequency += step) {
+    ticks.push(Number(frequency.toFixed(6)));
+  }
+  return ticks;
+}
+
+function formatFrequencyTick(frequency) {
+  return Math.abs(frequency - Math.round(frequency)) < 1e-6
+    ? String(Math.round(frequency)) : frequency.toFixed(1);
+}
+
+function infoNumber(value, fallback = NaN) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function medianNumber(values) {
+  const ordered = values.filter(Number.isFinite).sort((left, right) => left - right);
+  return ordered.length ? ordered[Math.floor(ordered.length / 2)] : NaN;
+}
+
+function focusCrop(entry, meta) {
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const duration = Math.max(1e-9, meta.end_s - meta.start_s);
+  const timePad = Math.max(2, (end - start) * 0.12);
+  let t0 = Math.max(meta.start_s, start - timePad);
+  let t1 = Math.min(meta.end_s, end + timePad);
+  const minimumSpan = Math.max(3, (12 * duration) / Math.max(1, meta.width));
+  if (t1 - t0 < minimumSpan) {
+    const centre = 0.5 * (t0 + t1);
+    t0 = Math.max(meta.start_s, centre - minimumSpan / 2);
+    t1 = Math.min(meta.end_s, t0 + minimumSpan);
+    if (t1 - t0 < minimumSpan) t0 = Math.max(meta.start_s, t1 - minimumSpan);
+  }
+  const [metaLow, metaHigh] = meta.frequency_hz;
+  let f0 = Math.max(metaLow, bandLow * 0.85);
+  let f1 = Math.min(metaHigh, bandHigh * 1.18);
+  const minimumRatio = 1.04;
+  if (f1 / Math.max(1e-9, f0) < minimumRatio) {
+    const centre = Math.sqrt(Math.max(1e-9, f0) * f1);
+    f0 = Math.max(metaLow, centre / Math.sqrt(minimumRatio));
+    f1 = Math.min(metaHigh, centre * Math.sqrt(minimumRatio));
+  }
+  const fractions = {
+    left: (t0 - meta.start_s) / duration,
+    right: (t1 - meta.start_s) / duration,
+    top: overviewFreqY(meta, f1) / meta.height,
+    bottom: overviewFreqY(meta, f0) / meta.height,
+  };
+  return {
+    t0, t1, f0, f1,
+    x0: fractions.left * meta.width,
+    x1: fractions.right * meta.width,
+    y0: fractions.top * meta.height,
+    y1: fractions.bottom * meta.height,
+    cropW: Math.max(1e-9, (fractions.right - fractions.left) * meta.width),
+    cropH: Math.max(1e-9, (fractions.bottom - fractions.top) * meta.height),
+  };
+}
+
+function niceTimeStep(span) {
+  for (const step of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600]) {
+    if (span / step <= 7) return step;
+  }
+  return 900;
+}
+
+function formatClock(seconds) {
+  const minutes = Math.floor(Math.max(0, seconds) / 60);
+  const rest = Math.max(0, seconds) - minutes * 60;
+  return `${minutes}:${rest.toFixed(rest < 10 ? 1 : 0).padStart(rest < 10 ? 4 : 2, '0')}`;
+}
+
+function openGroupFocus(groupId) {
+  if (!renderedJob) return;
+  const entry = entryForFocus(groupId);
+  if (!entry) return;
+  const dialog = $('group-focus');
+  if (!dialog) return;
+  if (focusGroupId !== groupId) {
+    focusGroupId = groupId;
+    focusLine = null;
+    focusLineSaved = false;
+    focusLineGroup = null;
+    focusLineDirty = false;
+  }
+  if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
+  else dialog.hidden = false;
+  renderGroupFocus();
+  const jobId = renderedJob.job_id;
+  loadFocusCrop(entry).then(meta => {
+    if (!meta || activeJob !== jobId || focusGroupId !== entry.groupId) return;
+    renderGroupFocus();
+  });
+}
+
+function focusStep(step) {
+  const ids = visibleGroupIds();
+  const all = groupIdentityEntries(renderedJob).map(entry => entry.groupId);
+  const sequence = ids.length ? ids : all;
+  if (!sequence.length) return;
+  let index = sequence.indexOf(focusGroupId);
+  if (index < 0) index = 0;
+  const next = sequence[(index + step + sequence.length) % sequence.length];
+  focusGroupId = null;
+  selectGroup(next, {scroll: true});
+  openGroupFocus(next);
+}
+
+function drawFocusCurves() {
+  const svg = $('group-focus-svg');
+  if (!svg || !focusGeometry || !renderedJob) return;
+  const {entry, meta, crop, displayWidth} = focusGeometry;
+  svg.setAttribute('viewBox', `${crop.x0} ${crop.y0} ${crop.cropW} ${crop.cropH}`);
+  svg.replaceChildren();
+  const color = groupColor(entry.groupId, renderedJob);
+  const state = groupReviewFor(entry.groupId, renderedJob);
+  for (const event of entry.group) {
+    const ridge = event.ridge || [];
+    if (ridge.length < 2) continue;
+    const threshold = ridgeGapInfo(event).threshold;
+    const segments = [];
+    let current = [];
+    for (let index = 0; index < ridge.length; index += 1) {
+      if (index && ridge[index].time_s - ridge[index - 1].time_s > threshold) {
+        if (current.length) segments.push(current);
+        current = [];
+      }
+      current.push(ridge[index]);
+    }
+    if (current.length) segments.push(current);
+    for (const segment of segments) {
+      if (segment.length < 2) continue;
+      const points = segment.map(point => (
+        `${(point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width},`
+        + `${overviewFreqY(meta, point.frequency_hz)}`
+      )).join(' ');
+      const halo = svgElement('polyline');
+      halo.setAttribute('points', points);
+      halo.setAttribute('fill', 'none');
+      halo.setAttribute('stroke', '#000');
+      halo.setAttribute('stroke-width', state.real_curve === 'bad' ? '5' : '7');
+      halo.setAttribute('opacity', state.real_curve === 'bad' ? '0.5' : '0.85');
+      halo.setAttribute('stroke-linejoin', 'round');
+      halo.setAttribute('vector-effect', 'non-scaling-stroke');
+      const line = svgElement('polyline');
+      line.setAttribute('points', points);
+      line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', color);
+      line.setAttribute('stroke-width', state.real_curve === 'bad' ? '1.6' : '2.6');
+      line.setAttribute('opacity', state.real_curve === 'bad' ? '0.65' : '1');
+      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('stroke-linejoin', 'round');
+      line.setAttribute('vector-effect', 'non-scaling-stroke');
+      if (state.real_curve === 'bad') line.setAttribute('stroke-dasharray', '5 4');
+      svg.append(halo, line);
+    }
+  }
+  if (focusLine) {
+    const samples = [];
+    const count = 160;
+    for (let index = 0; index <= count; index += 1) {
+      const time = crop.t0 + (crop.t1 - crop.t0) * index / count;
+      const frequency = straightDoppler(time, focusLine.f0_hz, focusLine.speed_mps,
+        focusLine.slant_range_m, focusLine.cpa_receive_s);
+      if (!Number.isFinite(frequency)) continue;
+      samples.push([time, frequency]);
+    }
+    const points = samples.map(([time, frequency]) => (
+      `${(time - meta.start_s) / (meta.end_s - meta.start_s) * meta.width},`
+      + `${overviewFreqY(meta, frequency)}`
+    )).join(' ');
+    const halo = svgElement('polyline');
+    halo.setAttribute('points', points);
+    halo.setAttribute('fill', 'none');
+    halo.setAttribute('stroke', '#000');
+    halo.setAttribute('stroke-width', '6');
+    halo.setAttribute('opacity', '0.8');
+    halo.setAttribute('vector-effect', 'non-scaling-stroke');
+    const line = svgElement('polyline');
+    line.setAttribute('points', points);
+    line.setAttribute('fill', 'none');
+    line.setAttribute('stroke', '#ffe600');
+    line.setAttribute('stroke-width', '2.4');
+    line.setAttribute('stroke-dasharray', '7 4');
+    line.setAttribute('vector-effect', 'non-scaling-stroke');
+    line.setAttribute('data-manual-line', 'true');
+    svg.append(halo, line);
+  }
+  if (state.target) {
+    const first = entry.group.find(event => (event.ridge || []).length);
+    if (first) {
+      const point = first.ridge[0];
+      const star = svgElement('text');
+      star.setAttribute('x', (point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width);
+      star.setAttribute('y', overviewFreqY(meta, point.frequency_hz) - crop.cropH * 0.04);
+      star.setAttribute('fill', '#ffe600');
+      star.setAttribute('font-size', String(Math.max(0.3, 16 * crop.cropW / Math.max(1, displayWidth))));
+      star.setAttribute('font-weight', '700');
+      star.setAttribute('paint-order', 'stroke');
+      star.setAttribute('stroke', '#000');
+      star.setAttribute('stroke-width', '3');
+      star.textContent = '★';
+      svg.append(star);
+    }
+  }
+}
+
+function drawFocusAxes(meta, crop, displayWidth, displayHeight) {
+  const yAxis = $('group-focus-y-axis');
+  yAxis.replaceChildren();
+  yAxis.style.height = `${displayHeight}px`;
+  const ticks = focusFrequencyTicks(meta, crop);
+  for (const frequency of ticks) {
+    const label = node('span', formatFrequencyTick(frequency));
+    label.style.top = `${(overviewFreqY(meta, frequency) - crop.y0) / crop.cropH * displayHeight}px`;
+    yAxis.append(label);
+  }
+  const xAxis = $('group-focus-x-axis');
+  xAxis.replaceChildren();
+  xAxis.style.width = `${displayWidth}px`;
+  const span = crop.t1 - crop.t0;
+  const step = niceTimeStep(span);
+  const first = Math.ceil(crop.t0 / step) * step;
+  for (let time = first; time <= crop.t1 + 1e-9; time += step) {
+    const label = node('span', formatClock(time));
+    label.style.left = `${(time - crop.t0) / span * 100}%`;
+    xAxis.append(label);
+  }
+}
+
+function solveLinear4(matrix, vector) {
+  const rows = matrix.map((row, index) => [...row, vector[index]]);
+  for (let column = 0; column < 4; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < 4; row += 1) {
+      if (Math.abs(rows[row][column]) > Math.abs(rows[pivot][column])) pivot = row;
+    }
+    if (Math.abs(rows[pivot][column]) < 1e-12) return null;
+    [rows[column], rows[pivot]] = [rows[pivot], rows[column]];
+    const divisor = rows[column][column];
+    for (let item = column; item < 5; item += 1) rows[column][item] /= divisor;
+    for (let row = 0; row < 4; row += 1) {
+      if (row === column) continue;
+      const factor = rows[row][column];
+      if (!factor) continue;
+      for (let item = column; item < 5; item += 1) {
+        rows[row][item] -= factor * rows[column][item];
+      }
+    }
+  }
+  return rows.map(row => row[4]);
+}
+
+// Fit a monotonic straight-pass curve to the dominant measured ridge. This is
+// a display/review starting point, not a new measurement: it only uses the
+// saved ridge samples and never replaces the source evidence.
+function straightPassFit(entry) {
+  const jobId = renderedJob?.job_id || '';
+  const key = `${jobId}:${entry.groupId}`;
+  if (autoFitCache.has(key)) return autoFitCache.get(key);
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const candidates = [];
+  for (const event of entry.group) {
+    const raw = (event.ridge || [])
+      .filter(point => Number.isFinite(point.time_s) && Number.isFinite(point.frequency_hz))
+      .sort((left, right) => left.time_s - right.time_s);
+    if (raw.length < 5) continue;
+    candidates.push({
+      eventId: event.event_id,
+      points: raw,
+      median: medianNumber(raw.map(point => point.frequency_hz)),
+      count: raw.length,
+    });
+  }
+  if (!candidates.length || !(end > start)) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  // A harmonic group can contain several octave-related ridges. Fit the
+  // lowest-frequency cluster, then take its longest ridge; this is the
+  // fundamental curve the reviewer is normally looking at.
+  const minimumMedian = Math.min(...candidates.map(item => item.median));
+  let pool = candidates.filter(item => item.median <= minimumMedian * 1.5);
+  if (!pool.length) pool = candidates;
+  pool.sort((left, right) => right.count - left.count);
+  const reference = pool[0];
+  let points = reference.points;
+  if (points.length > 120) {
+    const sampled = [];
+    for (let index = 0; index < 120; index += 1) {
+      sampled.push(points[Math.round(index * (points.length - 1) / 119)]);
+    }
+    points = sampled;
+  }
+  const times = points.map(point => point.time_s);
+  const frequencies = points.map(point => point.frequency_hz);
+  const count = points.length;
+  const smooth = frequencies.map((_, index) => {
+    let total = 0, samples = 0;
+    for (let item = Math.max(0, index - 2); item <= Math.min(count - 1, index + 2); item += 1) {
+      total += frequencies[item];
+      samples += 1;
+    }
+    return total / samples;
+  });
+  let cpa = times[Math.floor(count / 2)];
+  let steepest = Infinity;
+  for (let index = 1; index < count - 1; index += 1) {
+    const span = times[index + 1] - times[index - 1];
+    if (!(span > 0)) continue;
+    const slope = (smooth[index + 1] - smooth[index - 1]) / span;
+    if (slope < steepest) {
+      steepest = slope;
+      cpa = times[index];
+    }
+  }
+  if (!Number.isFinite(cpa)) {
+    const lowest = points.reduce((best, point) => (!best || point.frequency_hz < best.frequency_hz ? point : best), null);
+    cpa = lowest?.time_s ?? 0.5 * (start + end);
+  }
+  const frequencyAt = value => {
+    if (value <= times[0]) return frequencies[0];
+    if (value >= times[count - 1]) return frequencies[count - 1];
+    for (let index = 1; index < count; index += 1) {
+      if (times[index] >= value) {
+        const span = times[index] - times[index - 1];
+        const fraction = span > 0 ? (value - times[index - 1]) / span : 0;
+        return frequencies[index - 1] + fraction * (frequencies[index] - frequencies[index - 1]);
+      }
+    }
+    return frequencies[count - 1];
+  };
+  const initialF0 = frequencyAt(cpa);
+  const lower = [Math.max(20, bandLow * 0.7), 10, 50, start];
+  const upper = [Math.min(8000, Math.max(bandHigh * 1.2, bandLow * 0.7 + 1)), 342.9, 20000, end];
+  const clampVector = vector => vector.map((value, index) => (
+    Math.max(lower[index], Math.min(upper[index], value))));
+  const residual = vector => {
+    const values = new Array(count);
+    for (let index = 0; index < count; index += 1) {
+      const predicted = straightDoppler(times[index], vector[0], vector[1], vector[2], vector[3]);
+      if (!Number.isFinite(predicted)) return null;
+      values[index] = predicted - frequencies[index];
+    }
+    return values;
+  };
+  const costOf = vector => {
+    const values = residual(vector);
+    if (!values) return Infinity;
+    let total = 0;
+    for (const value of values) total += value * value;
+    return total;
+  };
+  const fitFrom = startVector => {
+    let parameters = clampVector(startVector);
+    let damping = 1e-3;
+    let best = parameters.slice();
+    let bestCost = costOf(parameters);
+    for (let iteration = 0; iteration < 30; iteration += 1) {
+      const values = residual(parameters);
+      if (!values) break;
+      const current = costOf(parameters);
+      const jacobian = Array.from({length: count}, () => [0, 0, 0, 0]);
+      for (let column = 0; column < 4; column += 1) {
+        const epsilon = Math.max(1e-6, Math.abs(parameters[column]) * 1e-6);
+        const shifted = parameters.slice();
+        shifted[column] += epsilon;
+        const shiftedValues = residual(shifted);
+        if (!shiftedValues) continue;
+        for (let row = 0; row < count; row += 1) {
+          jacobian[row][column] = (shiftedValues[row] - values[row]) / epsilon;
+        }
+      }
+      const normal = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+      const gradient = [0, 0, 0, 0];
+      for (let row = 0; row < count; row += 1) {
+        for (let left = 0; left < 4; left += 1) {
+          gradient[left] += jacobian[row][left] * values[row];
+          for (let right = 0; right < 4; right += 1) {
+            normal[left][right] += jacobian[row][left] * jacobian[row][right];
+          }
+        }
+      }
+      let accepted = false;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const system = normal.map((row, left) => row.map((value, right) => (
+          left === right ? value + damping * Math.max(Math.abs(normal[left][left]), 1e-9) : value)));
+        const step = solveLinear4(system, gradient.map(value => -value));
+        if (!step) {
+          damping *= 10;
+          continue;
+        }
+        const candidate = clampVector(parameters.map((value, index) => value + step[index]));
+        const candidateCost = costOf(candidate);
+        if (candidateCost < current) {
+          parameters = candidate;
+          if (candidateCost < bestCost) {
+            bestCost = candidateCost;
+            best = parameters.slice();
+          }
+          damping = Math.max(1e-9, damping * 0.5);
+          accepted = true;
+          break;
+        }
+        damping *= 4;
+      }
+      if (!accepted) break;
+    }
+    return {parameters: best, cost: bestCost};
+  };
+  let best = null;
+  for (const speed of [80, 140, 220, 300]) {
+    for (const slant of [800, 2500, 6000, 15000]) {
+      const candidate = fitFrom([initialF0, speed, slant, cpa]);
+      if (candidate && (!best || candidate.cost < best.cost)) best = candidate;
+    }
+  }
+  if (!best || !Number.isFinite(best.cost)) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  const line = {
+    f0_hz: Math.max(bandLow, Math.min(bandHigh, best.parameters[0])),
+    speed_mps: Math.max(10, Math.min(300, best.parameters[1])),
+    slant_range_m: Math.max(100, Math.min(20000, best.parameters[2])),
+    cpa_receive_s: Math.max(start, Math.min(end, best.parameters[3])),
+  };
+  const residuals = points.map(point => Math.abs(
+    point.frequency_hz - straightDoppler(point.time_s, line.f0_hz, line.speed_mps,
+      line.slant_range_m, line.cpa_receive_s))).filter(Number.isFinite);
+  if (!residuals.length) {
+    autoFitCache.set(key, null);
+    return null;
+  }
+  const fit = {
+    line,
+    rmse: Math.sqrt(residuals.reduce((total, value) => total + value * value, 0) / residuals.length),
+    median: medianNumber(residuals),
+    points: count,
+    eventId: reference.eventId,
+  };
+  autoFitCache.set(key, fit);
+  return fit;
+}
+
+function autoManualParameters(entry) {
+  const fit = straightPassFit(entry);
+  if (fit) return fit.line;
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  let best = null, bestScore = -Infinity;
+  for (const event of entry.group) {
+    const quality = event.quality || {};
+    const score = Number.isFinite(quality.f0_hz) ? 1e6 + infoNumber(quality.sequence_score, 0)
+      : infoNumber(quality.sequence_score, 0);
+    if (score > bestScore) { best = event; bestScore = score; }
+  }
+  const quality = best?.quality || {};
+  const frequencies = entry.group.flatMap(event => (event.ridge || []).map(point => point.frequency_hz));
+  const minimumPoint = entry.group.flatMap(event => (event.ridge || []))
+    .reduce((lowest, point) => (!lowest || point.frequency_hz < lowest.frequency_hz ? point : lowest), null);
+  const clamp = (value, low, high, fallback) => (
+    Number.isFinite(value) ? Math.max(low, Math.min(high, value)) : fallback);
+  return {
+    f0_hz: clamp(infoNumber(quality.f0_hz), bandLow, bandHigh, medianNumber(frequencies)),
+    speed_mps: clamp(infoNumber(quality.speed_mps), 10, 300, 200),
+    slant_range_m: clamp(infoNumber(quality.slant_m ?? quality.slant_range_m), 100, 20000, 1000),
+    cpa_receive_s: clamp(infoNumber(quality.cpa_receive_s, infoNumber(best?.cpa_receive_s, minimumPoint?.time_s)),
+      start, end, 0.5 * (start + end)),
+  };
+}
+
+function manualResidual(entry, line) {
+  const residuals = [];
+  for (const event of entry.group) {
+    for (const point of event.ridge || []) {
+      if (!Number.isFinite(point.time_s) || !Number.isFinite(point.frequency_hz)) continue;
+      const predicted = straightDoppler(point.time_s, line.f0_hz, line.speed_mps,
+        line.slant_range_m, line.cpa_receive_s);
+      if (Number.isFinite(predicted)) residuals.push(Math.abs(point.frequency_hz - predicted));
+    }
+  }
+  if (!residuals.length) return null;
+  return {median: medianNumber(residuals), count: residuals.length};
+}
+
+function syncManualControls(entry) {
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [bandLow, bandHigh] = groupBand(entry.group);
+  const controls = {
+    f0: {element: $('manual-f0'), value: $('manual-f0-value'), min: bandLow, max: bandHigh, step: 0.01,
+      format: value => `${value.toFixed(1)} Hz`},
+    speed: {element: $('manual-speed'), value: $('manual-speed-value'), min: 10, max: 300, step: 0.1,
+      format: value => `${value.toFixed(0)} m/s`},
+    slant: {element: $('manual-slant'), value: $('manual-slant-value'), min: 100, max: 20000, step: 1,
+      format: value => `${(value / 1000).toFixed(2)} km`},
+    cpa: {element: $('manual-cpa'), value: $('manual-cpa-value'), min: start, max: end, step: 0.01,
+      format: value => `${value.toFixed(1)} s`},
+  };
+  const keys = {f0: 'f0_hz', speed: 'speed_mps', slant: 'slant_range_m', cpa: 'cpa_receive_s'};
+  for (const [key, control] of Object.entries(controls)) {
+    control.element.min = String(control.min);
+    control.element.max = String(control.max);
+    control.element.step = String(control.step);
+    const value = Math.max(control.min, Math.min(control.max, focusLine[keys[key]]));
+    control.element.value = String(value);
+    const snapped = Number(control.element.value);
+    focusLine[keys[key]] = Number.isFinite(snapped) ? snapped : value;
+    control.value.textContent = control.format(focusLine[keys[key]]);
+  }
+}
+
+function updateManualStatus(entry) {
+  const status = $('manual-line-status');
+  if (!status) return;
+  if (!focusLineSaved && !focusLineDirty) {
+    status.textContent = focusLineAuto
+      ? `Automatic starting fit · RMSE ${focusLineAuto.rmse.toFixed(1)} Hz over ${focusLineAuto.points} measured samples; adjust and use.`
+        + (focusLineAuto.rmse > 1.5 ? ' Poor straight-pass fit; check the curve shape.' : '')
+      : 'No manual line saved; sliders show an automatic starting estimate.';
+    return;
+  }
+  if (focusLineDirty) {
+    status.textContent = focusLineSaved
+      ? 'Unsaved slider changes; Use this line replaces the saved line.'
+      : 'Unsaved manual line; Use this line to save it.';
+    return;
+  }
+  const residual = manualResidual(entry, focusLine);
+  status.textContent = residual
+    ? `Saved user-assisted line · median residual ${residual.median.toFixed(1)} Hz over ${residual.count} measured samples.`
+    : 'Saved user-assisted line.';
+}
+
+function groupAudioEvent(entry) {
+  const events = (entry.group || []).filter(event => (event.ridge || []).length);
+  if (!events.length) return null;
+  return events.reduce((best, event) => (
+    !best || (event.ridge || []).length > (best.ridge || []).length ? event : best), null);
+}
+
+function focusAudioUrl(jobId, path) {
+  const version = artifactVersion(jobId, path) ?? (mediaJob === jobId ? mediaIndex?.version : null);
+  return `${artifactUrl(jobId, path)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+}
+
+function appendGroupAudioPlayer(container, jobId, path, label, ariaLabel) {
+  container.append(node('span', label, 'help'));
+  const player = document.createElement('audio');
+  player.controls = true;
+  player.preload = 'metadata';
+  player.src = focusAudioUrl(jobId, path);
+  player.setAttribute('aria-label', ariaLabel);
+  container.append(player);
+}
+
+async function renderGroupAudio(entry, value) {
+  const container = $('group-audio');
+  const meta = $('group-audio-meta');
+  if (!container) return;
+  const event = groupAudioEvent(entry);
+  if (!event) {
+    if (meta) meta.textContent = '';
+    container.textContent = 'No measured ridge is available for audio.';
+    return;
+  }
+  if (mediaJob !== value.job_id) await loadMediaIndex(value.job_id);
+  if (activeJob !== value.job_id || focusGroupId !== entry.groupId || !$('group-focus')?.open) return;
+  const media = mediaJob === value.job_id ? mediaIndex?.events?.[event.event_id] || null : null;
+  const audio = media?.audio || null;
+  const rawPath = audio?.raw ? `discovery/${audio.raw}` : `discovery/${event.event_id}-audio.wav`;
+  const rawAvailable = !!audio?.raw || hasArtifact(value.job_id, rawPath);
+  const bandPath = audio?.band_limited ? `discovery/${audio.band_limited}` : null;
+  const bandAvailable = !!bandPath && hasArtifact(value.job_id, bandPath);
+  const signature = `${value.job_id}:${entry.groupId}:${event.event_id}:${rawAvailable}:${bandAvailable}:${focusAudioBusy}`;
+  if (signature === focusAudioKey) return;
+  focusAudioKey = signature;
+  container.replaceChildren();
+  if (meta) {
+    meta.textContent = `Representative ridge ${event.event_id} · ${formatEventSeconds(event.start_s)}–${formatEventSeconds(event.end_s)} s`;
+  }
+  const bounds = `${formatEventSeconds(event.start_s)}–${formatEventSeconds(event.end_s)} s`;
+  if (rawAvailable) {
+    appendGroupAudioPlayer(container, value.job_id, rawPath,
+      `Raw excerpt · ${bounds}${audio?.truncated ? ' · centered excerpt' : ''}`,
+      `Raw audio excerpt for ${entry.groupId}`);
+  }
+  if (bandAvailable) {
+    appendGroupAudioPlayer(container, value.job_id, bandPath,
+      'Band-limited excerpt · illustrative, not used for detection or scoring',
+      `Band-limited audio excerpt for ${entry.groupId}`);
+  }
+  if (!rawAvailable) {
+    const box = node('div', undefined, 'group-audio-actions');
+    box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
+    const button = node('button', focusAudioBusy ? 'Generating…' : 'Generate group audio', 'secondary');
+    button.type = 'button';
+    button.disabled = focusAudioBusy;
+    button.addEventListener('click', () => generateGroupAudio(event, value, button));
+    box.append(button);
+    container.append(box);
+  }
+}
+
+async function generateGroupAudio(event, value, button) {
+  if (focusAudioBusy) return;
+  focusAudioBusy = true;
+  focusAudioKey = '';
+  button.disabled = true;
+  button.textContent = 'Generating…';
+  try {
+    await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(event.event_id)}/audio`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    mediaJob = null;
+    await refreshEvidence(value.job_id, renderedJob, true);
+    focusAudioBusy = false;
+    focusAudioKey = '';
+    if (activeJob === value.job_id && $('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    focusAudioBusy = false;
+    focusAudioKey = '';
+    button.disabled = false;
+    button.textContent = 'Generate group audio';
+    $('connection').textContent = `Could not generate group audio: ${error.message}`;
+  }
+}
+
+function renderGroupFocus() {
+  const dialog = $('group-focus');
+  const value = renderedJob;
+  if (!dialog?.open && dialog?.hidden !== false) return;
+  const entry = entryForFocus();
+  if (!entry || !value) {
+    if (dialog?.open) dialog.close();
+    return;
+  }
+  const state = groupReviewFor(entry.groupId, value);
+  const overview = overviewJob === value.job_id ? overviewMeta : null;
+  const cropMeta = focusCropMetaFor(value.job_id, entry.groupId);
+  const meta = cropMeta || overview;
+  $('group-focus-title').textContent = `${groupShortLabel(value, entry.groupId)} · ${entry.merged ? 'merged group' : 'group'}`;
+  $('group-focus-title').title = entry.merged ? entry.memberIds.join(', ') : entry.groupId;
+  const stateBadge = $('group-focus-state');
+  stateBadge.textContent = `${groupStateLabel(state.real_curve)}${state.target ? ' · target' : ''}`;
+  stateBadge.className = `badge ${state.real_curve}`;
+  const ids = visibleGroupIds();
+  const position = Math.max(0, ids.indexOf(entry.groupId));
+  $('group-focus-position').textContent = ids.length ? `${position + 1} / ${ids.length}` : '';
+  const start = groupStartTime(entry.group);
+  const end = groupEndTime(entry.group);
+  const [low, high] = groupBand(entry.group);
+  const flags = entry.group.filter(event => ridgeShape(event).warning).length;
+  $('group-focus-meta').textContent =
+    `${formatEventSeconds(start)}–${formatEventSeconds(end)} s · ${Math.round(low)}–${Math.round(high)} Hz · `
+    + `${entry.group.length} ridge${entry.group.length === 1 ? '' : 's'}`
+    + `${flags ? ` · ${flags} shape flag${flags === 1 ? '' : 's'}` : ''}`
+    + `${entry.merged ? ` · merged from ${entry.memberIds.length} groups` : ''}`
+    + `${cropMeta ? ' · high-resolution crop' : ''}`;
+  $('group-focus-flags').replaceChildren(...groupFlagsCell(entry, value).childNodes);
+  $('group-focus-curve').value = state.real_curve;
+  const target = $('group-focus-target');
+  target.checked = !!state.target;
+  target.disabled = state.real_curve !== 'good';
+  $('group-focus-merge-info').textContent = entry.merged
+    ? `Members: ${entry.memberIds.map(groupId => rawGroupShortLabel(value, groupId)).join(' + ')}`
+    : '';
+  $('group-focus-unmerge').hidden = !entry.merged;
+  const lineKey = `${value.job_id}:${entry.groupId}`;
+  if (focusLineGroup !== lineKey) {
+    const saved = manualLines.lines?.[entry.groupId];
+    const fit = saved ? null : straightPassFit(entry);
+    focusLine = saved
+      ? {f0_hz: saved.f0_hz, speed_mps: saved.speed_mps,
+         slant_range_m: saved.slant_range_m, cpa_receive_s: saved.cpa_receive_s}
+      : (fit ? fit.line : autoManualParameters(entry));
+    focusLineAuto = fit;
+    focusLineSaved = !!saved;
+    focusLineGroup = lineKey;
+    focusLineDirty = false;
+  }
+  if (!meta) {
+    $('group-focus-image').removeAttribute('src');
+    $('group-focus-svg').replaceChildren();
+    $('group-focus-y-axis').replaceChildren();
+    $('group-focus-x-axis').replaceChildren();
+    $('group-focus-meta').textContent += ' · full-spectrogram overview unavailable for this job';
+    focusGeometry = null;
+    syncManualControls(entry);
+    updateManualStatus(entry);
+    renderGroupAudio(entry, value);
+    return;
+  }
+  const crop = cropMeta
+    ? {t0: meta.start_s, t1: meta.end_s, f0: meta.frequency_hz[0], f1: meta.frequency_hz[1],
+       x0: 0, y0: 0, cropW: meta.width, cropH: meta.height}
+    : focusCrop(entry, meta);
+  const scroll = $('group-focus-scroll');
+  const available = Math.max(240, (dialog.clientWidth || window.innerWidth) - 92);
+  const displayWidth = Math.max(240, Math.min(available, 1200));
+  const maxHeight = Math.max(220, Math.min(480, Math.round(window.innerHeight * 0.46)));
+  const displayHeight = Math.max(230, Math.min(maxHeight, Math.round(displayWidth * 0.38)));
+  focusGeometry = {entry, meta, crop, displayWidth};
+  const wrap = $('group-focus-image-wrap');
+  wrap.style.width = `${displayWidth}px`;
+  wrap.style.height = `${displayHeight}px`;
+  wrap.classList.toggle('high-res-crop', !!cropMeta);
+  if (scroll) scroll.style.width = `${displayWidth}px`;
+  const scaleX = displayWidth / crop.cropW;
+  const scaleY = displayHeight / crop.cropH;
+  const stack = $('group-focus-image-stack');
+  if (cropMeta) {
+    stack.style.width = `${displayWidth}px`;
+    stack.style.height = `${displayHeight}px`;
+    stack.style.left = '0px';
+    stack.style.top = '0px';
+  } else {
+    stack.style.width = `${meta.width * scaleX}px`;
+    stack.style.height = `${meta.height * scaleY}px`;
+    stack.style.left = `${-crop.x0 * scaleX}px`;
+    stack.style.top = `${-crop.y0 * scaleY}px`;
+  }
+  const image = $('group-focus-image');
+  if (cropMeta) {
+    image.src = `${artifactUrl(value.job_id, cropMeta.image)}?v=${encodeURIComponent(cropMeta.image)}`;
+  } else {
+    const version = artifactVersion(value.job_id, 'discovery/overview.png');
+    image.src = `${artifactUrl(value.job_id, 'discovery/overview.png')}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+  }
+  image.alt = `Zoomed spectrogram ${formatEventSeconds(crop.t0)} to ${formatEventSeconds(crop.t1)} seconds and ${Math.round(crop.f0)} to ${Math.round(crop.f1)} hertz`;
+  drawFocusAxes(meta, crop, displayWidth, displayHeight);
+  syncManualControls(entry);
+  drawFocusCurves();
+  updateManualStatus(entry);
+  renderGroupAudio(entry, value);
+}
+
+async function useManualLine(button) {
+  if (!activeJob || !focusGroupId || !focusLine) return;
+  const entry = entryForFocus();
+  if (!entry) return;
+  const previous = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Saving…';
+  try {
+    const value = await api(`/api/jobs/${activeJob}/manual-lines`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_id: focusGroupId, line: focusLine}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    manualLines = value;
+    focusLineSaved = true;
+    focusLineDirty = false;
+    const state = groupReviewFor(focusGroupId, renderedJob);
+    if (state.real_curve !== 'good') {
+      await saveGroupReview(focusGroupId, 'good', state.target);
+    } else {
+      evidenceKey = '';
+      renderOverview(renderedJob, true);
+      renderEvents(renderedJob, true);
+    }
+    if ($('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    $('connection').textContent = `Could not save the manual line: ${error.message}`;
+  } finally {
+    button.disabled = false;
+    button.textContent = previous;
+  }
+}
+
+async function resetManualLine(button) {
+  if (!activeJob || !focusGroupId || !focusLine) return;
+  const entry = entryForFocus();
+  if (!entry) return;
+  button.disabled = true;
+  try {
+    if (focusLineSaved) {
+      const value = await api(`/api/jobs/${activeJob}/manual-lines`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({group_id: focusGroupId, line: null}),
+      });
+      if (activeJob !== renderedJob?.job_id) return;
+      manualLines = value;
+    }
+    const fit = straightPassFit(entry);
+    focusLineAuto = fit;
+    focusLine = fit ? fit.line : autoManualParameters(entry);
+    focusLineSaved = false;
+    focusLineDirty = false;
+    evidenceKey = '';
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+    if ($('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    $('connection').textContent = `Could not reset the manual line: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function autoManualLine() {
+  const entry = entryForFocus();
+  if (!entry) return;
+  const fit = straightPassFit(entry);
+  focusLineAuto = fit;
+  focusLine = fit ? fit.line : autoManualParameters(entry);
+  focusLineDirty = true;
+  syncManualControls(entry);
+  drawFocusCurves();
+  updateManualStatus(entry);
+}
+
+function updateManualFromSlider() {
+  const entry = entryForFocus();
+  if (!entry || !focusLine) return;
+  const mapping = {
+    'manual-f0': ['f0_hz', value => `${value.toFixed(1)} Hz`],
+    'manual-speed': ['speed_mps', value => `${value.toFixed(0)} m/s`],
+    'manual-slant': ['slant_range_m', value => `${(value / 1000).toFixed(2)} km`],
+    'manual-cpa': ['cpa_receive_s', value => `${value.toFixed(1)} s`],
+  };
+  for (const [id, [key, format]] of Object.entries(mapping)) {
+    const element = $(id);
+    if (!element) continue;
+    const value = Number(element.value);
+    if (!Number.isFinite(value)) continue;
+    focusLine[key] = value;
+    $(`${id}-value`).textContent = format(value);
+  }
+  focusLineDirty = true;
+  drawFocusCurves();
+  updateManualStatus(entry);
+}
+
+async function saveGroupReview(groupId, realCurve, target) {
+  if (!activeJob) return;
+  try {
+    const value = await api(`/api/jobs/${activeJob}/group-reviews`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_id: groupId, real_curve: realCurve, target: !!target}),
+    });
+    if (activeJob !== renderedJob?.job_id) return;
+    groupReviews = value;
+    evidenceKey = '';
+    renderOverview(renderedJob, true);
+    renderEvents(renderedJob, true);
+    if (focusGroupId === groupId && $('group-focus')?.open) renderGroupFocus();
+  } catch (error) {
+    $('connection').textContent = `Could not save group review: ${error.message}`;
+  }
+}
+
+async function startGroupReanalysis(count, button) {
+  if (reanalysisPending || !activeJob || count < 1) return;
+  if (!confirm(`Analyze ${count} good curve group${count === 1 ? '' : 's'}? A new job will re-measure the groups and search; this job is preserved.`)) return;
+  reanalysisPending = true;
+  button.disabled = true;
+  try {
+    const queued = await api(`/api/jobs/${activeJob}/reanalyze-groups`, {method: 'POST'});
+    selectJob(queued.job_id);
+  } catch (error) {
+    $('connection').textContent = `Could not start group analysis: ${error.message}`;
+    button.disabled = false;
+  } finally {
+    reanalysisPending = false;
+  }
 }
 
 function ridgeChart(event) {
@@ -560,6 +2512,228 @@ function groupReviewControl(group, jobId) {
   return select;
 }
 
+function groupBulkControls(group, groupId, jobId) {
+  const controls = node('div', undefined, 'group-bulk');
+  const flagged = group.filter(event => ridgeShape(event).warning && reviewLabel(event) === 'unreviewed');
+  const unreviewed = group.filter(event => reviewLabel(event) === 'unreviewed');
+  const labeled = group.filter(event => reviewLabel(event) !== 'unreviewed');
+  const add = (text, title, enabled, action) => {
+    const button = node('button', text, 'secondary');
+    button.type = 'button';
+    button.disabled = !enabled;
+    button.title = title;
+    button.addEventListener('click', action);
+    controls.append(button);
+  };
+  add(`Mark flagged false positive${flagged.length ? ` (${flagged.length})` : ''}`,
+    flagged.length
+      ? 'Marks flagged, unreviewed curves in this group as false positives. Confirmed curves are not changed.'
+      : 'No flagged, unreviewed curves in this group.',
+    flagged.length > 0,
+    () => submitReview(jobId, flagged.map(event => event.event_id), 'false_positive', ''));
+  add(`Mark all unreviewed false positive${unreviewed.length ? ` (${unreviewed.length})` : ''}`,
+    unreviewed.length
+      ? 'Marks every unreviewed curve in this group as a false positive after confirmation.'
+      : 'No unreviewed curves in this group.',
+    unreviewed.length > 0,
+    () => {
+      if (!confirm(`Mark ${unreviewed.length} unreviewed curve${unreviewed.length === 1 ? '' : 's'} in group ${groupId} as false positive? Existing review notes for these curves will be replaced.`)) return;
+      submitReview(jobId, unreviewed.map(event => event.event_id), 'false_positive', '');
+    });
+  add('Clear group labels',
+    labeled.length
+      ? `Removes review labels and notes from all ${group.length} curves in this group.`
+      : 'No review labels to clear in this group.',
+    labeled.length > 0,
+    () => submitReview(jobId, group.map(event => event.event_id), 'unreviewed', ''));
+  return controls;
+}
+
+async function loadSourceReview(value) {
+  const sourceId = value.review?.source_job_id;
+  if (!sourceId) {
+    sourceReview = null;
+    renderSourceReview(value);
+    return;
+  }
+  if (sourceReview?.jobId === sourceId) {
+    renderSourceReview(value);
+    return;
+  }
+  sourceReview = {jobId: sourceId, state: 'loading'};
+  renderSourceReview(value);
+  try {
+    const [source, labels] = await Promise.all([
+      api(`/api/jobs/${sourceId}`),
+      api(`/api/jobs/${sourceId}/reviews`),
+    ]);
+    if (activeJob !== value.job_id) return;
+    sourceReview = {jobId: sourceId, state: 'ready', result: source, reviews: labels};
+  } catch (error) {
+    if (activeJob !== value.job_id) return;
+    sourceReview = {jobId: sourceId, state: 'unavailable', error: error.message};
+  }
+  if (activeJob === value.job_id) renderSourceReview(value);
+}
+
+function renderSourceReview(value) {
+  const container = $('source-review');
+  if (!container) return;
+  container.replaceChildren();
+  const sourceId = value.review?.source_job_id;
+  if (!sourceId) { container.hidden = true; return; }
+  const excluded = Array.isArray(value.review.excluded_event_ids) ? value.review.excluded_event_ids : [];
+  const details = node('details', undefined, 'source-review');
+  details.append(node('summary', `Excluded by review · ${excluded.length} curve${excluded.length === 1 ? '' : 's'}`));
+  const context = node('p', 'Labels recorded in ', 'help');
+  const link = node('a', `source job ${sourceId.slice(0, 12)}`);
+  link.href = `/?job=${encodeURIComponent(sourceId)}`;
+  context.append(link, document.createTextNode('.'));
+  details.append(context);
+  if (!sourceReview || sourceReview.state === 'loading') {
+    details.append(node('p', 'Reading the source job and its review labels…', 'help'));
+  } else if (sourceReview.state === 'unavailable') {
+    details.append(node('p', `The source job is unavailable (${sourceReview.error}). The excluded event IDs are listed below; their review labels could not be read.`, 'help'));
+  }
+  const sourceEvents = new Map();
+  if (sourceReview?.state === 'ready') {
+    for (const event of sourceReview.result?.events || []) {
+      if (event && typeof event.event_id === 'string') sourceEvents.set(event.event_id, event);
+    }
+    if (!sourceEvents.size) {
+      details.append(node('p', 'The source result has no retained event records.', 'help'));
+    }
+  }
+  const list = node('ul', undefined, 'source-review-list');
+  for (const eventId of excluded) {
+    const sourceEvent = sourceEvents.get(eventId);
+    const label = sourceReview?.state === 'ready'
+      ? REVIEW_LABELS[sourceReview.reviews?.labels?.[eventId]?.label] || 'Unreviewed'
+      : 'Label unavailable';
+    const note = sourceReview?.state === 'ready' ? sourceReview.reviews?.labels?.[eventId]?.note || '' : '';
+    const line = node('li');
+    line.append(node('strong', eventId), document.createTextNode(
+      sourceEvent
+        ? ` · ${formatEventSeconds(sourceEvent.start_s)}–${formatEventSeconds(sourceEvent.end_s)} s · `
+          + `${Math.round(sourceEvent.band_hz[0])}–${Math.round(sourceEvent.band_hz[1])} Hz · `
+          + `${sourceEvent.harmonic_group_id || 'no harmonic group'} · ${label}${note ? ` · “${note}”` : ''}`
+        : ` · ${label}${note ? ` · “${note}”` : ''} · not present in the source result`));
+    list.append(line);
+  }
+  if (excluded.length) details.append(list);
+  container.append(details);
+  container.hidden = false;
+}
+
+function renderedEventCards() {
+  return [...($('events')?.querySelectorAll('.event-card[data-event-id]') || [])];
+}
+
+function focusedEventCard() {
+  const active = document.activeElement;
+  return active instanceof Element ? active.closest('.event-card[data-event-id]') : null;
+}
+
+function moveEventFocus(step) {
+  const cards = renderedEventCards();
+  if (!cards.length) return;
+  const current = focusedEventCard();
+  const index = current ? cards.indexOf(current) : -1;
+  const next = index < 0
+    ? (step > 0 ? 0 : cards.length - 1)
+    : (index + step + cards.length) % cards.length;
+  cards[next].focus();
+}
+
+function setKeyboardHelp(visible) {
+  keyboardHelpVisible = visible;
+  const help = $('keyboard-help');
+  if (help) help.hidden = !visible;
+}
+
+function reviewFocusedEvent(label) {
+  if (GROUP_REVIEW_MODE) return;
+  const card = focusedEventCard();
+  if (!card || !activeJob) return;
+  const event = (renderedJob?.events || []).find(item => item.event_id === card.dataset.eventId);
+  if (!event) return;
+  submitReview(activeJob, [event.event_id], label, label === 'unreviewed' ? '' : reviewNote(event));
+}
+
+function editableTarget(target) {
+  return target instanceof Element
+    && Boolean(target.closest('input, select, textarea, [contenteditable="true"]'))
+    || (target instanceof HTMLElement && target.isContentEditable);
+}
+
+async function applyGroupLabel(groupId, label) {
+  if (!groupId || !renderedJob) return;
+  const state = groupReviewFor(groupId, renderedJob);
+  await saveGroupReview(groupId, label, label === 'good' ? state.target : false);
+  if (selectedGroup === groupId) focusGroupRow(groupId);
+}
+
+async function toggleGroupTarget(groupId) {
+  if (!groupId || !renderedJob) return;
+  const state = groupReviewFor(groupId, renderedJob);
+  await saveGroupReview(groupId, 'good', state.real_curve === 'good' ? !state.target : true);
+  if (selectedGroup === groupId) focusGroupRow(groupId);
+}
+
+function handleGroupReviewKey(event) {
+  const key = event.key.toLowerCase();
+  if (event.repeat && (key === 'g' || key === 'b' || key === 't')) return;
+  if (key === 'j' || key === 'arrowdown') {
+    if (!visibleGroupIds().length) return;
+    event.preventDefault();
+    stepGroup(1);
+  } else if (key === 'k' || key === 'arrowup') {
+    if (!visibleGroupIds().length) return;
+    event.preventDefault();
+    stepGroup(-1);
+  } else if (key === 'g' || key === 'b') {
+    const groupId = reviewedGroupId();
+    if (!groupId) return;
+    event.preventDefault();
+    if (selectedGroup !== groupId) selectGroup(groupId, {scroll: true});
+    void applyGroupLabel(groupId, key === 'g' ? 'good' : 'bad');
+  } else if (key === 't') {
+    const groupId = reviewedGroupId();
+    if (!groupId) return;
+    event.preventDefault();
+    if (selectedGroup !== groupId) selectGroup(groupId, {scroll: true});
+    void toggleGroupTarget(groupId);
+  }
+}
+
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (editableTarget(event.target)) return;
+  if ($('lightbox')?.open) return;
+  if ($('group-focus')?.open) return;
+  if (!activeJob) return;
+  if (GROUP_REVIEW_MODE) {
+    handleGroupReviewKey(event);
+    return;
+  }
+  if (event.key === 'j' || event.key === 'ArrowDown') {
+    if (!renderedEventCards().length) return;
+    event.preventDefault();
+    moveEventFocus(1);
+  } else if (event.key === 'k' || event.key === 'ArrowUp') {
+    if (!renderedEventCards().length) return;
+    event.preventDefault();
+    moveEventFocus(-1);
+  } else if (event.key === 'f' || event.key === 'c' || event.key === 'u') {
+    if (!focusedEventCard()) return;
+    event.preventDefault();
+    reviewFocusedEvent({f: 'false_positive', c: 'confirmed', u: 'unreviewed'}[event.key]);
+  } else if (event.key === '?') {
+    event.preventDefault();
+    setKeyboardHelp(!keyboardHelpVisible);
+  }
+});
+
 async function startReanalysis(count, button) {
   if (reanalysisPending) return;
   if (!confirm(`Start a new user-assisted analysis without ${count} curve${count === 1 ? '' : 's'} marked false positive? The current job and its result will not change.`)) return;
@@ -577,11 +2751,14 @@ async function startReanalysis(count, button) {
 
 function eventCard(value, event) {
   const id = event.event_id;
-  const label = reviewLabel(event);
+  const label = GROUP_REVIEW_MODE ? 'measured' : reviewLabel(event);
   const shape = ridgeShape(event);
   const card = node('article', undefined, `event-card ${label}`);
+  card.dataset.eventId = id;
+  card.tabIndex = -1;
+  if (!GROUP_REVIEW_MODE) card.setAttribute('aria-keyshortcuts', 'F C U');
   const head = node('div', undefined, 'event-card-head');
-  head.append(node('strong', id), node('span', REVIEW_LABELS[label], `badge ${label}`));
+  head.append(node('strong', id), node('span', GROUP_REVIEW_MODE ? 'Measured ridge' : REVIEW_LABELS[label], `badge ${label}`));
   if (shape.warning) {
     head.append(node('span', shape.warning === 'gap' ? 'Gap' : 'Non-monotonic', 'badge warning'));
   }
@@ -596,8 +2773,13 @@ function eventCard(value, event) {
   if (chart) card.append(chart);
   const media = mediaJob === value.job_id ? mediaIndex?.events?.[id] || null : null;
   const mediaVersion = mediaJob === value.job_id ? mediaIndex?.version : null;
-  const mediaUrl = path => `${artifactUrl(value.job_id, path)}${mediaVersion ? `?v=${encodeURIComponent(mediaVersion)}` : ''}`;
-  const imagePath = media?.image ? `discovery/${media.image}` : `discovery/${id}.png`;
+  const mediaUrl = path => {
+    const version = artifactVersion(value.job_id, path) ?? mediaVersion;
+    return `${artifactUrl(value.job_id, path)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+  };
+  const reviewedMatch = /^review-group-(\d+)$/.exec(id);
+  const imagePath = reviewedMatch ? `reviewed-events/group-${reviewedMatch[1]}.png`
+    : (media?.image ? `discovery/${media.image}` : `discovery/${id}.png`);
   if (hasArtifact(value.job_id, imagePath)) {
     const figure = node('figure', undefined, 'event-figure');
     const link = node('a');
@@ -649,8 +2831,32 @@ function eventCard(value, event) {
       box.append(band);
     }
     card.append(box);
+  } else if (!reviewedMatch) {
+    const box = node('div', undefined, 'event-audio');
+    box.append(node('span', 'Listening excerpts are generated on demand from the preserved recording.', 'help'));
+    const button = node('button', 'Generate audio excerpts', 'secondary');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      const previous = button.textContent;
+      button.disabled = true; button.textContent = 'Generating…';
+      try {
+        await api(`/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/audio`, {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+        });
+        mediaJob = null;
+        await refreshEvidence(value.job_id, renderedJob, true);
+      } catch (error) {
+        $('connection').textContent = `Could not generate audio for ${id}: ${error.message}`;
+        button.disabled = false; button.textContent = previous;
+      }
+    });
+    box.append(button);
+    card.append(box);
+  } else {
+    card.append(node('p', 'The reviewed event image and ridge CSV are saved in the job artifacts.', 'help'));
   }
-  const csvPath = media?.ridge_csv ? `discovery/${media.ridge_csv}` : `discovery/${id}.csv`;
+  const csvPath = reviewedMatch ? `reviewed-events/group-${reviewedMatch[1]}.csv`
+    : (media?.ridge_csv ? `discovery/${media.ridge_csv}` : `discovery/${id}.csv`);
   if (hasArtifact(value.job_id, csvPath)) {
     const line = node('p', undefined, 'event-link');
     const link = node('a', 'Measured ridge CSV');
@@ -674,7 +2880,7 @@ function eventCard(value, event) {
     for (const error of media.errors) list.append(node('li', error));
     details.append(list); card.append(details);
   }
-  card.append(reviewControl(event, value.job_id));
+  if (!GROUP_REVIEW_MODE) card.append(reviewControl(event, value.job_id));
   return card;
 }
 
@@ -682,31 +2888,71 @@ let eventsSignature = '';
 
 function renderEvents(value, force = false) {
   if (!value) return;
-  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${hideFalsePositives}|${hideFlaggedShapes}`;
+  const activeCard = focusedEventCard();
+  const activeEventId = activeCard?.dataset.eventId;
+  const signature = `${value.job_id}|${value.events?.length || 0}|${Object.keys(reviews.labels || {}).sort().map(id => `${id}:${reviews.labels[id].label}:${reviews.labels[id].note || ''}`).join(',')}|${Object.keys(groupReviews.groups || {}).sort().map(id => `${id}:${groupReviews.groups[id].real_curve}:${groupReviews.groups[id].target}`).join(',')}|${JSON.stringify(groupMerges.merges || [])}|${JSON.stringify(manualLines.lines || {})}|${artifactJob}|${artifactPaths.size}|${mediaJob}|${mediaIndex ? Object.keys(mediaIndex.events || {}).length : 0}|${mediaIndex ? Object.keys(mediaIndex.groups || {}).length : 0}|${mediaIndex?.version ?? ''}|${hideFalsePositives}|${hideFlaggedShapes}|${groupSort}`;
   if (!force && signature === eventsSignature) return;
   eventsSignature = signature;
   const container = $('events');
   container.replaceChildren();
-  if (!value.events?.length) return;
+  const wrapper = $('measured-evidence');
+  if (wrapper) wrapper.hidden = !value.events?.length;
+  if (!value.events?.length) {
+    const summary = $('measured-summary');
+    if (summary) summary.textContent = 'Measured curve evidence';
+    return;
+  }
   const groups = eventGroups(value);
+  const groupEntries = orderedGroups(groups, value.job_id);
   const all = value.events;
   if (groupsInitializedForJob !== value.job_id) {
     groupsInitializedForJob = value.job_id;
     collapsedGroups = all.length > 30 ? new Set(groups.keys()) : new Set();
   }
   const allCollapsed = [...groups.keys()].every(groupId => collapsedGroups.has(groupId));
-  const falseCount = all.filter(event => reviewLabel(event) === 'false_positive').length;
-  const confirmedCount = all.filter(event => reviewLabel(event) === 'confirmed').length;
   const flaggedCount = all.filter(event => ridgeShape(event).warning).length;
+  const groupCounts = {good: 0, bad: 0, unreviewed: 0, targets: 0};
+  for (const [groupId] of groups) {
+    const state = groupReviewFor(groupId, value);
+    groupCounts[state.real_curve] += 1;
+    if (state.target) groupCounts.targets += 1;
+  }
+  const summary = $('measured-summary');
+  if (summary) summary.textContent = `Measured curve evidence · ${groups.size} groups · ${all.length} ridges · ${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}`;
   const header = node('div', undefined, 'section-row event-section-head');
   const title = node('div');
-  title.append(node('h3', `${groups.size} acoustic proposal groups · ${all.length} ridge records`));
-  title.append(node('p', `${confirmedCount} confirmed · ${falseCount} false positive · ${all.length - confirmedCount - falseCount} unreviewed · ${flaggedCount} shape/gap warnings. Review labels do not change this job's result.`, 'help'));
+  title.append(node('h3', `${groups.size} groups · ${all.length} ridges · ${flaggedCount} shape flags`));
+  title.append(node('p', `${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}.`, 'help'));
   if (allCollapsed && all.length > 30) {
-    title.append(node('p', 'Large recording: groups start collapsed. Expand a group with its chevron, or use Expand all groups.', 'help'));
+    title.append(node('p', 'Large recording: groups start collapsed. Use Expand all groups.', 'help'));
   }
   header.append(title);
   const actions = node('div', undefined, 'event-actions');
+  const sortLabel = node('label', 'Group order ', 'inline-control');
+  const sortSelect = node('select', undefined, 'group-sort');
+  sortSelect.setAttribute('aria-label', 'Group order');
+  for (const [value, text] of Object.entries(GROUP_SORTS)) {
+    const option = node('option', text); option.value = value; sortSelect.append(option);
+  }
+  sortSelect.value = groupSort;
+  sortSelect.addEventListener('change', () => {
+    groupSort = sortSelect.value;
+    try { localStorage.setItem('dopplergeist-group-sort', groupSort); } catch (_) { /* optional */ }
+    renderEvents(renderedJob, true);
+    renderOverview(renderedJob, true);
+  });
+  sortLabel.append(sortSelect);
+  actions.append(sortLabel);
+  const exportLink = node('a', 'Download review summary', 'review-export-link');
+  exportLink.href = `/api/jobs/${value.job_id}/review-export`;
+  exportLink.download = '';
+  exportLink.title = 'Download event metadata, review labels, group evidence and media paths as JSON. Add ?format=csv for CSV.';
+  actions.append(exportLink);
+  const exportCsv = node('a', 'CSV', 'review-export-link');
+  exportCsv.href = `/api/jobs/${value.job_id}/review-export?format=csv`;
+  exportCsv.download = '';
+  exportCsv.setAttribute('aria-label', 'Download review summary as CSV');
+  actions.append(exportCsv);
   const filterLabel = node('label', undefined, 'inline-control');
   const filter = document.createElement('input');
   filter.type = 'checkbox'; filter.checked = hideFalsePositives;
@@ -714,8 +2960,9 @@ function renderEvents(value, force = false) {
     hideFalsePositives = filter.checked;
     try { localStorage.setItem('dopplergeist-hide-false', hideFalsePositives ? '1' : '0'); } catch (_) { /* optional */ }
     renderEvents(renderedJob, true);
+    renderOverview(renderedJob, true);
   });
-  filterLabel.append(filter, document.createTextNode(' Hide false positives'));
+  filterLabel.append(filter, document.createTextNode(' Hide bad groups'));
   actions.append(filterLabel);
   const flaggedLabel = node('label', undefined, 'inline-control');
   flaggedLabel.title = 'Gaps or non-monotonic direction are review flags, not proof of a false positive.';
@@ -736,17 +2983,17 @@ function renderEvents(value, force = false) {
     renderEvents(renderedJob, true);
   });
   actions.append(collapseButton);
-  if (falseCount) {
-    const button = node('button', `Re-analyze without ${falseCount} false positive${falseCount === 1 ? '' : 's'}`, 'secondary');
-    button.type = 'button';
-    button.addEventListener('click', () => startReanalysis(falseCount, button));
-    actions.append(button);
-  }
   header.append(actions); container.append(header);
   if (artifactJob === value.job_id && !hasArtifact(value.job_id, 'discovery/event-media.json')) {
-    container.append(node('p', 'This job has no per-curve media index; it was analyzed before images and audio excerpts were generated. The measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
+    const reviewedEvents = value.events.some(event => /^review-group-\d+$/.test(event.event_id));
+    container.append(node('p', reviewedEvents
+      ? 'Reviewed event images and ridge CSVs are saved under reviewed-events/.'
+      : 'This job has no per-curve media index; the measured ridge chart and data are still available. Re-run the analysis to add media.', 'help'));
   }
-  for (const [groupId, group] of groups) {
+  const renderedCards = new Map();
+  for (const [groupId, group] of groupEntries) {
+    const groupState = groupReviewFor(groupId, value);
+    if (hideFalsePositives && groupState.real_curve === 'bad') continue;
     const section = node('section', undefined, 'event-group');
     const groupHead = node('div', undefined, 'event-group-head');
     const groupTitle = node('div');
@@ -754,9 +3001,19 @@ function renderEvents(value, force = false) {
     const end = Math.max(...group.map(event => event.end_s));
     const low = Math.min(...group.map(event => event.band_hz[0]));
     const high = Math.max(...group.map(event => event.band_hz[1]));
-    groupTitle.append(node('h4', groupId));
+    const heading = node('div', undefined, 'group-heading');
+    const swatch = node('span', '', 'overview-group-swatch');
+    swatch.style.background = groupColor(groupId, value);
+    const headingText = node('h4', `${groupShortLabel(value, groupId)} · ${groupId}`);
+    headingText.title = groupId;
+    heading.append(swatch, headingText);
+    groupTitle.append(heading);
+    groupTitle.append(node('span', `${groupStateLabel(groupState.real_curve)}${groupState.target ? ' · target' : ''}`, `badge ${groupState.real_curve}`));
     const groupFlagged = group.filter(event => ridgeShape(event).warning).length;
     groupTitle.append(node('span', `${group.length} ridge${group.length === 1 ? '' : 's'} · ${formatEventSeconds(start)}–${formatEventSeconds(end)} s · ${Math.round(low)}–${Math.round(high)} Hz${groupFlagged ? ` · ${groupFlagged} flagged` : ''}`, 'help'));
+    for (const warning of groupEvidenceWarnings(groupQualityFor(groupId, value.job_id))) {
+      groupTitle.append(node('span', warning.label, 'badge warning'));
+    }
     const collapsed = collapsedGroups.has(groupId);
     const toggle = node('button', collapsed ? '▸' : '▾', 'group-toggle');
     toggle.type = 'button';
@@ -770,14 +3027,19 @@ function renderEvents(value, force = false) {
     });
     const groupMain = node('div', undefined, 'event-group-main');
     groupMain.append(toggle, groupTitle);
-    groupHead.append(groupMain);
-    if (group.length > 1) groupHead.append(groupReviewControl(group, value.job_id));
+    const tools = node('div', undefined, 'group-tools');
+    if (mediaJob === value.job_id && mediaIndex) {
+      tools.append(groupEvidenceDetails(groupId, value.job_id));
+    }
+    if (tools.children.length) groupHead.append(groupMain, tools);
+    else groupHead.append(groupMain);
     section.append(groupHead);
     if (!collapsed) {
-      const groupMedia = mediaJob === value.job_id ? mediaIndex?.groups?.[groupId] : null;
+      const groupMedia = groupMediaFor(groupId, value.job_id);
       const groupImagePath = groupMedia?.image ? `discovery/${groupMedia.image}` : null;
       if (groupImagePath && hasArtifact(value.job_id, groupImagePath)) {
-        const version = mediaJob === value.job_id ? mediaIndex?.version : null;
+        const version = artifactVersion(value.job_id, groupImagePath)
+          ?? (mediaJob === value.job_id ? mediaIndex?.version : null);
         const source = `${artifactUrl(value.job_id, groupImagePath)}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
         const figure = node('figure', undefined, 'group-figure');
         const link = node('a');
@@ -803,7 +3065,6 @@ function renderEvents(value, force = false) {
         }
       }
       const visible = group.filter(event => {
-        if (hideFalsePositives && reviewLabel(event) === 'false_positive') return false;
         if (hideFlaggedShapes && ridgeShape(event).warning) return false;
         return true;
       });
@@ -811,11 +3072,19 @@ function renderEvents(value, force = false) {
         section.append(node('p', 'All curves in this group are hidden by the current filters.', 'help'));
       } else {
         const grid = node('div', undefined, 'event-grid');
-        for (const event of visible) grid.append(eventCard(value, event));
+        for (const event of visible) {
+          const card = eventCard(value, event);
+          renderedCards.set(event.event_id, card);
+          grid.append(card);
+        }
         section.append(grid);
       }
     }
     container.append(section);
+  }
+  if (activeEventId) {
+    const card = renderedCards.get(activeEventId);
+    if (card) card.focus({preventScroll: true});
   }
 }
 
@@ -847,10 +3116,13 @@ async function readGuidance(value) {
       detail.append(list); card.append(detail); panel.append(card);
     }
     panel.hidden = false;
+    const wrapper = $('guidance-details');
+    if (wrapper) wrapper.hidden = false;
   } catch (_) {
     if (id !== activeJob || renderedJob !== value) return;
     $('guidance').replaceChildren(node('p', 'Next steps could not be read. The saved result and artifacts remain available.', 'help'));
     $('guidance').hidden = false;
+    $('guidance-details').hidden = false;
   }
 }
 async function poll(id) {
@@ -868,11 +3140,17 @@ async function poll(id) {
   } catch (error) {
     if (id !== activeJob) return;
     $('connection').textContent = `Could not read this job: ${error.message}. Start the service with the same jobs directory to reconnect.`;
+    if (!renderedJob || renderedJob.job_id !== id) {
+      setJobMode(false);
+      $('job').hidden = true;
+      $('empty').hidden = false;
+    }
     timer = setTimeout(() => poll(id), 5000);
   }
 }
 function selectJob(id) {
   activeJob = id;
+  setJobMode(true);
   resetEvidence();
   eventsSignature = '';
   history.replaceState(null, '', `/?job=${encodeURIComponent(id)}`);
@@ -938,6 +3216,62 @@ if (lightbox) {
     if (click.target === lightbox) lightbox.close();
   });
 }
+const focusDialog = $('group-focus');
+if (focusDialog) {
+  $('group-focus-close').addEventListener('click', () => focusDialog.close());
+  $('group-focus-prev').addEventListener('click', () => focusStep(-1));
+  $('group-focus-next').addEventListener('click', () => focusStep(1));
+  focusDialog.addEventListener('click', click => {
+    if (click.target === focusDialog) focusDialog.close();
+  });
+  focusDialog.addEventListener('close', () => {
+    focusGroupId = null; focusGeometry = null;
+    if (selectedGroup) drawOverview(renderedJob);
+  });
+  focusDialog.addEventListener('keydown', key => {
+    if (key.key === 'ArrowLeft' || key.key === 'k') {
+      key.preventDefault();
+      focusStep(-1);
+    } else if (key.key === 'ArrowRight' || key.key === 'j') {
+      key.preventDefault();
+      focusStep(1);
+    }
+  });
+  $('group-focus-curve').addEventListener('change', event => {
+    if (!focusGroupId) return;
+    saveGroupReview(focusGroupId, event.target.value,
+      event.target.value === 'good' ? $('group-focus-target').checked : false);
+  });
+  $('group-focus-target').addEventListener('change', event => {
+    if (!focusGroupId) return;
+    saveGroupReview(focusGroupId, 'good', event.target.checked);
+  });
+  $('group-focus-unmerge').addEventListener('click', () => {
+    if (focusGroupId) void unmergeGroup(focusGroupId);
+  });
+  $('manual-auto').addEventListener('click', autoManualLine);
+  $('manual-reset').addEventListener('click', event => resetManualLine(event.currentTarget));
+  $('manual-use').addEventListener('click', event => useManualLine(event.currentTarget));
+  for (const id of ['manual-f0', 'manual-speed', 'manual-slant', 'manual-cpa']) {
+    $(id).addEventListener('input', updateManualFromSlider);
+  }
+}
+$('new-analysis').addEventListener('click', leaveJob);
+$('overview-full-band').addEventListener('change', event => {
+  overviewFullBand = event.target.checked;
+  if (!renderedJob) return;
+  renderOverview(renderedJob, true);
+  if (selectedGroup) focusGroupInOverview(selectedGroup);
+});
+let overviewResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(overviewResizeTimer);
+  overviewResizeTimer = setTimeout(() => {
+    if (!renderedJob) return;
+    renderOverview(renderedJob, true);
+    if (selectedGroup) focusGroupInOverview(selectedGroup);
+  }, 150);
+});
 renderRecent();
 const savedJob = new URLSearchParams(location.search).get('job');
 if (savedJob && /^[0-9a-f]{32}$/.test(savedJob)) selectJob(savedJob);
@@ -1014,7 +3348,7 @@ function initMap() {
       setBounds(profile.bounds_wsen, true);
     }
   }
-  areaControl = {refreshCountry};
+  areaControl = {refreshCountry, invalidateSize: () => map?.invalidateSize()};
   $('country').addEventListener('change', () => refreshCountry(true));
   BOUND_INPUTS.forEach(id => {
     $(id).addEventListener('input', () => {

@@ -7,7 +7,7 @@ import pytest
 import soundfile as sf
 
 from dopplergeist import discovery
-from dopplergeist.discovery import DiscoverySettings, _event_clip_bounds, _write_event_media
+from dopplergeist.discovery import DiscoverySettings, _event_clip_bounds, _ridge_display_fit, _write_event_media
 
 
 def recording(tmp_path, duration_s=3.0, sample_rate_hz=24000):
@@ -141,3 +141,14 @@ def test_event_plot_uses_the_detector_window_for_high_band_ridges(tmp_path):
     assert plot["gap_s"] == 0.5
     assert plot["columns"] >= 100
     assert plot["end_s"] - plot["start_s"] < 30
+
+
+def test_ridge_display_fit_is_a_bounded_smooth_approximation():
+    times = np.linspace(0.0, 20.0, 12)
+    frequencies = 500.0 - 5.0 * times + 0.1 * times ** 2
+    fit = _ridge_display_fit(np.column_stack([times, frequencies]))
+    assert fit is not None
+    grid, approximation, degree = fit
+    assert len(grid) == 240 and degree <= 3
+    assert grid[0] == pytest.approx(0.0) and grid[-1] == pytest.approx(20.0)
+    assert np.max(np.abs(approximation - (500.0 - 5.0 * grid + 0.1 * grid ** 2))) < 1e-6

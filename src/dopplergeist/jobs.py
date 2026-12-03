@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,9 @@ import uuid
 
 from .contracts import validate_request, validate_result
 from .event_reviews import false_positive_ids
+from .group_merges import expand_group_id, read_group_merges
+from .group_reviews import read_group_reviews, write_group_reviews
+from .manual_lines import read_manual_lines
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -169,9 +173,14 @@ class JobManager:
 
     def submit(self, metadata, source, size, *, suffix=".mp3"):
         """Copy exactly size bytes from a binary stream before launching analysis."""
+        request = validate_request(dict(metadata, audio_path="pending"))
+        request.pop("audio_path", None)
+        return self._enqueue(request, source, size, suffix=suffix)
+
+    def _enqueue(self, request, source, size, *, suffix=".mp3", prepare=None):
+        """Persist one validated request, optionally preparing copied evidence first."""
         if size <= 0 or size > self.max_upload_bytes:
             raise ValueError(f"Audio size must be 1..{self.max_upload_bytes} bytes")
-        request = validate_request(dict(metadata, audio_path="pending"))
         with self._mutex:
             if self._closed:
                 raise ValueError("Service is shutting down")
@@ -204,6 +213,13 @@ class JobManager:
                 write_json(directory / "request.json", request)
                 write_json(directory / "operator.json", self.config)
                 write_json(directory / "input.json", {"sha256": digest.hexdigest(), "bytes": size, "path": audio.name})
+                if prepare is not None:
+                    try:
+                        prepare(directory)
+                    except Exception as exc:
+                        result(directory, "failed", reason_code="invalid_configuration",
+                               message=f"Could not prepare reviewed groups: {exc}")
+                        raise
                 queued = result(directory, "queued", stage="queued", progress=0)
                 thread = threading.Thread(target=self._run, args=(directory,), daemon=True)
                 self._threads[job_id] = thread
@@ -361,6 +377,169 @@ class JobManager:
             raise ValueError("The preserved original upload is unavailable")
         with input_path.open("rb") as source:
             return self.submit(request, source, input_path.stat().st_size, suffix=input_path.suffix)
+
+    def reanalyze_groups(self, job_id):
+        """Re-measure reviewed good groups and search them in a new job.
+
+        Merged groups expand to all their member events and produce exactly one
+        reviewed group. A persisted manual line replaces audio measurement for
+        that group. The source job is only read.
+        """
+        directory = self.directory(job_id)
+        current = self.get(job_id)
+        events = current.get("events", [])
+        if not events:
+            raise ValueError("This job has no curve groups to analyze")
+        reviews = read_group_reviews(directory, events)
+        merges = read_group_merges(directory)["merges"]
+        manual_lines = read_manual_lines(directory)["lines"]
+        groups = {}
+        for event in events:
+            group_id = event.get("harmonic_group_id") or event["event_id"]
+            groups.setdefault(group_id, []).append(event)
+        member_to_merged = {member: entry["merged_id"]
+                            for entry in merges for member in entry["member_ids"]}
+        logical = {group_id: group for group_id, group in groups.items()
+                   if group_id not in member_to_merged}
+        merged_ids = set()
+        for entry in merges:
+            members = [groups[group_id] for group_id in entry["member_ids"] if group_id in groups]
+            if not members:
+                continue
+            merged_id = entry["merged_id"]
+            logical[merged_id] = [event for group in members for event in group]
+            merged_ids.add(merged_id)
+        good = sorted(group_id for group_id in logical
+                      if reviews["groups"].get(group_id, {}).get("real_curve") == "good")
+        if not good:
+            raise ValueError("Mark at least one curve group good first")
+        duration = (current.get("recording") or {}).get("duration_s")
+        if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+                or not math.isfinite(duration) or duration <= 0):
+            try:
+                duration = json.loads((directory / "intake" / "recording.json").read_text())["duration_s"]
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Saved recording duration is unreadable: {exc}") from exc
+        try:
+            saved_request = json.loads((directory / "request.json").read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Saved job input is unreadable: {exc}") from exc
+        # A reviewed event already carries the source group's measurement
+        # margin. Adding another 30 s on a reanalysis of a reanalysis compounds
+        # the window, includes unrelated flyovers and changes the ridge chosen
+        # by audio.measure. Add the margin only when starting from raw groups.
+        review_source = bool(saved_request.get("review_source_job_id"))
+        time_margin = 0.0 if review_source else 30.0
+        band_margin = 0.0 if review_source else 0.10
+        reviewed = []
+        for group_id in good:
+            members = logical.get(group_id, [])
+            if not members:
+                continue
+            member_group_ids = expand_group_id(group_id, merges)
+            merged = group_id in merged_ids
+            start = max(0.0, min(event["start_s"] for event in members) - time_margin)
+            end = min(float(duration), max(event["end_s"] for event in members) + time_margin)
+            if end <= start:
+                continue
+            def quality_score(event):
+                value = event.get("quality", {}).get("sequence_score", 0.0)
+                return float(value) if isinstance(value, (int, float)) else 0.0
+            def duration_s(event):
+                return float(event["end_s"]) - float(event["start_s"])
+            anchor = max(members, key=lambda event: (quality_score(event), duration_s(event)))
+            anchor_score = max(1.0, quality_score(anchor))
+            anchor_low, anchor_high = (float(value) for value in anchor["band_hz"])
+            anchor_span = max(1.0, anchor_high - anchor_low)
+            cluster = []
+            for event in members:
+                low, high = (float(value) for value in event["band_hz"])
+                midpoint = 0.5 * (low + high)
+                if (quality_score(event) >= 0.30 * anchor_score
+                        and low <= anchor_high * 1.25
+                        and high >= anchor_low * 0.80
+                        and (high - low) <= anchor_span * 2.5
+                        and anchor_low * 0.70 <= midpoint <= anchor_high * 1.30):
+                    cluster.append((low, high))
+            if not cluster:
+                cluster = [(anchor_low, anchor_high)]
+            band_low = min(low for low, _ in cluster)
+            band_high = max(high for _, high in cluster)
+            logical_band = [
+                max(20.0, min(float(event["band_hz"][0]) for event in members)),
+                min(8000.0, max(float(event["band_hz"][1]) for event in members)),
+            ]
+            entry = {
+                "group_id": group_id,
+                "start_s": start,
+                "end_s": end,
+                # A raw group gets one 10% measurement margin. A reviewed event
+                # already carries it; padding again changed the ridge selected
+                # by audio.measure and degraded the real joint fit.
+                "band_hz": [max(20.0, band_low * (1.0 - band_margin)),
+                            min(8000.0, band_high * (1.0 + band_margin))],
+                "target": bool(reviews["groups"][group_id].get("target")),
+                "source_event_ids": [event["event_id"] for event in members],
+                "max_slope_hz_s": 15.0,
+                "max_up_slope_hz_s": 0.5,
+            }
+            if merged:
+                # The measurement band follows the dominant fundamental cluster;
+                # the union band is reported separately so unrelated members are
+                # not silently hidden.
+                entry["merged"] = True
+                entry["member_group_ids"] = member_group_ids
+                entry["merged_band_hz"] = logical_band
+            manual = manual_lines.get(group_id)
+            if manual:
+                # The manual line was validated against the logical group's band,
+                # which can be wider than the dominant cluster. Use that band for
+                # the synthetic ridge as well, so a valid user line is not
+                # filtered away by a narrower automatic measurement band.
+                entry["band_hz"] = list(logical_band)
+                entry["manual_line"] = {name: manual[name] for name in
+                                        ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")}
+            reviewed.append(entry)
+        if not reviewed:
+            raise ValueError("None of the good groups has usable event measurements")
+        try:
+            request = dict(saved_request)
+            input_info = read_json(directory / "input.json")
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Saved job input is unreadable: {exc}") from exc
+        request.pop("audio_path", None)
+        request.pop("excluded_event_ids", None)
+        request["reviewed_groups"] = reviewed
+        request["review_source_job_id"] = job_id
+        request = validate_request(dict(request, audio_path="pending"))
+        request.pop("audio_path", None)
+        input_path = directory / Path(str(input_info.get("path", ""))).name
+        if not input_path.is_file():
+            raise ValueError("The preserved original upload is unavailable")
+
+        def prepare(new_directory):
+            new_directory = Path(new_directory)
+            for name in ("recording.json", "intake.json"):
+                source = directory / "intake" / name
+                if source.is_file():
+                    target = new_directory / "intake" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+            for name in ("overview.png", "overview.json"):
+                source = directory / "discovery" / name
+                if source.is_file():
+                    target = new_directory / "discovery" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+            for name in ("group-merges.json", "manual-lines.json"):
+                source = directory / name
+                if source.is_file():
+                    shutil.copyfile(source, new_directory / name)
+            write_group_reviews(new_directory, reviews["groups"])
+
+        with input_path.open("rb") as source:
+            return self._enqueue(request, source, input_path.stat().st_size,
+                                 suffix=input_path.suffix, prepare=prepare)
 
     def wait(self, job_id):
         thread = self._threads.get(job_id)

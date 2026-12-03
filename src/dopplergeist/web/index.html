@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DOPPLERGEIST · Aircraft sound locator</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/leaflet.css"><script src="/leaflet.js" defer></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DOPPLERGEIST · Aircraft sound locator</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/leaflet.css"><script src="/leaflet.js" defer></script><script src="/app.js" defer></script></head>
 <body>
-<header><a href="/" class="brand">DOPPLER<span>GEIST</span></a><span class="tag">Aircraft sound → location evidence</span></header>
+<header><a href="/" class="brand">DOPPLER<span>GEIST</span></a><span class="tag">Aircraft sound → location evidence</span><button id="new-analysis" class="secondary header-button" type="button" hidden>+ New analysis</button></header>
 <main>
 <section class="intro"><p class="eyebrow">ACOUSTIC GEOLOCATION</p><h1>Find the flights.<br>Test the location.</h1><p>Upload a recording to discover moving-tone acoustic proposals (possible Doppler curves), search historical flight tracks, and inspect the evidence. Each proposal carries a spectrogram crop and audio excerpts; you can mark false positives and start a separate user-assisted re-analysis without changing the original result. When the evidence cannot support a location, the result is inconclusive.</p><p class="scope">Search coverage: <strong id="supported-areas">contiguous United States (CONUS)</strong>, including smaller selected areas. Location goal: 100–500 m or better preferred; up to 1,000 m acceptable. Localization accuracy remains under evaluation.</p></section>
 <div class="layout">
-<section class="panel" aria-labelledby="upload-heading"><h2 id="upload-heading">New analysis</h2><form id="upload-form">
+<section class="panel upload" aria-labelledby="upload-heading"><h2 id="upload-heading">New analysis</h2><form id="upload-form">
 <p id="data-setup" class="notice" hidden></p>
 <label class="drop" for="audio"><span class="upload-symbol" aria-hidden="true">↑</span><strong>Choose an audio recording</strong><span id="file-label">Supported formats: MP3, WAV, FLAC, M4A, and OGG. Your original file is preserved with the job.</span><input id="audio" name="audio" type="file" accept=".mp3,audio/mpeg,.wav,.flac,.m4a,.ogg" required></label>
 <fieldset><legend>When did the recording start?</legend><p class="help">Enter UTC, including the date. A window is allowed. File creation and upload times do not establish recording time. Leave blank if unknown; analysis will request this evidence before searching.</p><label for="start">Earliest start (UTC)</label><input id="start" type="datetime-local" step="1"><label for="end">Latest start (UTC)</label><input id="end" type="datetime-local" step="1"><label for="time-source">How is this time known? <span class="muted">Optional</span></label><input id="time-source" type="text" maxlength="500" placeholder="For example, recorder clock synchronized before recording"></fieldset>
@@ -30,8 +30,61 @@
 </fieldset>
 <p id="limits" class="help"></p><button id="submit" type="submit">Upload &amp; analyze <span aria-hidden="true">→</span></button><p id="upload-error" role="alert"></p>
 </form></section>
-<section class="panel results" aria-labelledby="results-heading"><div class="section-row"><h2 id="results-heading">Analysis</h2><button id="cancel" class="secondary" hidden>Stop job</button><button id="resume" class="secondary" hidden>Resume job</button></div><div id="empty"><div class="wave" aria-hidden="true">∿∿∿</div><h3>Your evidence will appear here</h3><p>Detected curves, location hypotheses, uncertainty, and downloadable artifacts stay attached to each job.</p></div><div id="job" hidden><p id="job-id" class="mono"></p><div class="section-row"><strong id="status" role="status" aria-live="polite"></strong><span id="stage" class="muted"></span></div><progress id="progress" max="1" value="0" aria-label="Analysis progress"></progress><p id="message"></p><p id="required" class="notice" hidden></p><div id="coverage"></div><section id="guidance" aria-label="Evidence-based next steps" hidden></section><div id="candidates"></div><p id="review-assist" class="notice review-assist" hidden></p><div id="events"></div><div id="diagnostics"></div><details id="downloads"><summary>Download run artifacts</summary><ul id="artifacts"></ul></details><p id="connection" role="alert"></p></div></section>
+<section class="panel results" aria-labelledby="results-heading"><div class="section-row results-head"><h2 id="results-heading">Analysis</h2><div class="section-actions"><button id="cancel" class="secondary" hidden>Stop job</button><button id="resume" class="secondary" hidden>Resume job</button></div></div><div id="empty"><div class="wave" aria-hidden="true">∿∿∿</div><h3>Your evidence will appear here</h3><p>Detected curves, location hypotheses, uncertainty, and downloadable artifacts stay attached to each job.</p></div><div id="job" hidden>
+<div class="job-status-line"><strong id="status" role="status" aria-live="polite"></strong><span id="stage" class="muted"></span><span id="job-id" class="mono"></span></div>
+<progress id="progress" max="1" value="0" aria-label="Analysis progress"></progress>
+<p id="message" class="message"></p>
+<p id="required" class="notice" hidden></p>
+<p id="review-assist" class="notice review-assist" hidden></p>
+<div id="candidates"></div>
+<section id="overview" hidden aria-labelledby="overview-heading">
+<div class="section-row overview-head"><div class="overview-title"><h3 id="overview-heading">Full-recording spectrogram</h3><span id="overview-status" class="help"></span></div><label class="inline-control overview-band-toggle" for="overview-full-band"><input id="overview-full-band" type="checkbox"> <span id="overview-band-label">Full 40–8000 Hz</span></label></div>
+<div class="overview-frame">
+<div id="overview-y-axis" class="overview-y-axis" aria-hidden="true"></div>
+<div id="overview-scroll" class="overview-scroll">
+<div id="overview-canvas" class="overview-canvas">
+<div id="overview-image-wrap" class="overview-image-wrap"><div id="overview-image-stack" class="overview-image-stack"><img id="overview-image" alt="Full-recording spectrogram with detected Doppler curves"><svg id="overview-svg" preserveAspectRatio="none" aria-label="Detected Doppler curve groups"></svg></div></div>
+<div id="overview-x-axis" class="overview-x-axis" aria-hidden="true"></div>
+</div>
+</div>
+</div>
+<p class="help overview-help">Click a group row or press <strong>j</strong>/<strong>k</strong> to focus it. Group colors identify curve groups; bad groups are dimmed, the selected group is white, and ★ marks targets.</p>
+</section>
+<div id="group-review"></div>
+<div id="coverage"></div>
+<details id="guidance-details" hidden><summary>Suggested next steps</summary><section id="guidance" aria-label="Evidence-based next steps"></section></details>
+<div id="source-review" hidden></div>
+<p id="keyboard-help" class="help keyboard-help" hidden>Keyboard: <strong>j</strong>/<strong>k</strong> previous/next group · <strong>g</strong> good · <strong>b</strong> bad · <strong>t</strong> toggle target.</p>
+<details id="measured-evidence" class="measured-evidence" hidden><summary id="measured-summary">Measured curve evidence</summary><div id="events"></div></details>
+<details id="diagnostics-details" class="diagnostics-details"><summary>Diagnostic images</summary><div id="diagnostics"></div></details>
+<details id="downloads"><summary>Download run artifacts</summary><ul id="artifacts"></ul></details>
+</div><p id="connection" role="alert"></p></section>
 </div>
 <section id="recent-panel" class="recent" hidden><h2>Recent jobs on this browser</h2><ul id="recent"></ul></section>
 <footer>Scores rank hypotheses; they are not probabilities. An inconclusive result can include alternatives without supporting a precise location.</footer>
-</main><dialog id="lightbox" class="lightbox" aria-label="Full-resolution evidence image"><button id="lightbox-close" type="button" aria-label="Close full-resolution image">×</button><img id="lightbox-image" alt=""></dialog></body></html>
+</main><dialog id="lightbox" class="lightbox" aria-label="Full-resolution evidence image"><button id="lightbox-close" type="button" aria-label="Close full-resolution image">×</button><img id="lightbox-image" alt=""></dialog>
+<dialog id="group-focus" class="group-focus" aria-labelledby="group-focus-title">
+<div class="group-focus-head">
+<div class="group-focus-heading"><h3 id="group-focus-title">Group</h3><span id="group-focus-state" class="badge">Unreviewed</span><span id="group-focus-position" class="help"></span></div>
+<div class="group-focus-nav"><button id="group-focus-prev" class="secondary" type="button" title="Previous group" aria-label="Previous group">←</button><button id="group-focus-next" class="secondary" type="button" title="Next group" aria-label="Next group">→</button><button id="group-focus-close" class="secondary group-focus-close" type="button" aria-label="Close group focus">×</button></div>
+</div>
+<p id="group-focus-meta" class="help group-focus-meta"></p>
+<div id="group-focus-flags" class="group-flags group-focus-flags"></div>
+<div class="group-focus-frame"><div id="group-focus-y-axis" class="overview-y-axis group-focus-y-axis" aria-hidden="true"></div><div id="group-focus-scroll" class="group-focus-scroll"><div id="group-focus-canvas" class="group-focus-canvas"><div id="group-focus-image-wrap" class="overview-image-wrap group-focus-image-wrap"><div id="group-focus-image-stack" class="overview-image-stack"><img id="group-focus-image" alt="Zoomed spectrogram for the selected curve group"></div><svg id="group-focus-svg" preserveAspectRatio="none" aria-label="Zoomed measured curves and manual Doppler line"></svg></div><div id="group-focus-x-axis" class="overview-x-axis" aria-hidden="true"></div></div></div></div>
+<div class="group-focus-controls"><label class="inline-control" for="group-focus-curve">Real curve</label><select id="group-focus-curve" aria-label="Real curve label for this group"><option value="good">Good</option><option value="bad">Bad</option><option value="unreviewed">Unreviewed</option></select><label class="inline-control" for="group-focus-target"><input id="group-focus-target" type="checkbox"> Target</label><span id="group-focus-merge-info" class="help"></span><button id="group-focus-unmerge" class="secondary" type="button" hidden>Unmerge</button></div>
+<section class="manual-line" aria-labelledby="manual-line-heading">
+<div class="manual-line-head"><h4 id="manual-line-heading">Manual Doppler line</h4><span class="badge warning">user-assisted</span><span id="manual-line-status" class="help" role="status" aria-live="polite"></span></div>
+<p class="help">Straight-pass model. The curve is monotonic; reanalysis uses these parameters instead of measuring the recording. Sliders stay inside this group's time and band.</p>
+<div class="manual-grid">
+<label for="manual-f0">f0 <output id="manual-f0-value"></output><input id="manual-f0" type="range" step="0.5"></label>
+<label for="manual-speed">Speed <output id="manual-speed-value"></output><input id="manual-speed" type="range" step="1"></label>
+<label for="manual-slant">Slant range <output id="manual-slant-value"></output><input id="manual-slant" type="range" step="10"></label>
+<label for="manual-cpa">CPA receive time <output id="manual-cpa-value"></output><input id="manual-cpa" type="range" step="0.5"></label>
+</div>
+<div class="manual-actions"><button id="manual-auto" class="secondary" type="button">Auto from measurement</button><button id="manual-reset" class="secondary" type="button">Reset</button><button id="manual-use" type="button">Use this line</button></div>
+</section>
+<section class="group-audio" aria-labelledby="group-audio-heading">
+<div class="group-audio-head"><h4 id="group-audio-heading">Group audio</h4><span id="group-audio-meta" class="help"></span></div>
+<div id="group-audio"></div>
+</section>
+</dialog></body></html>
