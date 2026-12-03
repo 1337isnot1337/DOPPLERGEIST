@@ -151,6 +151,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
                                          or spectral_options.keys() - spectral_keys):
         return finish("failed", "invalid_configuration", "Spectral comparison accepts only work limits and spectral grid settings.")
     reviewed_groups = request.get("reviewed_groups")
+    review_failures = []
     if reviewed_groups:
         metadata_path = output / "intake" / "recording.json"
         if metadata_path.is_file():
@@ -170,9 +171,8 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
                 return finish("failed", exc.code, str(exc))
         state["recording"] = recording.metadata
         progress("review", 0.20, message="Measuring reviewed curve groups.")
-        events, failures = _measure_reviewed_groups(request, output, reviewed_groups, progress)
-        if failures:
-            state["coverage"]["limitations"].extend(failures)
+        events, review_failures = _measure_reviewed_groups(request, output, reviewed_groups, progress)
+        state["coverage"]["limitations"].extend(review_failures)
         if not events:
             return finish("inconclusive", "reviewed_groups_unmeasurable",
                           "None of the reviewed curve groups produced a supported Doppler measurement.")
@@ -303,7 +303,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     except DataUnavailable as exc:
         state["coverage"]["limitations"].append(str(exc))
         return finish("failed", "data_unavailable", str(exc))
-    state["coverage"] = _coverage(request, search, config)
+    state["coverage"] = _coverage(request, search, config, review_failures=review_failures)
     provenance["search_run_hash"] = search.get("run_hash")
     progress("refinement", 0.85, message="Preparing finalist refinements.", **state)
 
@@ -411,7 +411,7 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
             step = 0.5
             span = end - start
             if span <= 0:
-                failures.append(f"Reviewed group {index} has no usable time span.")
+                failures.append(f"Reviewed group {group['group_id']} has no usable time span.")
                 continue
             if span < 1.5:
                 step = span / 4.0
@@ -435,11 +435,11 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
                     ridge.append(last)
             if len(ridge) < 3:
                 failures.append(
-                    f"Reviewed group {index} manual line stays outside the group band "
+                    f"Reviewed group {group['group_id']} manual line stays outside the group band "
                     f"({low:g}..{high:g} Hz) over the group time.")
                 continue
             if any(after["time_s"] <= before["time_s"] for before, after in zip(ridge, ridge[1:])):
-                failures.append(f"Reviewed group {index} manual line is not monotonic in time.")
+                failures.append(f"Reviewed group {group['group_id']} manual line is not monotonic in time.")
                 continue
             quality = {
                 "f0_hz": float(manual["f0_hz"]),
@@ -504,7 +504,7 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
                 request["audio_path"], settings,
                 output / "reviewed-events" / f"group-{index}")
         except Exception as exc:
-            failures.append(f"Reviewed group {index} could not be measured: {type(exc).__name__}: {exc}")
+            failures.append(f"Reviewed group {group['group_id']} could not be measured: {type(exc).__name__}: {exc}")
             continue
         valid = np.isfinite(frequency)
         ridge = [{"time_s": float(time_s), "frequency_hz": float(frequency_hz),
@@ -519,7 +519,7 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
                 ridge.append(last)
         if len(ridge) < 3 or not fit.get("detected"):
             failures.append(
-                f"Reviewed group {index} did not produce a supported Doppler curve "
+                f"Reviewed group {group['group_id']} did not produce a supported Doppler curve "
                 f"(detected={str(bool(fit.get('detected'))).lower()}).")
             continue
         quality = {}
@@ -817,13 +817,16 @@ def _bounded_model_assessment(search, support):
     return upper is None
 
 
-def _coverage(request, search, config):
+def _coverage(request, search, config, *, review_failures=()):
     limitations = ["Historical receiver archives may omit aircraft or trajectory samples."]
     if search.get("aircraft_scope") == "confirmed_nonjet":
         limitations.append("Only aircraft classified as piston or turbine were searched; jets and unknown types were excluded.")
     search_complete = (search.get("tiles_total", 0) > 0 and search.get("tiles_completed") == search.get("tiles_total")
                        and not search.get("tile_failures") and not search.get("refinement_failure")
                        and search.get("all_event_groups_considered") is not False)
+    if review_failures:
+        search_complete = False
+        limitations.extend(review_failures)
     if search.get("aircraft_classification_incomplete"):
         search_complete = False
         limitations.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")

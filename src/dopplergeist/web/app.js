@@ -15,7 +15,7 @@ let selectedGroup = null, overviewJob = null, overviewMeta = null;
 const GROUP_REVIEW_MODE = true;
 let groupSort = 'time', sourceReview = null, keyboardHelpVisible = false;
 let groupFilter = 'all', overviewFullBand = false;
-let searchMap = null, candidateSignature = '';
+let hypothesisMap = null, candidateSignature = '';
 try { hideFalsePositives = localStorage.getItem('dopplergeist-hide-false') === '1'; } catch (_) { /* optional */ }
 try { hideFlaggedShapes = localStorage.getItem('dopplergeist-hide-flagged') === '1'; } catch (_) { /* optional */ }
 try {
@@ -50,7 +50,7 @@ function resetEvidence() {
   groupFilter = 'all';
   evidenceKey = '';
   candidateSignature = '';
-  if (searchMap) { searchMap.remove(); searchMap = null; }
+  if (hypothesisMap) { hypothesisMap.remove(); hypothesisMap = null; }
   collapsedGroups = new Set(); groupsInitializedForJob = null; sourceReview = null;
 }
 function hasArtifact(id, path) {
@@ -359,9 +359,9 @@ function hypothesisPopup(candidate, rank) {
 }
 
 function renderHypothesisMap(container, candidates) {
-  if (searchMap) {
-    searchMap.remove();
-    searchMap = null;
+  if (hypothesisMap) {
+    hypothesisMap.remove();
+    hypothesisMap = null;
   }
   const points = candidates
     .filter(candidate => Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon))
@@ -372,7 +372,7 @@ function renderHypothesisMap(container, candidates) {
     return;
   }
   const map = L.map(container, {scrollWheelZoom: false, worldCopyJump: true});
-  searchMap = map;
+  hypothesisMap = map;
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -457,9 +457,7 @@ function leaveJob() {
   $('empty').hidden = false;
   $('group-review').replaceChildren();
   $('overview').hidden = true;
-  if (searchMap) { searchMap.remove(); searchMap = null; }
   $('candidates').replaceChildren();
-  candidateSignature = '';
   $('coverage').replaceChildren();
   $('review-assist').hidden = true;
   $('guidance-details').hidden = true;
@@ -468,7 +466,7 @@ function leaveJob() {
   $('source-review').replaceChildren();
   history.replaceState(null, '', '/');
   window.scrollTo({top: 0});
-  if (searchMap) setTimeout(() => searchMap.invalidateSize(), 0);
+  requestAnimationFrame(() => areaControl?.invalidateSize());
 }
 
 function render(value) {
@@ -503,7 +501,7 @@ function render(value) {
   const signature = `${value.status}|${JSON.stringify(value.candidates || [])}`;
   if (signature !== candidateSignature) {
     candidateSignature = signature;
-    if (searchMap) { searchMap.remove(); searchMap = null; }
+    if (hypothesisMap) { hypothesisMap.remove(); hypothesisMap = null; }
     $('candidates').replaceChildren();
     if (value.candidates?.length) {
       $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
@@ -3350,7 +3348,7 @@ function initMap() {
       setBounds(profile.bounds_wsen, true);
     }
   }
-  areaControl = {refreshCountry};
+  areaControl = {refreshCountry, invalidateSize: () => map?.invalidateSize()};
   $('country').addEventListener('change', () => refreshCountry(true));
   BOUND_INPUTS.forEach(id => {
     $(id).addEventListener('input', () => {
@@ -3367,7 +3365,6 @@ function initMap() {
     return;
   }
   map = L.map('map', {maxBoundsViscosity: 1});
-  searchMap = map;
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18, noWrap: true,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
