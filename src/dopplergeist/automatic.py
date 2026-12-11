@@ -117,6 +117,10 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         for path in sorted((output / "discovery").glob("*.png")):
             if path.name != "discovery.png":
                 artifacts[path.stem] = path.relative_to(output).as_posix()
+        if (output / "discovery" / "overview.json").is_file():
+            artifacts["overview_metadata"] = "discovery/overview.json"
+        for path in sorted((output / "reviewed-events").glob("*.png")):
+            artifacts[f"reviewed_{path.stem}"] = path.relative_to(output).as_posix()
         value = dict(state, status=status, stage="complete", progress=1, artifacts=artifacts, **fields)
         if reason_code:
             value.update(reason_code=reason_code, message=message)
@@ -146,7 +150,36 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     if spectral_options is not None and (not isinstance(spectral_options, dict)
                                          or spectral_options.keys() - spectral_keys):
         return finish("failed", "invalid_configuration", "Spectral comparison accepts only work limits and spectral grid settings.")
-    if not resume:
+    reviewed_groups = request.get("reviewed_groups")
+    review_failures = []
+    if reviewed_groups:
+        metadata_path = output / "intake" / "recording.json"
+        if metadata_path.is_file():
+            from .contracts import validate_recording
+            from types import SimpleNamespace
+            metadata = validate_recording(json.loads(metadata_path.read_text()))
+            recording = SimpleNamespace(
+                metadata=metadata,
+                time_status="ready" if metadata.get("time_window") else "needs_input",
+            )
+        else:
+            progress("intake", 0.05, message="Decoding audio for reviewed groups.")
+            try:
+                recording = intake_recording(request["audio_path"], output / "intake",
+                                             time_window=request.get("time_window"))
+            except AudioIntakeError as exc:
+                return finish("failed", exc.code, str(exc))
+        state["recording"] = recording.metadata
+        progress("review", 0.20, message="Measuring reviewed curve groups.")
+        events, review_failures = _measure_reviewed_groups(request, output, reviewed_groups, progress)
+        state["coverage"]["limitations"].extend(review_failures)
+        if not events:
+            return finish("inconclusive", "reviewed_groups_unmeasurable",
+                          "None of the reviewed curve groups produced a supported Doppler measurement.")
+        state["group_review"] = _group_review_record(request, reviewed_groups, events)
+        provenance["event_selection"] = "reviewed_curve_groups"
+        provenance["reviewed_groups"] = [group["group_id"] for group in reviewed_groups]
+    if not resume and not reviewed_groups:
         progress("intake", 0.05, message="Decoding audio.")
         def report_intake_progress(**details):
             fraction, message = _decode_progress(0.05, 0.14, "Decoding audio", **details)
@@ -169,19 +202,32 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
 
         events = [validate_event(event) for event in discover_events(
             recording, output_dir=output / "discovery", settings=discovery_settings,
-            plot_event_details=True, event_audio=True,
+            plot_event_details=True, event_audio=False,
             progress_callback=_throttled(report_discovery_progress))]
+        high_metadata_path = output / "discovery" / "intake_high" / "recording.json"
+        high_samples_path = output / "discovery" / "intake_high" / "recording.f32"
+        if high_metadata_path.is_file() and high_samples_path.is_file():
+            progress("discovery", 0.33, message="Rendering full-recording spectrogram.")
+            try:
+                from .overview import write_overview
+                high_metadata = json.loads(high_metadata_path.read_text())
+                write_overview(high_samples_path, high_metadata["sample_rate_hz"],
+                               high_metadata["duration_s"], output / "discovery")
+            except Exception as exc:
+                provenance["overview_error"] = f"{type(exc).__name__}: {exc}"
     state["recording"] = recording.metadata
     provenance["discovered_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["discovered_ridges"] = len(events)
-    if excluded_event_ids:
+    if excluded_event_ids and not reviewed_groups:
         known = {event["event_id"] for event in events}
         missing = sorted(set(excluded_event_ids) - known)
         if missing:
             return finish("failed", "invalid_configuration",
                           f"Excluded event IDs were not discovered: {', '.join(missing)}")
         events = [event for event in events if event["event_id"] not in set(excluded_event_ids)]
-    if not resume:
+    events, duplicate_event_ids = _deduplicate_events(events)
+    provenance["duplicate_event_ids"] = duplicate_event_ids
+    if not resume and not reviewed_groups:
         _save_audio_checkpoint(output, request, config)
     provenance["searched_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["searched_ridges"] = len(events)
@@ -257,7 +303,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     except DataUnavailable as exc:
         state["coverage"]["limitations"].append(str(exc))
         return finish("failed", "data_unavailable", str(exc))
-    state["coverage"] = _coverage(request, search, config)
+    state["coverage"] = _coverage(request, search, config, review_failures=review_failures)
     provenance["search_run_hash"] = search.get("run_hash")
     progress("refinement", 0.85, message="Preparing finalist refinements.", **state)
 
@@ -310,6 +356,234 @@ def _clock(seconds):
     seconds = max(0, int(seconds))
     hours, rest = divmod(seconds, 3600)
     return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def _deduplicate_events(events):
+    """Drop exact duplicate ridge records within one harmonic group.
+
+    Overlapping discovery windows can emit the same measured ridge more than
+    once. Keeping both inflates the event count and can make a group look more
+    supported than its independent observations justify. This removes only
+    exact, rounded ridge duplicates; it does not merge fragments or change any
+    detector threshold. The higher-quality record is retained.
+    """
+    def rank(event):
+        quality = event.get("quality", {})
+        return (float(quality.get("sequence_score", 0.0)),
+                float(quality.get("support_fraction", 0.0)),
+                float(quality.get("median_contrast", 0.0)))
+
+    kept, positions, dropped = [], {}, []
+    for event in events:
+        group = event.get("harmonic_group_id", event["event_id"])
+        key = (group, tuple((round(point["time_s"], 2), round(point["frequency_hz"], 1))
+                            for point in event["ridge"]))
+        if key not in positions:
+            positions[key] = len(kept)
+            kept.append(event)
+            continue
+        position = positions[key]
+        if rank(event) > rank(kept[position]):
+            dropped.append(kept[position]["event_id"])
+            kept[position] = event
+        else:
+            dropped.append(event["event_id"])
+    return kept, dropped
+
+
+def _measure_reviewed_groups(request, output, reviewed_groups, progress):
+    """Re-measure each explicit group window/band into one searchable event.
+
+    Groups with a persisted manual line bypass :func:`audio.measure`: the user's
+    straight-pass parameters define the event ridge and are reported as
+    user-assisted quality fields.
+    """
+    import numpy as np
+    from .audio import measure
+    from .geometry import straight_doppler
+
+    events, failures = [], []
+    for index, group in enumerate(reviewed_groups, 1):
+        manual = group.get("manual_line")
+        if manual:
+            start, end = float(group["start_s"]), float(group["end_s"])
+            low, high = (float(value) for value in group["band_hz"])
+            step = 0.5
+            span = end - start
+            if span <= 0:
+                failures.append(f"Reviewed group {group['group_id']} has no usable time span.")
+                continue
+            if span < 1.5:
+                step = span / 4.0
+            times = np.arange(start, end + step * 0.5, step)
+            times = times[times <= end + 1e-9]
+            if len(times) == 0 or times[-1] < end - 1e-9:
+                times = np.append(times, end)
+            frequencies = straight_doppler(times, float(manual["f0_hz"]),
+                                           float(manual["speed_mps"]),
+                                           float(manual["slant_range_m"]),
+                                           float(manual["cpa_receive_s"]))
+            keep = np.isfinite(frequencies) & (frequencies >= low) & (frequencies <= high)
+            ridge = [{"time_s": float(time_s), "frequency_hz": float(frequency_hz),
+                      "weight": 1.0}
+                     for time_s, frequency_hz in zip(times[keep], frequencies[keep])]
+            ridge_step = max(1, math.ceil(len(ridge) / 60))
+            if ridge_step > 1:
+                last = ridge[-1]
+                ridge = ridge[::ridge_step]
+                if ridge[-1]["time_s"] != last["time_s"]:
+                    ridge.append(last)
+            if len(ridge) < 3:
+                failures.append(
+                    f"Reviewed group {group['group_id']} manual line stays outside the group band "
+                    f"({low:g}..{high:g} Hz) over the group time.")
+                continue
+            if any(after["time_s"] <= before["time_s"] for before, after in zip(ridge, ridge[1:])):
+                failures.append(f"Reviewed group {group['group_id']} manual line is not monotonic in time.")
+                continue
+            quality = {
+                "f0_hz": float(manual["f0_hz"]),
+                "speed_mps": float(manual["speed_mps"]),
+                "slant_range_m": float(manual["slant_range_m"]),
+                "cpa_receive_s": float(manual["cpa_receive_s"]),
+                "manual_line": 1.0,
+                "window_s": 2.0,
+                "hop_s": step * ridge_step,
+            }
+            event = {
+                "event_id": f"review-group-{index}",
+                "start_s": start,
+                "end_s": end,
+                "band_hz": [low, high],
+                "ridge": ridge,
+                "harmonic_group_id": group["group_id"],
+                "cpa_receive_s": float(manual["cpa_receive_s"]),
+                "manual_line": True,
+                "quality": quality,
+            }
+            f0 = float(manual["f0_hz"])
+            speed = float(manual["speed_mps"])
+            slant = float(manual["slant_range_m"])
+            event["f0_range_hz"] = [max(20.0, f0 * 0.98), f0 * 1.02]
+            event["speed_range_mps"] = [max(10.0, speed * 0.95), min(340.0, speed * 1.05)]
+            event["slant_range_m"] = [max(50.0, slant * 0.90), slant * 1.10]
+            prefix = output / "reviewed-events" / f"group-{index}"
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            np.savetxt(prefix.with_suffix(".csv"),
+                       np.column_stack(([point["time_s"] for point in ridge],
+                                        [point["frequency_hz"] for point in ridge],
+                                        [point["weight"] for point in ridge])),
+                       delimiter=",", header="time_s,frequency_hz,weight", comments="")
+            write_json(prefix.with_suffix(".json"), {
+                "schema_version": 1,
+                "manual_line": True,
+                "user_assisted": True,
+                "group_id": group["group_id"],
+                "parameters": {name: quality[name] for name in
+                               ("f0_hz", "speed_mps", "slant_range_m", "cpa_receive_s")},
+                "start_s": start,
+                "end_s": end,
+                "band_hz": [low, high],
+                "ridge_points": len(ridge),
+            })
+            events.append(validate_event(event))
+            progress("review", min(0.34, 0.20 + 0.10 * index),
+                     message=f"Used the manual Doppler line for reviewed group {index}.")
+            continue
+        settings = {
+            "start_s": group["start_s"],
+            "end_s": group["end_s"],
+            "band_hz": group["band_hz"],
+            "max_slope_hz_s": group.get("max_slope_hz_s", 15.0),
+            "max_up_slope_hz_s": group.get("max_up_slope_hz_s", 0.5),
+            "window_s": 2.0,
+            "hop_s": 0.5,
+        }
+        try:
+            spectrum, frequency, weight, fit = measure(
+                request["audio_path"], settings,
+                output / "reviewed-events" / f"group-{index}")
+        except Exception as exc:
+            failures.append(f"Reviewed group {group['group_id']} could not be measured: {type(exc).__name__}: {exc}")
+            continue
+        valid = np.isfinite(frequency)
+        ridge = [{"time_s": float(time_s), "frequency_hz": float(frequency_hz),
+                  "weight": float(point_weight)}
+                 for time_s, frequency_hz, point_weight, keep
+                 in zip(spectrum.time, frequency, weight, valid) if keep]
+        ridge_step = max(1, math.ceil(len(ridge) / 60))
+        if ridge_step > 1:
+            last = ridge[-1]
+            ridge = ridge[::ridge_step]
+            if ridge[-1]["time_s"] != last["time_s"]:
+                ridge.append(last)
+        if len(ridge) < 3 or not fit.get("detected"):
+            failures.append(
+                f"Reviewed group {group['group_id']} did not produce a supported Doppler curve "
+                f"(detected={str(bool(fit.get('detected'))).lower()}).")
+            continue
+        quality = {}
+        for key in ("f0_hz", "speed_mps", "slant_m", "cpa_receive_s", "rmse_hz",
+                    "frequency_drop_hz", "ridge_contrast"):
+            value = fit.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                quality[key] = float(value)
+        quality["window_s"] = 2.0
+        quality["hop_s"] = 0.5 * ridge_step
+        quality["detected"] = 1.0 if fit.get("detected") else 0.0
+        quality["optimizer_success"] = 1.0 if fit.get("optimizer_success") else 0.0
+        event = {
+            "event_id": f"review-group-{index}",
+            "start_s": float(group["start_s"]),
+            "end_s": float(group["end_s"]),
+            "band_hz": [float(group["band_hz"][0]), float(group["band_hz"][1])],
+            "ridge": ridge,
+            "harmonic_group_id": group["group_id"],
+            "cpa_receive_s": float(fit["cpa_receive_s"]),
+            "quality": quality,
+        }
+        f0, speed, slant = fit.get("f0_hz"), fit.get("speed_mps"), fit.get("slant_m")
+        if isinstance(f0, (int, float)) and not isinstance(f0, bool) and math.isfinite(f0):
+            event["f0_range_hz"] = [max(20.0, f0 * 0.95), f0 * 1.05]
+        if isinstance(speed, (int, float)) and not isinstance(speed, bool) and math.isfinite(speed):
+            event["speed_range_mps"] = [max(10.0, speed * 0.90), min(260.0, speed * 1.10)]
+        if isinstance(slant, (int, float)) and not isinstance(slant, bool) and math.isfinite(slant):
+            event["slant_range_m"] = [max(50.0, slant * 0.70), slant * 1.30]
+        events.append(validate_event(event))
+        progress("review", min(0.34, 0.20 + 0.10 * index),
+                 message=f"Measured reviewed group {index}.")
+    return events, failures
+
+
+def _group_review_record(request, reviewed_groups, events):
+    by_group = {event["harmonic_group_id"]: event for event in events}
+    groups, target_event_ids, target_group_ids = [], [], []
+    for group in reviewed_groups:
+        event = by_group.get(group["group_id"])
+        if event is None:
+            continue
+        entry = {
+            "group_id": group["group_id"],
+            "event_id": event["event_id"],
+            "real_curve": "good",
+            "target": bool(group.get("target")),
+            "start_s": float(group["start_s"]),
+            "end_s": float(group["end_s"]),
+            "band_hz": [float(group["band_hz"][0]), float(group["band_hz"][1])],
+        }
+        for name in ("manual_line", "member_group_ids", "merged_band_hz", "merged"):
+            if name in group:
+                entry[name] = group[name]
+        groups.append(entry)
+        if entry["target"]:
+            target_event_ids.append(entry["event_id"])
+            target_group_ids.append(entry["group_id"])
+    return {
+        "source_job_id": request["review_source_job_id"],
+        "groups": groups,
+        "target_event_ids": target_event_ids,
+        "target_group_ids": target_group_ids,
+    }
 
 
 def _decode_progress(low, high, label, decoded_s=0.0, duration_s=None, **_):
@@ -411,6 +685,7 @@ def _search(request, recording, events, output, config, search_progress, acquisi
             f"Acoustic proposals could not be reconciled for matching: {exc}. "
             "The saved discovery diagnostics retain all detected ridges; no location search was performed."
         ) from exc
+    shape_exclusions = list(getattr(prepared, "shape_exclusions", ()))
     window = recording.metadata["time_window"]
     lo, hi = (utc_timestamp(window[name]).timestamp() for name in ("start_utc", "end_utc"))
     filters = {"association": "subsets", **config.get("filters", {})}
@@ -481,6 +756,11 @@ def _search(request, recording, events, output, config, search_progress, acquisi
                              scoring=scoring, filters=filters, input_hashes=hashes, crs=profile.crs,
                              workers=config.get("search_workers"),
                              search_progress=search_progress, **geographic_options)
+    if shape_exclusions:
+        # The shape gate is acoustic coverage, not a search-budget limit. Keep
+        # the exclusions on the report so the coverage decision can state that
+        # some proposals were not represented in the location search.
+        report["shape_exclusions"] = shape_exclusions
     provenance = {"flight_indexes": [index.report for index in indexes],
                   "terrain": terrain.provenance() if hasattr(terrain, "provenance") else hashes}
     if receiver_mask is not None:
@@ -537,16 +817,33 @@ def _bounded_model_assessment(search, support):
     return upper is None
 
 
-def _coverage(request, search, config):
+def _coverage(request, search, config, *, review_failures=()):
     limitations = ["Historical receiver archives may omit aircraft or trajectory samples."]
     if search.get("aircraft_scope") == "confirmed_nonjet":
         limitations.append("Only aircraft classified as piston or turbine were searched; jets and unknown types were excluded.")
     search_complete = (search.get("tiles_total", 0) > 0 and search.get("tiles_completed") == search.get("tiles_total")
                        and not search.get("tile_failures") and not search.get("refinement_failure")
                        and search.get("all_event_groups_considered") is not False)
+    if review_failures:
+        search_complete = False
+        limitations.extend(review_failures)
     if search.get("aircraft_classification_incomplete"):
         search_complete = False
         limitations.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
+    shape_exclusions = search.get("shape_exclusions")
+    if isinstance(shape_exclusions, list) and shape_exclusions:
+        search_complete = False
+        excluded_groups = sum(1 for item in shape_exclusions
+                              if isinstance(item, dict) and item.get("kind") == "group")
+        excluded_ridges = sum(len(item.get("invalid_ridges") or [])
+                              for item in shape_exclusions
+                              if isinstance(item, dict) and item.get("kind") != "group")
+        limitations.append(
+            f"The Doppler shape gate excluded {excluded_groups} proposal "
+            f"group{'' if excluded_groups == 1 else 's'} and {excluded_ridges} "
+            f"ridge{'' if excluded_ridges == 1 else 's'} as sustained U/turns or "
+            "clearly increasing lines; their acoustic support is not represented "
+            "in the location search.")
     if any(name in search for name in ("model_support_complete", "model_support", "model_assessment_complete")):
         support = search.get("model_support")
         count_names = ("unsupported_cpa_track_evaluations", "unclassified_score_candidates",

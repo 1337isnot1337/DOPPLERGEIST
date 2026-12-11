@@ -18,10 +18,32 @@ from pyproj import Geod, Transformer
 from scipy.optimize import minimize
 
 from .geometry import Track, _EMISSION_ITERATION_TOLERANCE_S, ecef
+from .doppler_shape import classify_event, classify_group
 
 
 class UnreconciledHarmonicGroup(ValueError):
     """Discovery supplied a group without a usable shared frequency scale."""
+
+
+class PreparedEvents(list):
+    """Prepared event settings plus non-fatal shape exclusions.
+
+    Ordinary list behavior is preserved for every existing caller. The extra
+    ``shape_exclusions`` attribute records proposal groups or member ridges that
+    the Doppler shape gate removed before harmonic reconciliation, so an
+    automatic or reviewed search can report incomplete acoustic coverage
+    instead of silently treating a rejected turn as a valid flyover.
+    """
+
+    def __init__(self, settings=(), *, shape_exclusions=()):
+        super().__init__(settings)
+        self.shape_exclusions = tuple(shape_exclusions)
+        self.all_event_groups_considered = not self.shape_exclusions
+
+    def shape_limitations(self):
+        """Return one compact description per excluded proposal or ridge."""
+        return [f"{item['group_id']} ({item['kind']}): {item['reason']}"
+                for item in self.shape_exclusions]
 
 
 class InsufficientRidgeSamples(ValueError):
@@ -471,6 +493,16 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
     an explicit conflict preventing their joint independent-support score.
     Timing uncertainty spans the observed window, because a curved track need
     not have its geometric CPA at a fitted straight-pass center.
+
+    A Doppler shape gate runs first. A proposal group whose measured samples are
+    mostly a sustained U/turn or a clearly increasing line cannot be one
+    straight-pass curve; it is excluded instead of being prepared as a valid
+    event. Within an otherwise usable group, individual turn-shaped ridges are
+    excluded as well. Genuinely short fragments and monotonic decreasing curves
+    are retained. The returned :class:`PreparedEvents` list carries the
+    exclusions in ``shape_exclusions``; if every proposal is excluded the call
+    raises :class:`UnreconciledHarmonicGroup` so the caller reports incomplete
+    coverage rather than searching a false location.
     """
     from .discovery import _HARMONIC_RATIOS, _overlap
     from .ridge_overlap import reused_ridge_observations
@@ -480,8 +512,32 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
         key = event.get("harmonic_group_id") or event["event_id"]
         groups.setdefault(key, []).append(event)
     settings, measurements, retained_groups = [], [], []
+    shape_exclusions = []
     for group_id, members in groups.items():
         if any(e.get("quality", {}).get("matching_eligible") == 0 for e in members):
+            continue
+        group_shape = classify_group(members)
+        if not group_shape["valid"]:
+            shape_exclusions.append({
+                "group_id": group_id, "kind": "group", "reason": group_shape["reason"],
+                "invalid_ridges": list(group_shape["invalid_ridges"]),
+                "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
+            continue
+        judged = [(member, classify_event(member)) for member in members]
+        kept = [member for member, result in judged if result["valid"]]
+        dropped = [str(member.get("event_id")) for member, result in judged if not result["valid"]]
+        if dropped:
+            shape_exclusions.append({
+                "group_id": group_id, "kind": "ridge", "reason": "non_monotonic_ridge",
+                "invalid_ridges": sorted(dropped),
+                "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
+        members = kept
+        if not members:
+            shape_exclusions.append({
+                "group_id": group_id, "kind": "group",
+                "reason": "insufficient_samples_after_shape_filter",
+                "invalid_ridges": sorted(dropped),
+                "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
             continue
         reference = min(members, key=lambda e: np.median([p["frequency_hz"] for p in e["ridge"]]))
         reference_time = np.array([p["time_s"] for p in reference["ridge"]])
@@ -555,7 +611,13 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
                 for setting in (settings[index], settings[following]):
                     setting.setdefault("shared_ridge_observations", []).append(conflict)
     order = np.argsort([e["cpa_receive_s"] for e in settings])
-    return [settings[i] for i in order], [measurements[i] for i in order]
+    if shape_exclusions and not settings:
+        detail = "; ".join(f"{item['group_id']}: {item['reason']}" for item in shape_exclusions[:5])
+        raise UnreconciledHarmonicGroup(
+            "Doppler shape gate rejected every acoustic proposal as a sustained "
+            f"U/turn or increasing line ({detail}). No location search was performed.")
+    prepared = PreparedEvents([settings[i] for i in order], shape_exclusions=shape_exclusions)
+    return prepared, [measurements[i] for i in order]
 
 
 def _ridge_fit_inputs(measurement, sigma_hz, drift_fraction):

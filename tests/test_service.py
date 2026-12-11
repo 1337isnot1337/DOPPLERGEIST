@@ -7,6 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 
+import numpy as np
 import pytest
 
 from dopplergeist.jobs import JobManager, read_json, result
@@ -209,6 +210,51 @@ def post_json(url, value):
         return response.status, json.loads(response.read())
 
 
+def add_high_rate_recording(directory, duration_s=10.0, sample_rate_hz=24000):
+    target = directory / "discovery" / "intake_high"
+    target.mkdir(parents=True)
+    times = np.arange(int(duration_s * sample_rate_hz)) / sample_rate_hz
+    (0.1 * np.sin(2 * np.pi * 150 * times)).astype("<f4").tofile(
+        target / "recording.f32")
+    (target / "recording.json").write_text(json.dumps({
+        "source_sha256": "0" * 64, "duration_s": duration_s,
+        "sample_rate_hz": sample_rate_hz, "channels": 1, "source_format": "wav",
+    }))
+    (directory / "discovery" / "event-0001.png").write_bytes(b"fake image")
+    (directory / "discovery" / "event-media.json").write_text(json.dumps({
+        "schema_version": 1, "version": 7, "events": {
+            "event-0001": {"image": "event-0001.png"},
+        }, "groups": {},
+    }))
+
+
+def test_on_demand_audio_route_preserves_media_and_adds_artifact_mtime(tmp_path, monkeypatch):
+    with running_server(tmp_path, monkeypatch) as (manager, url):
+        directory, before = job_with_events(manager)
+        add_high_rate_recording(directory)
+        status, payload = post_json(
+            url + f"/api/jobs/{directory.name}/events/event-0001/audio", {})
+        assert status == 200
+        audio = payload["audio"]
+        assert (directory / "discovery" / audio["raw"]).is_file()
+        assert (directory / "discovery" / audio["band_limited"]).is_file()
+        media = read_json(directory / "discovery" / "event-media.json")
+        assert media["version"] == 7
+        assert media["events"]["event-0001"]["image"] == "event-0001.png"
+        assert media["events"]["event-0001"]["audio"] == audio
+        assert read_json(directory / "result.json") == before
+
+        items = request(url + f"/api/jobs/{directory.name}/artifacts")[1]["artifacts"]
+        assert all("mtime_ns" in item for item in items)
+
+        status, second = post_json(
+            url + f"/api/jobs/{directory.name}/events/event-0001/audio", {})
+        assert status == 200 and second["audio"] == audio
+        with pytest.raises(urllib.error.HTTPError) as error:
+            post_json(url + f"/api/jobs/{directory.name}/events/event-9999/audio", {})
+        assert error.value.code == 400
+
+
 def test_review_labels_are_separate_from_result_and_start_user_assisted_reanalysis(tmp_path, monkeypatch):
     with running_server(tmp_path, monkeypatch) as (manager, url):
         directory, before = job_with_events(manager)
@@ -270,6 +316,53 @@ def test_review_api_rejects_unknown_labels_events_and_empty_reanalysis(tmp_path,
         with pytest.raises(urllib.error.HTTPError) as error:
             request(url + f"/api/jobs/{job_id}/reanalyze", b"")
         assert error.value.code == 400
+
+
+def test_review_export_endpoint_returns_json_and_csv_read_only(tmp_path, monkeypatch):
+    with running_server(tmp_path, monkeypatch) as (manager, url):
+        directory, before = job_with_events(manager)
+        job_id = directory.name
+        (directory / "discovery").mkdir()
+        (directory / "discovery/event-media.json").write_text(json.dumps({
+            "schema_version": 1,
+            "events": {"event-0001": {
+                "image": "event-0001.png", "ridge_csv": "event-0001.csv",
+                "audio": {"raw": "event-0001-audio.wav"},
+            }},
+            "groups": {"harmonics-0001": {
+                "quality": {"shared_observation_fraction": 0.2,
+                            "frequency_span_ratio": 9.0, "flagged_ridges": 1},
+                "grouping_basis": "shared observation times",
+            }},
+        }))
+        post_json(url + f"/api/jobs/{job_id}/reviews",
+                  {"label": "false_positive", "event_ids": ["event-0001"],
+                   "note": "steady wind tone"})
+        reviews_before = (directory / "event-reviews.json").read_bytes()
+        result_before = (directory / "result.json").read_bytes()
+
+        code, value = request(url + f"/api/jobs/{job_id}/review-export")
+        assert code == 200
+        assert value["job_id"] == job_id
+        assert value["source_sha256"] == "0" * 64
+        event = value["events"][0]
+        assert event["event_id"] == "event-0001"
+        assert event["group_id"] == "harmonics-0001"
+        assert event["review"] == {"label": "false_positive", "note": "steady wind tone"}
+        assert event["group_evidence"]["quality"]["frequency_span_ratio"] == 9.0
+        assert event["media"]["image"] == "discovery/event-0001.png"
+
+        code, body = request(url + f"/api/jobs/{job_id}/review-export?format=csv")
+        assert code == 200
+        assert b"event_id,start_s,end_s" in body
+        assert b"steady wind tone" in body
+        assert b"discovery/event-0001.png" in body
+        with pytest.raises(urllib.error.HTTPError) as error:
+            request(url + f"/api/jobs/{job_id}/review-export?format=xml")
+        assert error.value.code == 400
+        assert read_json(directory / "result.json") == before
+        assert (directory / "result.json").read_bytes() == result_before
+        assert (directory / "event-reviews.json").read_bytes() == reviews_before
 
 
 def test_review_labels_survive_manager_restart(tmp_path, monkeypatch):

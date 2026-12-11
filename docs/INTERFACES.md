@@ -180,6 +180,33 @@ artifact. `source_job_id` is optional. This record does not change the event
 contract, scores or decision thresholds, but downstream reporting must distinguish
 the result from an unassisted automatic run.
 
+A group-reviewed reanalysis request adds `reviewed_groups` and
+`review_source_job_id`. Each reviewed group carries `group_id`, `start_s`,
+`end_s`, `band_hz`, optional `target`, optional `source_event_ids`, and optional
+detector slope limits. A merged group also carries `merged: true`,
+`member_group_ids`, and `merged_band_hz` (the honest union band); `band_hz`
+remains the dominant fundamental cluster actually used for measurement. A
+user-assisted straight-pass line adds
+`manual_line: {f0_hz, speed_mps, slant_range_m, cpa_receive_s}`. The new job
+measures those groups from the preserved audio, except that a manual-line group
+builds its ridge from `geometry.straight_doppler`, marks the event
+`manual_line: true`, and records `f0_hz`, `speed_mps`, `slant_range_m`,
+`cpa_receive_s` and `manual_line: 1.0` in event quality. It writes an optional
+`group_review` record: `source_job_id`, the measured group/event pairs with
+`real_curve` and `target`, `target_event_ids`, and optional `target_group_ids`;
+merged and manual fields are copied into those group records. The source job and
+its result are unchanged. Group labels are stored separately in
+`group-reviews.json`; the older per-event `event-reviews.json` labels are used
+only to seed group state when the group file is absent. Group merges are stored
+in `group-merges.json` (`schema_version: 1`, a `merges` list of
+`merged_id`/`member_ids`/`created_utc`; the merged ID is deterministic from the
+sorted members). Manual lines are stored in `manual-lines.json`
+(`schema_version: 1`, a `lines` map from group or merged ID to the four
+parameters plus `user_assisted: true` and `updated_utc`). Both documents are
+annotations: they never rewrite the source job. Bad groups are excluded from the
+new search; good non-target groups still constrain the shared location and
+clock. The confirmed non-jet aircraft policy still applies.
+
 Optional `coverage` has `search_complete` (boolean), `data_status` (`available`,
 `partial`, `unavailable`), and a list of known `limitations`. Optional
 `requested_area` uses the request SearchArea shape; optional `missing_data` lists
@@ -198,13 +225,30 @@ assessment is available.
 `artifacts` maps names to paths relative to that job's output directory, without
 absolute paths or `..` traversal. Suggested names are `report`, `provenance`, and
 event-specific plots/arrays. Automatic discovery writes per-event spectrogram
-crops, bounded raw and band-limited audio excerpts, ridge CSVs and
-`discovery/event-media.json`. The index carries a media `version` and, when a plot
+crops, ridge CSVs and `discovery/event-media.json`; raw and band-limited audio
+excerpts are generated on demand from `discovery/intake_high`. The artifact-list
+response includes `mtime_ns` for cache-busted media URLs. The index carries a
+media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
-`columns`, `truncated` flag and sample rate so the image resolution, cropping and
-line breaks are inspectable.
-Its `groups` map indexes one compounded group-curve drawing per harmonic group,
-with ridge count, time/frequency bounds and linear/log scale. The band-limited
+`columns`, `truncated` flag, `fit` metadata and sample rate so the image resolution,
+cropping, dashed display approximation and line breaks are inspectable.
+Its `groups` map carries one entry per harmonic group with ridge count and
+report-only quality evidence, plus a compounded group-curve drawing with
+time/frequency bounds and linear/log scale when details were rendered. Version 7
+adds per-event gap, fragment, frequency-jump, reversal,
+plateau, continuity and shape fields, the explicit gate fields
+`doppler_shape_valid`, `doppler_shape_code`, `doppler_reversals`,
+`doppler_excursion_hz` and `doppler_monotonic_fraction`, and
+`groups[group_id].quality` with measured ridge overlap, rational harmonic
+support, temporal coverage, frequency span, review-priority flags, a bounded
+plausibility heuristic and `doppler_shape_valid`/`doppler_shape_reason`/
+`doppler_shape_invalid_ridges`/`doppler_shape_invalid_sample_fraction`.
+Advanced proposals also contribute `grouping_basis` and
+`physical_source_multiplicity` when available. The legacy scores are not
+probabilities, acceptance gates or aircraft identities. The separately named
+`doppler_shape_*` fields feed the monotonic straight-pass gate in
+`matching.prepare_events`; exclusions are returned as
+`PreparedEvents.shape_exclusions` and reported in `coverage.limitations`. The band-limited
 excerpt is a listening aid only and must not feed detection or scoring. A
 media-render error is recorded per event or group and does not fail the analysis. The provenance artifact should record input/data/code
 hashes, configuration, time/altitude assumptions, searched/missing coverage and
@@ -217,6 +261,21 @@ envelope; it does not extend or rewrite `JobResult`. Recommendations include
 artifact-relative evidence pointers and an explicit unmeasured-benefit label.
 See [evidence-based next steps](INCONCLUSIVE_GUIDANCE.md) for the representation,
 replay commands and unresolved verification requirements.
+
+The local service also exposes `POST /api/jobs/JOB_ID/events/EVENT_ID/audio`
+(optional `{"overwrite": false}`) to render listening excerpts on demand from the
+preserved high-rate recording, and `GET /api/jobs/JOB_ID/review-export?format=json|csv`
+to export review labels with event/group metadata. Neither changes the saved
+result, scores or decision.
+
+`GET /api/jobs/JOB_ID/group-spectrogram?group_id=GROUP_ID` renders a cached
+1200×600 linear-frequency display crop for a raw or merged review group under
+`review-crops/`. The response carries `image`, `width`, `height`, `start_s`,
+`end_s`, `frequency_hz`, `scale`, `window_s`, `hop_s`, `source_sample_rate_hz`
+and `source`; the image itself is served through the normal artifact route. A
+reanalysis job uses its `review_source_job_id` source samples when it has no
+local decoded stream. The crop is display evidence, not measurement data, and
+does not change the result, scores or decision.
 
 ## Separate experimental acoustic categories
 
