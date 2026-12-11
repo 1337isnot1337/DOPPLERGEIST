@@ -234,7 +234,7 @@ Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @he
   </a>
 </p>
 
-## Sponsors
+## GitHub Sponsors
 
 <!-- SPONSORS:START -->
 <p align="center">
