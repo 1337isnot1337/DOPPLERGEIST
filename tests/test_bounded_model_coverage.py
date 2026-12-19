@@ -45,6 +45,21 @@ def test_certified_bounds_account_for_work_without_relabeling_missing_support():
     assert value["model_support_complete"] is False
 
 
+def test_shape_exclusions_make_acoustic_coverage_incomplete():
+    value = report()
+    value["shape_exclusions"] = [
+        {"group_id": "anchored-u", "kind": "group", "reason": "u_turn",
+         "invalid_ridges": ["event-u1", "event-u2"], "invalid_sample_fraction": 0.8},
+        {"group_id": "anchored-mixed", "kind": "ridge", "reason": "non_monotonic_ridge",
+         "invalid_ridges": ["event-m1"], "invalid_sample_fraction": 0.1},
+    ]
+    result = coverage(value)
+    assert result["search_complete"] is False
+    text = " ".join(result["limitations"])
+    assert "excluded 1 proposal group and 1 ridge" in text
+    assert "not represented in the location search" in text
+
+
 def test_competitive_bounds_are_left_for_the_unchanged_confidence_decision():
     value = report()
     value["finite_search_evidence"].update(best_unknown_score_upper_bound=4., best_discarded_score=4.)

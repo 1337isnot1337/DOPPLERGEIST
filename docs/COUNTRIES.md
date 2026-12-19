@@ -111,14 +111,15 @@ It requests `EPSG:25832` so the original ETRS89 / UTM 32N geometry is retained.
 Receiver coordinates are transformed into that CRS for point-in-polygon tests.
 The search grid and reported projected coordinates use `EPSG:32632` consistently.
 
-The WFS product advertises the 2025-01-01 dataset. The pinned land feature has
+The land feature retrieved on 19 December 2026 has
 object ID `DEBKGVG200000CKM` and `BEGINN=2025-04-11Z`; it is not described as the
 separate 2026 download product. Its canonical geometry, properties and CRS have
-SHA-256 `b5e9276fe37ca1c0d65b4542a075cc246e97194ed70d3259b0d7900ad944a1d3`.
-The response's request timestamp is excluded from that content identity.
+SHA-256 `b125eb0a5823b69b04b67d950e96761f1403d86d8283e82a8ff96194262b2d68`.
+The request timestamp is excluded. Older caches use a different digest. Run
+one online search to populate the new cache before working offline.
 
 The validated feature is cached at
-`CACHE_ROOT/geography/de-vg250-b5e9276fe37ca1c0.json`. The download is limited to
+`CACHE_ROOT/geography/de-vg250-b125eb0a5823b69b.json`. The download is limited to
 8 MiB and written atomically after validation. Offline searches require this
 cache entry. Copying this entry to another machine preserves the same boundary.
 Missing, damaged or changed source data produce an explicit data-unavailable

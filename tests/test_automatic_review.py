@@ -87,3 +87,19 @@ def test_no_review_fields_leave_the_automatic_result_unchanged(tmp_path, monkeyp
     assert value["status"] == "needs_input"
     assert [item["event_id"] for item in value["events"]] == ["event-0001", "event-0002"]
     assert "review" not in value
+
+
+def test_exact_duplicate_ridges_are_dropped_within_a_group():
+    from dopplergeist.automatic import _deduplicate_events
+    first = event("event-0001", "group-a", 0.0, 10.0)
+    second = event("event-0002", "group-a", 0.0, 10.0)
+    first["quality"] = {"sequence_score": 10.0, "support_fraction": 0.9}
+    second["quality"] = {"sequence_score": 5.0, "support_fraction": 0.9}
+    kept, dropped = _deduplicate_events([first, second])
+    assert [item["event_id"] for item in kept] == ["event-0001"]
+    assert dropped == ["event-0002"]
+
+    other_group = event("event-0003", "group-b", 0.0, 10.0)
+    kept, dropped = _deduplicate_events([first, other_group])
+    assert [item["event_id"] for item in kept] == ["event-0001", "event-0003"]
+    assert dropped == []

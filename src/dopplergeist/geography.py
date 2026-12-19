@@ -56,7 +56,7 @@ _COVERAGE_COUNTRIES = {p.coverage: code for code, p in _PROFILES.items()}
 # BEGINN is 2025-04-11.  Pin the actual feature, not an assumed download vintage.
 # The digest covers canonical {properties, geometry, crs}, excluding the WFS
 # request timestamp.  A server update requires deliberate review of a new pin.
-BKG_BOUNDARY_SHA256 = "b5e9276fe37ca1c0d65b4542a075cc246e97194ed70d3259b0d7900ad944a1d3"
+BKG_BOUNDARY_SHA256 = "b125eb0a5823b69b04b67d950e96761f1403d86d8283e82a8ff96194262b2d68"
 BKG_BOUNDARY_URL = "https://sgx.geodatenzentrum.de/wfs_vg250?" + urlencode({
     "service": "WFS", "version": "2.0.0", "request": "GetFeature",
     "typeNames": "vg250:vg250_sta", "outputFormat": "application/json",

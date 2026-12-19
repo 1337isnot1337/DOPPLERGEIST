@@ -290,6 +290,12 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
                 "fit_offset_from_midpoint_s": float(fitted - (window[0] + window[1]) / 2),
                 "fit_distance_to_nearest_edge_s": float(min(fitted - window[0], window[1] - fitted)),
             }
+    manual_ids = [event["event_id"] for event in events
+                  if event.get("manual_line") or event.get("quality", {}).get("manual_line")]
+    if manual_ids:
+        diagnostics["manual_event_ids"] = manual_ids
+        return result("manual_line_evidence", "Manual lines can guide the search. Remove them and "
+                      "reanalyze the recording for independent acoustic evidence.")
     if not events:
         return result("no_doppler_events", "No supported Doppler event was discovered in the recording.")
     if (not candidates or coverage is None or coverage["search_complete"] is not True
