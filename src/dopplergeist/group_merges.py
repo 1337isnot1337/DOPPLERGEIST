@@ -169,9 +169,10 @@ def remove_group_merge(job_dir, merged_id):
 
 def logical_group_ids(known_group_ids, merges):
     """Return raw groups that remain plus every merged group ID."""
-    members = set(merge_map(merges))
-    raw = sorted(set(known_group_ids) - members)
-    return raw + [entry["merged_id"] for entry in merges]
+    known = set(known_group_ids)
+    active = [m for m in merges if m["merged_id"] in known or known.issuperset(m["member_ids"])]
+    merged = [m["merged_id"] for m in active]
+    return sorted(known - set(merge_map(active)) - set(merged)) + merged
 
 
 def expand_group_id(group_id, merges):

@@ -910,7 +910,7 @@ def _compare_retained_spectra(recording, rows, prepared_events, indexes, config,
     lookup = {"requested_tracks": 0, "loaded_tracks": 0, "loaded_samples": 0,
               "missing_ids": [], "ambiguous_ids": [], "failures": []}
     try:
-        if recording is None:
+        if not getattr(recording, "samples_path", None):
             raise ValueError("The decoded recording is unavailable for spectral comparison")
         tracks, ambiguous = {}, set()
         if len(rows) <= options.get("max_modes", 1000):

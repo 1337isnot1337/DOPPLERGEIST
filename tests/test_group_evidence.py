@@ -6,7 +6,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
-import soundfile as sf
+from pathlib import Path
 
 from dopplergeist import advanced_discovery, discovery
 from dopplergeist.discovery import (
@@ -182,18 +182,12 @@ def test_event_media_version_and_group_quality_with_proposal_metadata(tmp_path):
     assert "physical_source_multiplicity" not in without_metadata["groups"]["harmonics-0001"]
 
 
-def test_baseline_discovery_adds_quality_fields_to_exported_events():
-    class ConstantRateRecording:
-        metadata = {"sample_rate_hz": 4000, "duration_s": 40.0,
-                    "source_sha256": "0" * 64}
+def test_baseline_discovery_adds_quality_fields_to_exported_events(tmp_path):
+    from dopplergeist.intake import intake_recording
 
-        def iter_chunks(self, chunk_s, overlap_s):
-            sample_rate = self.metadata["sample_rate_hz"]
-            times = np.arange(int(self.metadata["duration_s"] * sample_rate)) / sample_rate
-            wave = 0.3 * np.sin(2 * np.pi * np.cumsum(460.0 - 2.0 * times) / sample_rate)
-            yield 0.0, wave.astype("<f4")
-
-    events = _discover_baseline_events(ConstantRateRecording())
+    recording = intake_recording(Path(__file__).parents[1] / "docs/site-media/livermore-r04.mp3",
+                                 tmp_path / "intake")
+    events = _discover_baseline_events(recording, plot_summary=False)
 
     assert events
     for event in events:
@@ -205,10 +199,7 @@ def test_baseline_discovery_adds_quality_fields_to_exported_events():
 def test_discover_events_enriches_advanced_events_and_passes_proposal_metadata(tmp_path, monkeypatch):
     from dopplergeist.intake import intake_recording
 
-    sample_rate = 8000
-    times = np.arange(sample_rate) / sample_rate
-    source = tmp_path / "control.wav"
-    sf.write(source, 0.2 * np.sin(2 * np.pi * 300 * times), sample_rate)
+    source = Path(__file__).parents[1] / "docs/site-media/livermore-r04.mp3"
     recording = intake_recording(source, tmp_path / "intake")
     output = tmp_path / "discovery"
 

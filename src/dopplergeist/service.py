@@ -44,7 +44,7 @@ def _raw_groups(events):
 def _group_bounds(events, merges, group_id):
     """Return the union time and frequency bounds of a logical group."""
     groups = _raw_groups(events)
-    members = expand_group_id(group_id, merges)
+    members = [group_id] if group_id in groups else expand_group_id(group_id, merges)
     selected = [event for member in members for event in groups.get(member, [])]
     if not selected:
         raise KeyError("Unknown group")
@@ -79,22 +79,41 @@ def _review_source_job(directory):
     return None
 
 
-def _high_rate_job(directory, manager):
-    """Return the nearest job with preserved high-rate decoded samples."""
+def _upload_digest(directory):
+    try:
+        digest = json.loads((directory / "input.json").read_text())["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+        return digest
+    return None
+
+
+def _sample_jobs(directory, manager):
+    """Walk only links between jobs with the same verified upload identity."""
     current = Path(directory)
+    expected = _upload_digest(current)
     seen = set()
     while current not in seen:
         seen.add(current)
-        if ((current / "discovery" / "intake_high" / "recording.json").is_file()
-                and (current / "discovery" / "intake_high" / "recording.f32").is_file()):
-            return current
+        yield current
         source = _review_source_job(current)
-        if not source:
+        if not source or not expected:
             break
         try:
             current = Path(manager.directory(source))
         except (KeyError, ValueError, OSError):
             break
+        if _upload_digest(current) != expected:
+            break
+
+
+def _high_rate_job(directory, manager):
+    """Return the nearest job with preserved high-rate decoded samples."""
+    for current in _sample_jobs(directory, manager):
+        high = current / "discovery" / "intake_high"
+        if (high / "recording.json").is_file() and (high / "recording.f32").is_file():
+            return current
     return None
 
 
@@ -106,18 +125,7 @@ def _crop_sample_source(directory, manager):
     instead of duplicating hundreds of megabytes per job. Prefer the high-rate
     discovery intake and fall back to the normal intake.
     """
-    bases, seen = [], set()
-    current = Path(directory)
-    while current not in seen:
-        seen.add(current)
-        bases.append(current)
-        source = _review_source_job(current)
-        if not source:
-            break
-        try:
-            current = Path(manager.directory(source))
-        except (KeyError, ValueError, OSError):
-            break
+    bases = list(_sample_jobs(directory, manager))
     for sub, label in (("discovery/intake_high", "intake_high"), ("intake", "intake")):
         for base in bases:
             metadata_path = base / sub / "recording.json"

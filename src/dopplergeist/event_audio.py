@@ -240,6 +240,7 @@ def generate_event_audio(job_dir, event_id, *, overwrite=False, samples_dir=None
         if existing is not None and not overwrite:
             return existing
         recording = _load_high_rate(samples_job / "discovery")
+        discovery.mkdir(parents=True, exist_ok=True)
         audio = _render_and_install(recording, event, discovery, event_id)
         if entry is None:
             entry = {}

@@ -191,7 +191,9 @@ user-assisted straight-pass line adds
 measures those groups from the preserved audio, except that a manual-line group
 builds its ridge from `geometry.straight_doppler`, marks the event
 `manual_line: true`, and records `f0_hz`, `speed_mps`, `slant_range_m`,
-`cpa_receive_s` and `manual_line: 1.0` in event quality. It writes an optional
+`cpa_receive_s` and `manual_line: 1.0` in event quality. The ranking remains available, but the location decision
+is inconclusive (`manual_line_evidence`) until every group is measured
+from the recording. It writes an optional
 `group_review` record: `source_job_id`, the measured group/event pairs with
 `real_curve` and `target`, `target_event_ids`, and optional `target_group_ids`;
 merged and manual fields are copied into those group records. The source job and
@@ -246,9 +248,9 @@ plausibility heuristic and `doppler_shape_valid`/`doppler_shape_reason`/
 Advanced proposals also contribute `grouping_basis` and
 `physical_source_multiplicity` when available. The legacy scores are not
 probabilities, acceptance gates or aircraft identities. The separately named
-`doppler_shape_*` fields feed the monotonic straight-pass gate in
-`matching.prepare_events`; exclusions are returned as
-`PreparedEvents.shape_exclusions` and reported in `coverage.limitations`. The band-limited
+`doppler_shape_*` fields are informational. Automatic search retains
+flagged ridges. Only direct experiments with
+`matching.prepare_events(..., filter_shapes=True)` apply the shape filter. The band-limited
 excerpt is a listening aid only and must not feed detection or scoring. A
 media-render error is recorded per event or group and does not fail the analysis. The provenance artifact should record input/data/code
 hashes, configuration, time/altitude assumptions, searched/missing coverage and

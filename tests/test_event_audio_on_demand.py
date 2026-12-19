@@ -7,16 +7,15 @@ import json
 from pathlib import Path
 import shutil
 
-import numpy as np
 import pytest
 import soundfile as sf
 
 from dopplergeist import event_audio
 from dopplergeist.discovery import _event_clip_bounds
 from dopplergeist.event_audio import generate_event_audio
+from dopplergeist.intake import intake_recording
 
 SAMPLE_RATE_HZ = 8000
-DURATION_S = 8.0
 
 
 def _write_json(path, value):
@@ -44,17 +43,8 @@ def _job(tmp_path, *, event=None):
     job = tmp_path / "job"
     discovery = job / "discovery"
     high_rate = discovery / "intake_high"
-    high_rate.mkdir(parents=True)
-    times = np.arange(int(DURATION_S * SAMPLE_RATE_HZ)) / SAMPLE_RATE_HZ
-    samples = (0.2 * np.sin(2 * np.pi * 440.0 * times)).astype("<f4")
-    samples.tofile(high_rate / "recording.f32")
-    _write_json(high_rate / "recording.json", {
-        "source_sha256": "0" * 64,
-        "duration_s": DURATION_S,
-        "sample_rate_hz": SAMPLE_RATE_HZ,
-        "channels": 1,
-        "source_format": "wav",
-    })
+    intake_recording(Path(__file__).parents[1] / "docs/site-media/livermore-r04.mp3",
+                     high_rate, sample_rate_hz=SAMPLE_RATE_HZ)
     _write_json(job / "result.json", {
         "schema_version": 1,
         "job_id": "audio-test-job",
@@ -89,7 +79,8 @@ def test_generates_raw_and_band_audio_and_preserves_media(tmp_path):
     assert audio["raw"] == "event-0001-audio.wav"
     assert audio["band_limited"] == "event-0001-band.wav"
     assert audio["sample_rate_hz"] == SAMPLE_RATE_HZ
-    start, end, truncated = _event_clip_bounds(event, DURATION_S)
+    metadata = json.loads((discovery / "intake_high/recording.json").read_text())
+    start, end, truncated = _event_clip_bounds(event, metadata["duration_s"])
     assert audio["start_s"] == pytest.approx(start)
     assert audio["end_s"] == pytest.approx(end)
     assert audio["truncated"] is truncated
@@ -120,6 +111,7 @@ def test_reviewed_job_can_render_from_source_high_rate(tmp_path):
     source_discovery.mkdir(parents=True)
     shutil.move(str(job / "discovery" / "intake_high"), source_discovery / "intake_high")
 
+    shutil.rmtree(job / "discovery")
     audio = generate_event_audio(job, "event-0001", samples_dir=source)
 
     assert (job / "discovery" / audio["raw"]).is_file()

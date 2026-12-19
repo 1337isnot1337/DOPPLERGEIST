@@ -337,8 +337,8 @@ def _event_quality_evidence(event, settings):
     Existing quality keys are preserved. Missing legacy fields are added from
     the measured ridge only; the legacy scores below are report-only and no
     threshold, acceptance decision, search, scoring or ranking uses them. The
-    separately named ``doppler_shape_*`` fields are the explicit shape gate
-    consumed by :func:`matching.prepare_events`; they remain numeric evidence,
+    separately named ``doppler_shape_*`` fields are informational by default.
+    They report numeric evidence,
     not probabilities or calibrated detector confidences.
 
     Let ``d`` be the spacing between consecutive measured samples and
@@ -366,8 +366,7 @@ def _event_quality_evidence(event, settings):
       dominant sign.
     - ``doppler_shape_valid``: 1.0 when the ridge is a usable monotonic
       decreasing or unjudged fragment, 0.0 for a sustained U/turn or a clearly
-      increasing line. This is the explicit shape gate, separate from the
-      report-only score above.
+      increasing line. The default search retains these ridges.
     - ``doppler_shape_code``: 0 for usable/unjudged, 1 for a U with a
       decreasing net trend, 2 for another turn shape and 3 for a clearly
       increasing line. Numeric because event-quality values are numbers.
@@ -501,8 +500,7 @@ def _group_quality_evidence(group, settings):
 
     The group is a set of measured ridges, not an aircraft or an independently
     confirmed flyover. All values are heuristics. The legacy plausibility and
-    support fields are report-only; the ``doppler_shape_*`` fields are the
-    explicit shape gate consumed by :func:`matching.prepare_events`.
+    support fields and ``doppler_shape_*`` are informational in automatic searches.
 
     - ``ridge_count``: number of exported ridges.
     - ``shared_observation_fraction``: fraction of group time bins containing
@@ -530,9 +528,7 @@ def _group_quality_evidence(group, settings):
       monotonic decreasing curve, 0.0 when at least 25% of its samples lie on
       strongly U/turn-shaped ridges. ``doppler_shape_reason``,
       ``doppler_shape_invalid_ridges`` and
-      ``doppler_shape_invalid_sample_fraction`` report the same evidence. This
-      is the explicit shape gate used by matching, not the report-only
-      plausibility score.
+      ``doppler_shape_invalid_sample_fraction`` report the same evidence.
     """
     events = list(group)
     group_shape = classify_group(events)

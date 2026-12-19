@@ -17,9 +17,9 @@ import uuid
 
 from .contracts import validate_request, validate_result
 from .event_reviews import false_positive_ids
-from .group_merges import expand_group_id, read_group_merges
+from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
-from .manual_lines import read_manual_lines
+from .manual_lines import read_manual_lines, write_manual_lines
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -403,11 +403,11 @@ class JobManager:
                    if group_id not in member_to_merged}
         merged_ids = set()
         for entry in merges:
-            members = [groups[group_id] for group_id in entry["member_ids"] if group_id in groups]
-            if not members:
-                continue
             merged_id = entry["merged_id"]
-            logical[merged_id] = [event for group in members for event in group]
+            if merged_id not in groups:
+                if not all(member in groups for member in entry["member_ids"]):
+                    continue
+                logical[merged_id] = [event for member in entry["member_ids"] for event in groups[member]]
             merged_ids.add(merged_id)
         good = sorted(group_id for group_id in logical
                       if reviews["groups"].get(group_id, {}).get("real_curve") == "good")
@@ -531,11 +531,10 @@ class JobManager:
                     target = new_directory / "discovery" / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, target)
-            for name in ("group-merges.json", "manual-lines.json"):
-                source = directory / name
-                if source.is_file():
-                    shutil.copyfile(source, new_directory / name)
-            write_group_reviews(new_directory, reviews["groups"])
+            retained = {group["group_id"] for group in reviewed}
+            write_group_merges(new_directory, [m for m in merges if m["merged_id"] in retained])
+            write_manual_lines(new_directory, {k: v for k, v in manual_lines.items() if k in retained})
+            write_group_reviews(new_directory, {k: v for k, v in reviews["groups"].items() if k in retained})
 
         with input_path.open("rb") as source:
             return self._enqueue(request, source, input_path.stat().st_size,

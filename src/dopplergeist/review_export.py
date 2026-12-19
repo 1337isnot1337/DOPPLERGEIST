@@ -126,7 +126,9 @@ def _quality_fields(value):
         return {}
     return {name: value[name] for name in GROUP_QUALITY_FIELDS
             if name in value and (isinstance(value[name], bool) or isinstance(value[name], str)
-                                  or _finite_number(value[name]))}
+                                  or _finite_number(value[name])
+                                  or (name == "flagged_ridges" and isinstance(value[name], list)
+                                      and all(isinstance(item, str) for item in value[name])))}
 
 
 def _group_evidence(group):
@@ -327,6 +329,8 @@ def review_export_csv(job_dir):
             "ridge_reversals": shape["reversals"],
         }
         row.update({name: quality.get(name) for name in GROUP_QUALITY_FIELDS})
+        if isinstance(row["flagged_ridges"], list):
+            row["flagged_ridges"] = json.dumps(row["flagged_ridges"])
         row.update(_media_fields(event))
         writer.writerow(row)
     return output.getvalue()

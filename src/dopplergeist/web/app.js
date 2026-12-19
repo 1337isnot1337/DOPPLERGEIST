@@ -371,6 +371,10 @@ function renderHypothesisMap(container, candidates) {
     container.textContent = 'No finite candidate coordinates to map.';
     return;
   }
+  if (typeof L === 'undefined') {
+    container.textContent = 'Map unavailable. Candidate coordinates are listed below.';
+    return;
+  }
   const map = L.map(container, {scrollWheelZoom: false, worldCopyJump: true});
   hypothesisMap = map;
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -621,9 +625,12 @@ function logicalGroupEntries(value) {
   let order = 0;
   for (const [groupId, group] of raw) {
     if (memberMap.has(groupId)) continue;
-    entries.push({groupId, group, memberIds: [groupId], merged: false, order: order++});
+    const retained = mergeEntries().find(merge => merge.merged_id === groupId);
+    entries.push({groupId, group, memberIds: retained?.member_ids ?? [groupId],
+      merged: Boolean(retained), retained: Boolean(retained), order: order++});
   }
   for (const merge of mergeEntries()) {
+    if (raw.has(merge.merged_id)) continue;
     const memberIds = (merge.member_ids || []).filter(groupId => raw.has(groupId));
     if (!memberIds.length) continue;
     entries.push({
@@ -721,7 +728,7 @@ function groupEvidenceDetails(groupId, jobId) {
     rows.push(['Frequency span ratio', formatQuality(quality.frequency_span_ratio)]);
   }
   if (quality.flagged_ridges !== undefined) {
-    rows.push(['Flagged ridges', formatQuality(quality.flagged_ridges)]);
+    rows.push(['Flagged ridges', formatQuality(flaggedCount(quality))]);
   }
   if (Number.isFinite(quality.plausibility_score)) {
     rows.push(['Plausibility score', formatQuality(quality.plausibility_score)]);
@@ -756,9 +763,13 @@ function groupStartTime(group) {
   return start;
 }
 
+function flaggedCount(quality) {
+  const flags = quality?.flagged_ridges;
+  return Array.isArray(flags) ? flags.length : Number.isFinite(flags) ? flags : null;
+}
+
 function groupFlaggedCount(group, quality) {
-  if (Number.isFinite(quality?.flagged_ridges)) return quality.flagged_ridges;
-  return group.filter(event => ridgeShape(event).warning).length;
+  return flaggedCount(quality) ?? group.filter(event => ridgeShape(event).warning).length;
 }
 
 function orderedGroups(groups, jobId) {
@@ -1097,9 +1108,8 @@ function entryFlaggedCount(entry, jobId) {
   let total = null;
   for (const groupId of entry.memberIds || [entry.groupId]) {
     const quality = groupQualityFor(groupId, jobId);
-    if (Number.isFinite(quality?.flagged_ridges)) {
-      total = (total || 0) + quality.flagged_ridges;
-    }
+    const count = flaggedCount(quality);
+    if (count !== null) total = (total || 0) + count;
   }
   return total ?? entry.group.filter(event => ridgeShape(event).warning).length;
 }
@@ -1107,7 +1117,8 @@ function entryFlaggedCount(entry, jobId) {
 function groupFlagsCell(entry, value) {
   const flags = node('div', undefined, 'group-flags');
   const shapeFlags = entry.group.filter(event => ridgeShape(event).warning).length;
-  const turnFlags = entry.group.filter(event => ridgeShape(event).warning === 'non-monotonic').length;
+  const turnFlags = entry.group.filter(event => event.quality?.doppler_shape_valid === 0
+    && [1, 2].includes(event.quality.doppler_shape_code)).length;
   if (shapeFlags) {
     const badge = node('span', `⚠ ${shapeFlags}`, 'badge warning');
     badge.title = `${shapeFlags} ridge${shapeFlags === 1 ? '' : 's'} with a gap or non-monotonic shape flag`;
@@ -1115,7 +1126,7 @@ function groupFlagsCell(entry, value) {
   }
   if (turnFlags) {
     const badge = node('span', 'U/turn', 'badge error');
-    badge.title = `${turnFlags} ridge${turnFlags === 1 ? '' : 's'} reverse direction. A single straight pass cannot do this; the Doppler shape gate excludes sustained turns from location search.`;
+    badge.title = `${turnFlags} ridge${turnFlags === 1 ? '' : 's'} reverse direction. This warning does not exclude ridges from the search.`;
     flags.append(badge);
   }
   for (const warning of entryEvidenceWarnings(entry, value.job_id)) {
@@ -1245,7 +1256,8 @@ function renderGroupReview(value) {
     checkbox.type = 'checkbox';
     checkbox.className = 'merge-check';
     checkbox.dataset.groupId = entry.groupId;
-    checkbox.checked = mergeSelection.has(entry.groupId);
+    checkbox.disabled = entry.merged || entry.groupId.startsWith('merged-');
+    checkbox.checked = !checkbox.disabled && mergeSelection.has(entry.groupId);
     checkbox.setAttribute('aria-label', `Select ${groupShortLabel(value, entry.groupId)} for merging`);
     checkbox.addEventListener('click', click => click.stopPropagation());
     checkbox.addEventListener('change', () => {
@@ -1267,7 +1279,7 @@ function renderGroupReview(value) {
       labelWrap.append(node('span', members, 'merged-members'));
     }
     groupCell.append(swatch, labelWrap);
-    if (entry.merged) {
+    if (entry.merged && !entry.retained) {
       const unmerge = node('button', 'Unmerge', 'secondary row-unmerge');
       unmerge.type = 'button';
       unmerge.title = `Restore the original member groups: ${entry.memberIds.join(', ')}`;
@@ -3229,6 +3241,7 @@ if (focusDialog) {
     if (selectedGroup) drawOverview(renderedJob);
   });
   focusDialog.addEventListener('keydown', key => {
+    if (key.altKey || key.ctrlKey || key.metaKey || key.shiftKey || editableTarget(key.target)) return;
     if (key.key === 'ArrowLeft' || key.key === 'k') {
       key.preventDefault();
       focusStep(-1);

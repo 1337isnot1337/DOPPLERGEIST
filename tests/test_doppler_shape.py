@@ -151,7 +151,7 @@ def test_discovery_event_quality_reports_numeric_shape_gate():
 def test_prepare_events_excludes_u_group_and_keeps_decreasing_group():
     good = ridge_event("good", 0.0, decreasing(), group="anc-good")
     bad = ridge_event("bad", 1.0, u_turn(), group="anc-bad")
-    prepared, measurements = prepare_events([good, bad])
+    prepared, measurements = prepare_events([good, bad], filter_shapes=True)
     assert isinstance(prepared, PreparedEvents)
     assert [event["event_ids"] for event in prepared] == [["good"]]
     assert len(measurements) == 1
@@ -167,14 +167,14 @@ def test_prepare_events_excludes_u_group_and_keeps_decreasing_group():
 def test_prepare_events_reports_all_turn_input_as_incomplete():
     bad = ridge_event("bad", 0.0, u_turn())
     with pytest.raises(UnreconciledHarmonicGroup, match="Doppler shape gate rejected every"):
-        prepare_events([bad])
+        prepare_events([bad], filter_shapes=True)
 
 
 def test_prepare_events_drops_one_turn_ridge_inside_usable_group():
     good = [ridge_event(f"good-{index}", 0.0, decreasing(), group="anc-mixed")
             for index in range(9)]
     fragment = ridge_event("turn-fragment", 0.0, small_u(), group="anc-mixed")
-    prepared, _ = prepare_events(good + [fragment])
+    prepared, _ = prepare_events(good + [fragment], filter_shapes=True)
     assert len(prepared) == 1
     assert "turn-fragment" not in prepared[0]["event_ids"]
     assert prepared.shape_exclusions[0]["kind"] == "ridge"
@@ -212,7 +212,7 @@ def test_real_challenge_job_shape_gate_identifies_u_turns():
     # single-group preparation is rejected as an incomplete-shape proposal.
     for group_id in ("anchored-7c69d7665d1d63b0", "anchored-e964ea793182c010"):
         with pytest.raises(UnreconciledHarmonicGroup, match="Doppler shape gate rejected every"):
-            prepare_events(groups[group_id])
+            prepare_events(groups[group_id], filter_shapes=True)
 
 
 @pytest.mark.skipif(not DISCOVERY_JOB.exists(), reason="saved challenge job is not present")
@@ -224,7 +224,7 @@ def test_real_challenge_job_prepare_before_after_counts():
 
     def preparation_outcome(members):
         try:
-            prepared, _ = prepare_events(members)
+            prepared, _ = prepare_events(members, filter_shapes=True)
         except UnreconciledHarmonicGroup as error:
             return "shape-rejected" if "Doppler shape gate" in str(error) else "unreconciled"
         except ValueError:
@@ -271,7 +271,7 @@ def test_real_reviewed_good_groups_are_not_falsely_rejected():
         verdict = classify_event(event)
         assert verdict["valid"] is True, (event["event_id"], verdict)
         assert verdict["direction_reversals"] == 0
-    prepared, measurements = prepare_events(events)
+    prepared, measurements = prepare_events(events, filter_shapes=True)
     assert len(prepared) == 2
     assert len(measurements) == 2
     assert prepared.shape_exclusions == ()

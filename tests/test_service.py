@@ -7,9 +7,9 @@ import threading
 import urllib.error
 import urllib.request
 
-import numpy as np
 import pytest
 
+from dopplergeist.intake import intake_recording
 from dopplergeist.jobs import JobManager, read_json, result
 from dopplergeist.service import JobServer
 
@@ -210,16 +210,10 @@ def post_json(url, value):
         return response.status, json.loads(response.read())
 
 
-def add_high_rate_recording(directory, duration_s=10.0, sample_rate_hz=24000):
+def add_high_rate_recording(directory, sample_rate_hz=24000):
     target = directory / "discovery" / "intake_high"
-    target.mkdir(parents=True)
-    times = np.arange(int(duration_s * sample_rate_hz)) / sample_rate_hz
-    (0.1 * np.sin(2 * np.pi * 150 * times)).astype("<f4").tofile(
-        target / "recording.f32")
-    (target / "recording.json").write_text(json.dumps({
-        "source_sha256": "0" * 64, "duration_s": duration_s,
-        "sample_rate_hz": sample_rate_hz, "channels": 1, "source_format": "wav",
-    }))
+    intake_recording(Path(__file__).parents[1] / "docs/site-media/livermore-r04.mp3",
+                     target, sample_rate_hz=sample_rate_hz)
     (directory / "discovery" / "event-0001.png").write_bytes(b"fake image")
     (directory / "discovery" / "event-media.json").write_text(json.dumps({
         "schema_version": 1, "version": 7, "events": {
