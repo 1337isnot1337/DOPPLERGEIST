@@ -97,6 +97,14 @@ def test_decode_progress_and_throttle():
     assert [call.get("phase") for call in calls] == ["decoding_high_rate", "tracking_ridges"]
 
 
+def test_ridge_tracking_shows_the_position_in_the_recording():
+    first, message = automatic._discovery_progress("tracking_ridges")
+    assert first == 0.25 and message == "Discovery: tracking Doppler ridges across the recording."
+    middle, message = automatic._discovery_progress("tracking_ridges", done_s=300, duration_s=600)
+    assert middle == pytest.approx(0.285) and message == "Discovery: tracking Doppler ridges, 5:00 of 10:00."
+    assert middle < automatic._discovery_progress("grouping_proposals")[0]
+
+
 REAL_RECORDING = os.environ.get("DOPPLERGEIST_REAL_RECORDING")
 
 

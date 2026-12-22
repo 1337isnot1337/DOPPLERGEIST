@@ -203,7 +203,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         progress("discovery", 0.25, message="Discovering acoustic events.", recording=recording.metadata)
 
         def report_discovery_progress(phase, **details):
-            fraction, message = _DISCOVERY_PHASES.get(phase, (0.25, f"Discovery: {phase.replace('_', ' ')}."))
+            fraction, message = _discovery_progress(phase, **details)
             progress("discovery", fraction, message=message, recording=recording.metadata)
 
         events = [validate_event(event) for event in discover_events(
@@ -603,6 +603,15 @@ def _decode_progress(low, high, label, decoded_s=0.0, duration_s=None, **_):
         share = min(1.0, max(0.0, decoded_s / duration_s))
         return low + (high - low) * share, f"{label}: {_clock(decoded_s)} of {_clock(duration_s)} decoded."
     return low, f"{label}: {_clock(decoded_s)} decoded."
+
+
+def _discovery_progress(phase, done_s=None, duration_s=None, **_):
+    """Display fraction and message; ridge tracking moves within 0.25-0.32."""
+    fraction, message = _DISCOVERY_PHASES.get(phase, (0.25, f"Discovery: {phase.replace('_', ' ')}."))
+    if phase == "tracking_ridges" and done_s is not None and duration_s:
+        fraction += 0.07 * min(1.0, done_s / duration_s)
+        message = f"Discovery: tracking Doppler ridges, {_clock(done_s)} of {_clock(duration_s)}."
+    return fraction, message
 
 
 def _acquisition_fraction(details):
