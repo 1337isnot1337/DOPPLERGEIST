@@ -145,8 +145,8 @@ def test_saved_analysis_is_searched_again_without_measuring_twice(service):
     second = server.manager.wait(json.loads(body)["job_id"])
     directory = server.manager.directory(second["job_id"])
 
-    # With a time, matching starts. This recording's curves do not form one flyover.
-    assert (second["status"], second["reason_code"]) == ("inconclusive", "unreconciled_discovery_group")
+    # With a time, matching starts. This service has no flight data to search.
+    assert (second["status"], second["reason_code"]) == ("inconclusive", "data_unavailable")
     assert second["events"] == first["events"]
     assert second["recording"]["time_window"]["start_utc"] == WINDOW["start_utc"]
     provenance = saved(directory, "provenance.json")
