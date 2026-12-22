@@ -616,7 +616,7 @@ function leaveJob() {
   if (typeof eventsSignature !== 'undefined') eventsSignature = '';
   setJobMode(false);
   showError();
-  for (const id of ['search-again', 'cancel', 'resume']) $(id).hidden = true;
+  for (const id of ['search-again', 'cancel', 'resume', 'delete']) $(id).hidden = true;
   $('recent').querySelector('[aria-current]')?.removeAttribute('aria-current');
   $('job').hidden = true;
   $('empty').hidden = false;
@@ -663,6 +663,7 @@ function render(value) {
     progress.setAttribute('aria-label', 'Analysis progress');
   }
   $('cancel').hidden = terminal.has(value.status);
+  $('delete').hidden = !terminal.has(value.status);
   $('resume').hidden = true;
   $('search-again').hidden = !terminal.has(value.status) || Boolean(value.required_fields?.length);
   const staleAge = Number.isFinite(value.progress_age_seconds)
@@ -3468,6 +3469,12 @@ $('cancel').addEventListener('click', async () => {
 });
 $('resume').addEventListener('click', async () => {
   try { const value = await api(`/api/jobs/${activeJob}/resume`, {method: 'POST'}); render(value); poll(activeJob); }
+  catch (error) { showError(error.message); }
+});
+$('delete').addEventListener('click', async () => {
+  if (!window.confirm('Delete this job with its recording, results and reviews? This cannot be undone.')) return;
+  const job = activeJob;
+  try { await api(`/api/jobs/${job}`, {method: 'DELETE'}); if (activeJob === job) leaveJob(); await renderRecent(); }
   catch (error) { showError(error.message); }
 });
 api('/api/capabilities').then(value => {

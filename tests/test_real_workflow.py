@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from dopplergeist import automatic
-from dopplergeist.cli import operator_config, requested_time_window
+from dopplergeist.cli import main, operator_config, requested_time_window
 from dopplergeist.discovery import DiscoverySettings, _plot_event, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
 from dopplergeist.event_reviews import apply_review, read_reviews
@@ -150,8 +150,8 @@ def test_saved_analysis_is_searched_again_without_measuring_twice(service):
     second = server.manager.wait(json.loads(body)["job_id"])
     directory = server.manager.directory(second["job_id"])
 
-    # With a time, matching starts. This recording's curves do not form one flyover.
-    assert (second["status"], second["reason_code"]) == ("inconclusive", "unreconciled_discovery_group")
+    # With a time, matching starts. This service has no flight data to search.
+    assert (second["status"], second["reason_code"]) == ("inconclusive", "data_unavailable")
     assert second["events"] == first["events"]
     assert second["recording"]["time_window"]["start_utc"] == WINDOW["start_utc"]
     provenance = saved(directory, "provenance.json")
@@ -417,6 +417,59 @@ def test_audio_is_read_on_a_disk_without_hard_links(service, tmp_path, monkeypat
     recording = intake_recording(source / "input.wav", tmp_path / "intake")
     assert recording.samples_path.read_bytes() == (source / "intake/recording.f32").read_bytes()
     assert sorted(path.name for path in (tmp_path / "intake").iterdir()) == ["intake.json", "recording.f32", "recording.json"]
+
+
+def test_stopped_job_can_be_deleted(service, tmp_path, monkeypatch, capsys):
+    server, first = service
+    manager = JobManager(tmp_path)
+    names = ["1" * 32, "2" * 32, "3" * 32]
+    try:
+        for name in names:
+            shutil.copytree(server.manager.directory(first["job_id"]), tmp_path / name)
+            value = dict(saved(tmp_path / name, "result.json"), job_id=name)
+            (tmp_path / name / "result.json").write_text(json.dumps(value))
+        # The second job was made from reviewed curves of the first.
+        request = saved(tmp_path / names[1], "request.json")
+        (tmp_path / names[1] / "request.json").write_text(json.dumps(dict(request, review_source_job_id=names[0])))
+        with pytest.raises(ValueError, match=names[1]):
+            manager.delete(names[0])
+        manager.delete(names[1])
+        manager.delete(names[0])
+        manager._threads[names[2]] = threading.current_thread()
+        with pytest.raises(ValueError, match="Stop the job"):
+            manager.delete(names[2])
+        del manager._threads[names[2]]
+    finally:
+        manager.close()
+    monkeypatch.setattr("sys.argv", ["dopplergeist", "delete", names[2], "--jobs", str(tmp_path)])
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    main()
+    assert (tmp_path / names[2]).is_dir()
+    monkeypatch.setattr("sys.argv", ["dopplergeist", "delete", names[2], "--jobs", str(tmp_path), "--yes"])
+    main()
+    assert not list(tmp_path.glob("*/")), capsys.readouterr()
+
+
+def test_delete_request_removes_only_that_job(service):
+    server, first = service
+    again = server.manager.wait(server.manager.search_again(first["job_id"])["job_id"])
+    status, _, body = call(server, "DELETE", f"/api/jobs/{again['job_id']}")
+    assert status == 200, body
+    assert call(server, "GET", f"/api/jobs/{again['job_id']}")[0] == 404
+    assert call(server, "DELETE", f"/api/jobs/{again['job_id']}")[0] == 404
+    assert call(server, "GET", f"/api/jobs/{first['job_id']}")[0] == 200
+
+
+def test_operator_settings_are_checked(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "operator.json"
+    path.write_text(json.dumps({"search_worker": 2}))
+    with pytest.raises(ValueError, match="unknown setting: search_worker. Did you mean search_workers"):
+        operator_config(path, False)
+    path.write_text(json.dumps({"cache_root": "cache", "flight_indexes": ["day.sqlite"], "terrain": {"rasters": ["dem.tif"]}}))
+    config = operator_config(path, False)
+    assert config == {"cache_root": str(tmp_path / "cache"), "flight_indexes": [str(tmp_path / "day.sqlite")],
+                      "terrain": {"rasters": [str(tmp_path / "dem.tif")]}}
 
 
 @pytest.mark.parametrize(("start", "end", "message"), [

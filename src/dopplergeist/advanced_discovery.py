@@ -1213,3 +1213,175 @@ def group_moving_contours(events):
         used.update(ids)
         decisions.append(dict(kind='measured_moving_harmonic_contour', seed=seed['event_id'], raw_event_ids=sorted(ids), independent_frequency_components=len(scales), trajectory_relationships=relationships, motion_evidence={e['event_id']: stats[e['event_id']] for e in members}, interpretation='Precisely shared moving harmonic contour; intrinsic FM versus physical Doppler remains unverified'))
     return (groups, decisions)
+
+
+# One pass gives every harmonic of a source the same curve in log frequency,
+# shifted by a constant level. The limits below are fractions of frequency.
+_CURVE_STEP_S = 0.5
+_CURVE_TOLERANCE = (0.006, 0.015)
+_CURVE_SAME_LEVEL = 0.008
+_CURVE_MIN_KEPT = 0.5
+_CURVE_MIN_SAMPLES = 5
+# Diagnostics of one tracked ridge that no longer describe a combined ridge.
+_TRACK_DIAGNOSTICS = ('support_fraction', 'fragment_count', 'max_observed_gap_s', 'frequency_drop_hz',
+                      'harmonic_count', 'fractional_excursion', 'variation_ratio', 'moving_fraction',
+                      'independent_visible_windows', 'median_verified_snr_db')
+
+
+def _curve_pieces(event, index):
+    """Measured samples of one ridge, split where it steps abruptly in frequency."""
+    a = ridge(event)
+    lf = np.log(a[:, 1])
+    step = np.abs(np.diff(lf))
+    # A steep pass has large steps too, but its neighbouring steps are similar.
+    cuts = np.flatnonzero(step > np.maximum(0.02, 3 * median_filter(step, size=7, mode='nearest'))) + 1
+    resolution = event['quality'].get('frequency_resolution_hz', 2.0)
+    pieces = []
+    for rows in np.split(np.arange(len(a)), cuts):
+        if len(rows) >= 3:
+            sigma = max(0.0015, 0.15 * resolution / float(np.median(a[rows, 1])))
+            pieces.append(dict(event=index, points=a[rows], log_f=lf[rows], sigma=sigma,
+                               tolerance=float(np.clip(3 * sigma, *_CURVE_TOLERANCE))))
+    return pieces
+
+
+def _between_measurements(t, value, grid):
+    """Interpolate between measurements at most one second apart, NaN elsewhere."""
+    right = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
+    supported = (grid >= t[0]) & (grid <= t[-1]) & (t[right] - t[right - 1] <= 1.01)
+    return np.where(supported, np.interp(grid, t, value), np.nan)
+
+
+def _common_level(values, tolerance):
+    """Centre and size of the densest cluster no wider than twice the tolerance."""
+    values = np.sort(values)
+    counts = np.searchsorted(values, values + 2 * tolerance, side='right') - np.arange(len(values))
+    first = int(np.argmax(counts))
+    return float(np.median(values[first:first + counts[first]])), int(counts[first])
+
+
+def _weighted_median(values, weights):
+    order = np.argsort(values, kind='stable')
+    mass = np.cumsum(weights[order])
+    return values[order[np.searchsorted(mass, mass[-1] / 2)]]
+
+
+def shared_curve(events):
+    """Fit ``log f_i(t) = level_i + curve(t)`` to the measured ridges of one group.
+
+    The curve is free: no speed, distance or straight pass is assumed. A level is
+    the most common offset, not an average, so a ridge that spends part of its
+    time on a neighbouring harmonic does not pull the others. Returns the pieces
+    that follow the common curve, each with its level, or None.
+    """
+    pieces = [piece for index, event in enumerate(events) for piece in _curve_pieces(event, index)]
+    if not pieces:
+        return None
+    first = np.floor(min(p['points'][0, 0] for p in pieces) / _CURVE_STEP_S)
+    last = np.ceil(max(p['points'][-1, 0] for p in pieces) / _CURVE_STEP_S)
+    grid = np.arange(first, last + 1) * _CURVE_STEP_S
+    image = np.stack([_between_measurements(p['points'][:, 0], p['log_f'], grid) for p in pieces])
+    seen = np.isfinite(image)
+    links = []
+    for i in range(len(pieces)):
+        for j in range(i + 1, len(pieces)):
+            both = seen[i] & seen[j]
+            if both.sum() < 4:
+                continue
+            level, count = _common_level(image[j, both] - image[i, both],
+                                         max(pieces[i]['tolerance'], pieces[j]['tolerance']))
+            if count >= max(4, 0.6 * both.sum()):
+                links.append((-count, i, j, level))
+    # Connect the pieces through their longest agreements first.
+    owner = np.arange(len(pieces))
+    level = np.zeros(len(pieces))
+    for _, i, j, difference in sorted(links):
+        if owner[i] != owner[j]:
+            moved = owner == owner[j]
+            level[moved] += level[i] + difference - level[j]
+            owner[moved] = owner[i]
+    samples = np.array([len(p['points']) for p in pieces])
+    member = owner == max(sorted(set(owner.tolist())), key=lambda name: samples[owner == name].sum())
+    weight = np.array([1 / p['sigma'] for p in pieces])
+    for _ in range(8):
+        shifted = np.where(seen & member[:, None], image - level[:, None], np.nan)
+        curve = np.full(len(grid), np.nan)
+        for column in np.flatnonzero(np.isfinite(shifted).any(axis=0)):
+            rows = np.flatnonzero(np.isfinite(shifted[:, column]))
+            curve[column] = _weighted_median(shifted[rows, column], weight[rows])
+        known = np.isfinite(curve)
+        previous = level.copy()
+        for k, piece in enumerate(pieces):
+            both = seen[k] & known
+            member[k] = both.sum() >= 3
+            if member[k]:
+                level[k], count = _common_level(image[k, both] - curve[both], piece['tolerance'])
+                member[k] = count >= max(3, 0.6 * both.sum())
+        if not member.any():
+            return None
+        if np.max(np.abs(level - previous)) < 1e-5:
+            break
+    kept = []
+    for k in np.flatnonzero(member):
+        piece = pieces[k]
+        error = piece['log_f'] - level[k] - np.interp(piece['points'][:, 0], grid[known], curve[known])
+        good = np.abs(error) <= piece['tolerance']
+        if good.sum() >= 3 and good.mean() >= 0.6:
+            kept.append(dict(event=piece['event'], points=piece['points'][good], level=float(level[k])))
+    if sum(len(p['points']) for p in kept) < _CURVE_MIN_KEPT * sum(len(e['ridge']) for e in events):
+        return None
+    return dict(pieces=kept, time_s=grid[known], log_curve=curve[known])
+
+
+def reconcile_group(events):
+    """Replace one group's overlapping fragments by one measured ridge per harmonic.
+
+    Samples are kept as measured. Those that leave the group's shared curve, such
+    as a jump to a neighbouring harmonic or a hook at the start, are dropped.
+    Returns the ridges and a report, or None when the group is not one curve.
+    """
+    model = shared_curve(events)
+    if model is None:
+        return None
+    levels = []
+    for piece in sorted(model['pieces'], key=lambda p: p['level']):
+        if levels and piece['level'] - levels[-1][-1]['level'] <= _CURVE_SAME_LEVEL:
+            levels[-1].append(piece)
+        else:
+            levels.append([piece])
+    ridges, combined = [], {}
+    for members in levels:
+        points = np.concatenate([p['points'] for p in members])
+        points = points[np.lexsort((-points[:, 2], points[:, 0]))]
+        points = points[np.unique(points[:, 0], return_index=True)[1]]
+        if len(points) < _CURVE_MIN_SAMPLES:
+            continue
+        counts = np.bincount([p['event'] for p in members], weights=[len(p['points']) for p in members])
+        source = events[int(np.argmax(counts))]
+        sources = [events[k] for k in np.flatnonzero(counts)]
+        level = float(np.average([p['level'] for p in members], weights=[len(p['points']) for p in members]))
+        event_id = source['event_id']
+        if event_id in combined:
+            event_id += f'-level-{len(ridges) + 1}'
+        combined[event_id] = sorted(e['event_id'] for e in sources)
+        quality = {k: v for k, v in source['quality'].items() if k not in _TRACK_DIAGNOSTICS}
+        quality.update(level=level, support_fraction=len(points) / (np.ptp(points[:, 0]) / 0.5 + 1),
+                       independent_visible_windows=len(points),
+                       median_verified_snr_db=float(np.median(points[:, 2])))
+        ridges.append(dict(source, event_id=event_id, quality=quality,
+            start_s=max(min(e['start_s'] for e in sources), float(points[0, 0] - 0.25)),
+            end_s=min(max(e['end_s'] for e in sources), float(points[-1, 0] + 0.25)),
+            band_hz=[float(points[:, 1].min()), float(points[:, 1].max())],
+            ridge=[dict(time_s=float(a), frequency_hz=float(b), weight=float(c)) for a, b, c in points]))
+    if not ridges:
+        return None
+    lowest = min(e['quality']['level'] for e in ridges)
+    for event in ridges:
+        event['quality'].update(episode_frequency_scale=float(np.exp(event['quality'].pop('level') - lowest)),
+                                harmonic_count=float(len(ridges)))
+    used = {name for names in combined.values() for name in names}
+    return ridges, dict(combined_ridges=combined,
+        unused_ridges=sorted(e['event_id'] for e in events if e['event_id'] not in used),
+        kept_samples=sum(len(p['points']) for p in model['pieces']),
+        group_samples=sum(len(e['ridge']) for e in events),
+        scope='Shared acoustic shape only; source identity and physical motion unverified')

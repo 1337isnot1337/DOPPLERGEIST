@@ -36,7 +36,7 @@ def guidance(result, decision=None):
 
     if reason == "recording_time_required" and "time_window" in result.get("required_fields", []):
         add("recording_time", "The recording start time is not established.",
-            "Add a defensible UTC window for the start of the original recording with \"Add the recording time\" or `dopplergeist search`. The curves need not be measured again.",
+            "Add the earliest and latest UTC time at which the recording could have started, with \"Add the recording time\" or `dopplergeist search`. The curves need not be measured again.",
             ["result.json#/reason_code", "result.json#/required_fields"])
 
     if (reason == "unreconciled_discovery_group" and result.get("status") == "inconclusive"

@@ -492,6 +492,25 @@ class JobManager:
                 return current
             return result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
 
+    def delete(self, job_id):
+        """Delete a stopped job with its recording, results and reviews."""
+        with self._mutex:
+            directory = self.directory(job_id)
+            if self.get(job_id)["status"] not in TERMINAL or job_id in self._threads:
+                raise ValueError("Stop the job before you delete it")
+            # Jobs from reviewed curves read their images and audio from the job that was reviewed.
+            users = []
+            for path in self.root.glob("*/request.json"):
+                with suppress(OSError, ValueError, AttributeError):
+                    if read_json(path).get("review_source_job_id") == job_id and path.parent != directory:
+                        users.append(path.parent.name)
+            if users:
+                raise ValueError(f"Job {users[0]} still uses the audio of this job. Delete that job first")
+            # Rename first, so that an interrupted deletion never leaves half a job in the list.
+            removed = self.root / f".deleted-{job_id}"
+            directory.rename(removed)
+            shutil.rmtree(removed)
+
     def resume(self, job_id):
         """Explicitly continue a stopped job after its complete audio checkpoint."""
         with self._mutex:
