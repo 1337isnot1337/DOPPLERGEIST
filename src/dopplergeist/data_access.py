@@ -29,7 +29,7 @@ import requests
 
 from .geometry import Track
 from .terrain import _glo90_tile_degrees
-from .tracks import _segment_velocity, adsblol_frame
+from .tracks import _segment_motion, adsblol_frame
 
 try:
     from ._native_index import payload_columns as _native_payload_columns
@@ -71,7 +71,7 @@ def _staging_rows(frame):
 
 
 def _frame_track(name, frame):
-    velocity, inferred = _segment_velocity(frame)
+    lat, lon, altitude, velocity, inferred = _segment_motion(frame)
     codes = {str(value).strip().upper() for value in frame.typecode.to_numpy()
              if value is not None and str(value).strip() and str(value).lower() != "nan"} if "typecode" in frame else set()
     labels = {str(value).strip().lower() for value in frame.aircraft_class.to_numpy()
@@ -80,8 +80,7 @@ def _frame_track(name, frame):
     label = "jet" if "jet" in labels else next(iter(labels)) if len(labels) == 1 else "unclassified"
     if len(codes) > 1:
         label = "jet" if label == "jet" else "unclassified"
-    track = Track(name, frame.time_s.to_numpy(), frame.lat.to_numpy(), frame.lon.to_numpy(), frame.alt_m.to_numpy(),
-                  code, velocity)
+    track = Track(name, frame.time_s.to_numpy(), lat, lon, altitude, code, velocity)
     track.altitude_basis = frame.altitude_basis.tolist() if "altitude_basis" in frame else ["unspecified"] * len(frame)
     track.aircraft_class = label
     track.velocity_inferred_components = inferred
@@ -134,7 +133,7 @@ class _IndexColumns:
 def _payload_frame(records):
     """Avoid pandas construction for canonical float64/string index records.
 
-    Both paths still use _frame_track and _segment_velocity. Restrict this
+    Both paths still use _frame_track and _segment_motion. Restrict this
     shortcut to representations whose pandas column conversion is exact;
     mixed schemas, integer position fields and unusual labels keep pandas'
     original dtype inference and failure behavior.
@@ -172,7 +171,7 @@ def _payload_frame(records):
 
 _CANONICAL_FRAME_TRACK = _frame_track
 _CANONICAL_PAYLOAD_FRAME = _payload_frame
-_CANONICAL_SEGMENT_VELOCITY = _segment_velocity
+_CANONICAL_SEGMENT_MOTION = _segment_motion
 _CANONICAL_TRACK = Track
 _PREPARED_ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
@@ -679,9 +678,8 @@ def _flight_segments(flight, rows, max_gap_s, namespace):
         if len(chunk) < 3:
             continue
         name = flight + (f"@{namespace}" if namespace else "") + (f":{index}" if groups.max() else "")
-        velocity, _ = _segment_velocity(chunk)
-        track = Track(name, chunk.time_s.to_numpy(), chunk.lat.to_numpy(), chunk.lon.to_numpy(),
-                      chunk.alt_m.to_numpy(), "", velocity)
+        lat, lon, altitude, velocity, _ = _segment_motion(chunk)
+        track = Track(name, chunk.time_s.to_numpy(), lat, lon, altitude, "", velocity)
         payload = gzip.compress(chunk.to_json(orient="records", double_precision=15).encode(), compresslevel=6, mtime=0)
         segments.append((name, float(chunk.time_s.iloc[0]), float(chunk.time_s.iloc[-1]),
                          payload, hashlib.sha256(payload).hexdigest(), _continuous_bounds(track)))
@@ -806,7 +804,7 @@ class FlightIndex:
             return pickle.loads(cached)
         track = None
         if (prepared is not None and _frame_track is _CANONICAL_FRAME_TRACK
-                and _segment_velocity is _CANONICAL_SEGMENT_VELOCITY
+                and _segment_motion is _CANONICAL_SEGMENT_MOTION
                 and _payload_frame is _CANONICAL_PAYLOAD_FRAME
                 and Track is _CANONICAL_TRACK and np.geterr() == _PREPARED_ERROR_POLICY):
             source_hash, packed, packed_hash = prepared
@@ -867,7 +865,7 @@ class FlightIndex:
         count = size = 0
         last_report = time.monotonic()
         if (_frame_track is not _CANONICAL_FRAME_TRACK
-                or _segment_velocity is not _CANONICAL_SEGMENT_VELOCITY
+                or _segment_motion is not _CANONICAL_SEGMENT_MOTION
                 or _payload_frame is not _CANONICAL_PAYLOAD_FRAME
                 or Track is not _CANONICAL_TRACK or np.geterr() != _PREPARED_ERROR_POLICY):
             return {"version": 1, "builder": None, "tracks": count, "bytes": size}
