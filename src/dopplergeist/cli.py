@@ -1,5 +1,6 @@
 import argparse
 from contextlib import suppress
+from difflib import get_close_matches
 import json
 import math
 import os
@@ -16,10 +17,29 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
+OPERATOR_SETTINGS = {
+    "cache_root", "discovery", "filters", "flight_indexes", "max_acquisition_days", "max_distance_m", "offline",
+    "plot_event_details", "refine_finalists", "refine_radius_m", "resume_legacy_first_batch", "search_budget",
+    "search_workers", "sound_speed_mps", "spectral_comparison", "terrain"}
+
+
 def operator_config(path, online, saved=None):
     config = json.loads(Path(path).read_text()) if path else dict(saved or {})
     if not isinstance(config, dict):
         raise ValueError("Operator configuration must be a JSON object")
+    if path:
+        for name in config.keys() - OPERATOR_SETTINGS:
+            similar = get_close_matches(name, OPERATOR_SETTINGS, 1)
+            raise ValueError(f"{path} has an unknown setting: {name}." +
+                             (f" Did you mean {similar[0]}?" if similar else ""))
+        # The job keeps these paths, and may be searched again from another folder.
+        for section, name in ((config, "cache_root"), (config, "flight_indexes"),
+                              (config.get("terrain"), "rasters"), (config.get("terrain"), "geoid_raster")):
+            value = section.get(name) if isinstance(section, dict) else None
+            if isinstance(value, str):
+                section[name] = os.path.abspath(value)
+            elif isinstance(value, list):
+                section[name] = [os.path.abspath(item) if isinstance(item, str) else item for item in value]
     if online:
         config.setdefault("cache_root", str(Path.home() / ".cache" / "dopplergeist"))
         config["offline"] = False
@@ -315,6 +335,10 @@ def run_command():
     cancel_target.add_argument("--server-url",default="http://127.0.0.1:8765",
                                help="Base URL of the service managing this job")
     cancel_target.add_argument("--jobs",help="Persistent job directory for cooperative cancellation")
+    delete=sub.add_parser("delete",help="Delete a saved job with its recording and results")
+    delete.add_argument("job_id",type=job_identifier)
+    delete.add_argument("--jobs",default="jobs",help="Persistent job directory")
+    delete.add_argument("--yes",action="store_true",help="Delete without asking")
     resume=sub.add_parser("resume",help="Resume a stopped job after completed audio discovery")
     resume.add_argument("job_id",type=job_identifier)
     resume.add_argument("--jobs",default="jobs")
@@ -550,6 +574,30 @@ def run_command():
         else:
             value=post_job_action(args.server_url,args.job_id,"cancel",parser)
         print(json.dumps(value,indent=2))
+    elif args.command=="delete":
+        from .job_summary import describe_job, job_table
+        from .jobs import JobManager
+        directory=Path(args.jobs)/args.job_id
+        if not (directory/"result.json").is_file():
+            parser.error(f"No job {args.job_id} in {Path(args.jobs).resolve()}")
+        if not args.yes:
+            print("\n".join(job_table([describe_job(directory)])))
+            try:
+                answer=input("Delete this job with its recording, results and reviews? This cannot be undone. [y/N] ")
+            except EOFError:
+                parser.error("Nothing was deleted. Add --yes to delete without a question.")
+            if answer.strip().lower() not in {"y","yes"}:
+                print("Nothing was deleted.")
+                return
+        try:
+            manager=JobManager(args.jobs)
+            try:
+                manager.delete(args.job_id)
+            finally:
+                manager.close()
+        except (KeyError,OSError,ValueError) as exc:
+            parser.error(f"Could not delete job {args.job_id}: {exc}")
+        print(f"Deleted job {args.job_id}")
     elif args.command=="resume":
         if args.server_url:
             value=post_job_action(args.server_url,args.job_id,"resume",parser)

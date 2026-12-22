@@ -347,6 +347,9 @@ class Handler(BaseHTTPRequestHandler):
                 if (parse_qs(urlsplit(self.path).query).get("known_events") or [None])[0] == version:
                     shown.pop("events", None)
                 return self._reply(shown)
+            if self.command == "DELETE" and len(parts) == 3:
+                manager.delete(job_id)
+                return self._reply({"deleted": job_id})
             if self.command == "GET" and parts[3:] == ["reviews"]:
                 return self._reply(read_reviews(manager.directory(job_id)))
             if self.command == "GET" and parts[3:] == ["review-export"]:
@@ -642,6 +645,7 @@ class Handler(BaseHTTPRequestHandler):
 
     do_GET = _handle
     do_POST = _handle
+    do_DELETE = _handle
 
 
 def serve(root, config=None, *, host="127.0.0.1", port=8765, max_runtime_s=3600, max_upload_bytes=100*1024*1024):

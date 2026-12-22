@@ -41,6 +41,10 @@ leave out keep their saved values. If the saved audio analysis cannot be verifie
 for example because an upgrade changed the detector, the new job says so and
 measures the saved upload again. Review marks then stay with the original job.
 
+**Delete job** and `dopplergeist delete JOB_ID` remove a stopped job with its recording,
+results and reviews. This cannot be undone. A job whose curves you reviewed and analyzed
+again supplies the audio of the later job, so delete the later one first.
+
 Completed scored fine-grid pieces are also saved and reused when their scoring and
 retention evidence match. Fine-stage checkpoint reuse currently requires the
 same effective search worker count; use a new output directory if that count
@@ -336,6 +340,7 @@ available for saved jobs and API clients: it starts a new job with
   `submitted_at` and `events_version` added for display. Send that version back as
   `?known_events=VERSION` to leave out `events` while they are unchanged.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
+- `DELETE /api/jobs/{id}`: delete a stopped job with its recording, results and reviews.
 - `POST /api/jobs/{id}/search`: search a stopped job's recording again in a new job.
   JSON body with optional `time_window` and `search`, in the same form as the
   upload request; omitted fields keep the saved values, and `"time_window": null`
@@ -503,7 +508,8 @@ counterfactual controls before it can claim measured guidance benefit.
 `--online` requires no JSON configuration: it uses the per-user cache and public
 providers automatically. For a different cache location, existing indexes, or
 custom budgets, provide an operator config with `--config`; `--online` enables
-network acquisition while retaining the configured cache path. Users upload
+network acquisition while retaining the configured cache path. An unknown setting is
+an error. Relative paths start at the folder in which you run the command. Users upload
 audio without choosing trajectory files. The acquisition path delegates to
 `data_access.acquire_inputs`:
 
