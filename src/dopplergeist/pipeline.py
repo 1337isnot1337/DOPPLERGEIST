@@ -168,13 +168,15 @@ def merge_blocks(results):
     return ranked,unknown,reported,unreported
 
 
-def run(config_path,output_dir):
+def run(config_path,output_dir,type_database=None):
     began=time.monotonic()
     code_root=Path(__file__).resolve().parents[1]
     implementation=implementation_provenance(code_root)
     config_path=Path(config_path).resolve()
     config_bytes=config_path.read_bytes()
     config=json.loads(config_bytes)
+    if type_database is not None:
+        config["type_database"]=str(Path(type_database).resolve())
     provenance=RunProvenance(config_path,config_bytes)
     provenance.collect_declared_inputs(config)
     output=Path(output_dir).resolve()
@@ -249,7 +251,9 @@ def run(config_path,output_dir):
     if len({t.id for t in tracks})!=len(tracks):
         raise ValueError("Flight IDs must identify unique imported trajectory segments")
     if not tracks:
-        raise ValueError("No usable flight trajectories")
+        unknown=sum(len(report["unknown_types_excluded"]) for report in imports)
+        raise ValueError("No usable flight trajectories"+(f": the engine type of {unknown} aircraft is not known. "
+            "The type table must name propeller aircraft. Use --types with icao_aircraft_types.js" if unknown else ""))
     ground=config["terrain"]
     geoid=local(ground["geoid_raster"]) if ground.get("geoid_raster") else None
     terrain=(CopernicusTerrain(local(ground["copernicus_cache"]),geoid) if ground.get("copernicus_cache") else

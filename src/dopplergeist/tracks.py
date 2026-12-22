@@ -237,14 +237,16 @@ def load_tracks(path, max_gap_s=30.0, type_database=None, bounds=None, time_rang
     if "flight_id" not in df:
         df["flight_id"] = path.stem
     df["time_s"] = df.time_s.map(unix_time)
-    types = {}
-    if type_database:
+    from .aircraft_types import load_classes, track_class
+    types, classes = {}, {}
+    if type_database and Path(type_database).suffix.lower() != ".csv":
+        # The public ICAO dictionary, icao_aircraft_types.js or .json.
+        classes, _ = load_classes(type_database)
+    elif type_database:
         # ICAO doc8643-style CSV: designator and engine_type (Jet/Turboprop/Piston).
         table = pd.read_csv(type_database).fillna("")
         types = dict(zip(table.designator, table.engine_type.str.lower()))
     from types import SimpleNamespace
-    from .aircraft_types import track_class
-    classes = {}
     for code, value in types.items():
         if value in ("jet", "j", "turbofan", "turbojet"):
             classes[str(code).upper()] = "jet"
