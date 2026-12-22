@@ -38,7 +38,7 @@ class PreparedEvents(list):
     def __init__(self, settings=(), *, shape_exclusions=()):
         super().__init__(settings)
         self.shape_exclusions = tuple(shape_exclusions)
-        self.all_event_groups_considered = not self.shape_exclusions
+        self.all_event_groups_considered = all(item.get("inside_group") for item in self.shape_exclusions)
 
     def shape_limitations(self):
         """Return one compact description per excluded proposal or ridge."""
@@ -552,8 +552,40 @@ def _group_samples(group_id, members, reference):
     return t, f, w
 
 
+def _fragment_groups(settings, measurements):
+    """Return ``{index: reason}`` for groups that are only a fragment beside a full pass.
+
+    Each group counts at most 1 in the score, whatever its length, so a fragment
+    could outweigh the pass. Two kinds are left out. A group that lies mostly
+    inside one at least twice as long is most likely the same pass, measured on a
+    harmonic that was grouped wrongly. A group whose tone hardly falls says little
+    about the place: the fit allows 2 % of source drift, so less than three times
+    that is not clearly motion. It is left out only beside a group that falls more.
+    Length alone is no reason, because a short second flyover is real evidence.
+    """
+    spans = [(event["start_s"], event["end_s"]) for event in settings]
+    falls = []
+    for _, frequency, _, _ in measurements:
+        low, high = np.quantile(frequency, [0.05, 0.95])
+        falls.append(high / low - 1)
+    kept, fragments = [], {}
+    for index in sorted(range(len(spans)), key=lambda i: spans[i][0] - spans[i][1]):
+        length = spans[index][1] - spans[index][0]
+        if falls[index] < 0.06 <= max(falls):
+            fragments[index] = "its tone falls too little to show where the aircraft passed"
+        elif any(spans[k][1] - spans[k][0] >= 2 * length and _mostly_inside(spans[index], spans[k]) for k in kept):
+            fragments[index] = "it lies inside a flyover at least twice as long"
+        else:
+            kept.append(index)
+    return fragments
+
+
+def _mostly_inside(inner, outer):
+    return min(inner[1], outer[1]) - max(inner[0], outer[0]) >= 0.5 * (inner[1] - inner[0])
+
+
 def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_shapes=False,
-                   skip_unusable_groups=False):
+                   skip_unusable_groups=False, leave_out_fragments=False):
     """Adapt contract ridge points to existing search inputs without truth hints.
 
     Keep every ridge in a canonical group as evidence for one proposal. Measured
@@ -578,6 +610,10 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_s
     A group whose ridges do not share one curve, or that has too few samples,
     raises. With ``skip_unusable_groups`` it is recorded in ``shape_exclusions``
     instead, and the call raises only when no usable group remains.
+
+    ``leave_out_fragments`` drops the groups named by :func:`_fragment_groups` and
+    records them in ``shape_exclusions``. ``inside_group`` names the kept group
+    that covers most of the fragment's time, or is None when no kept group does.
     """
     from .ridge_overlap import reused_ridge_observations
 
@@ -642,6 +678,18 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_s
         settings.append(event)
         measurements.append((RidgeTimes(t), f, w, {}))
         retained_groups.append((group_id, members))
+    if leave_out_fragments:
+        fragments = _fragment_groups(settings, measurements)
+        kept = [i for i in range(len(settings)) if i not in fragments]
+        for index, reason in fragments.items():
+            span = (settings[index]["start_s"], settings[index]["end_s"])
+            shape_exclusions.append({
+                "group_id": retained_groups[index][0], "kind": "fragment", "reason": reason,
+                "inside_group": next((retained_groups[k][0] for k in kept if _mostly_inside(
+                    span, (settings[k]["start_s"], settings[k]["end_s"]))), None),
+                "invalid_ridges": sorted(settings[index]["event_ids"])})
+        settings, measurements, retained_groups = (
+            [values[i] for i in kept] for values in (settings, measurements, retained_groups))
     # Match the prepared settings exactly: ineligible episodes have no setting
     # and must not shift the indices used to attach reused-observation conflicts.
     for index, (first_id, first_members) in enumerate(retained_groups):

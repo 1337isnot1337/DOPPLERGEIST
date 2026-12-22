@@ -700,7 +700,9 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     max_distance = float(config.get("max_distance_m", 20000.0))
     try:
         prepared, measurements = prepare_events(events, c=c, max_distance_m=max_distance,
-                                                skip_unusable_groups=True)
+                                                skip_unusable_groups=True,
+                                                # Groups that the user chose are searched as they are.
+                                                leave_out_fragments=not request.get("reviewed_groups"))
     except (UnreconciledHarmonicGroup, InsufficientRidgeSamples) as exc:
         raise UnreconciledDiscovery(
             f"Acoustic proposals could not be reconciled for matching: {exc}. "
@@ -853,10 +855,25 @@ def _coverage(request, search, config, *, review_failures=()):
         limitations.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
     shape_exclusions = search.get("shape_exclusions")
     if isinstance(shape_exclusions, list) and shape_exclusions:
-        search_complete = False
         unusable = [item for item in shape_exclusions
                     if isinstance(item, dict) and item.get("kind") == "unusable_group"]
-        gated = [item for item in shape_exclusions if item not in unusable]
+        fragments = [item for item in shape_exclusions
+                     if isinstance(item, dict) and item.get("kind") == "fragment"]
+        gated = [item for item in shape_exclusions if item not in unusable and item not in fragments]
+        inside = [item for item in fragments if item.get("inside_group")]
+        apart = len(fragments) - len(inside)
+        if unusable or gated or apart:
+            search_complete = False
+        if inside:
+            limitations.append(
+                f"{len(inside)} short group{'' if len(inside) == 1 else 's'} of Doppler curves during a longer flyover "
+                f"{'was' if len(inside) == 1 else 'were'} left out of the location search. "
+                "The longer flyover was searched.")
+        if apart:
+            limitations.append(
+                f"{apart} group{'' if apart == 1 else 's'} of Doppler curves {'was' if apart == 1 else 'were'} left out of "
+                "the location search, because the tone falls too little to show where the aircraft passed. "
+                "It could be another flyover.")
         if unusable:
             limitations.append(
                 f"{len(unusable)} group{'' if len(unusable) == 1 else 's'} of Doppler curves could not be used "
@@ -1198,7 +1215,13 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
                       "The result could not be checked against the configured regional boundaries.")
     write_json(output / "refined-candidates.json", {"ranked": rows, "matching_diagnostics": diagnostics})
     decision_progress(1.0, "Refinement complete; applying inconclusive and uncertainty gates.")
-    decision = decide_location(events, candidates, state["coverage"], matching_diagnostics=diagnostics)
+    # Fragments were not searched. They are neither unexplained flyovers nor evidence for a place.
+    fragments = {event_id for item in search.get("shape_exclusions", ()) if item.get("kind") == "fragment"
+                 for event_id in item["invalid_ridges"]}
+    decision = decide_location([event for event in events if event["event_id"] not in fragments],
+                               candidates, state["coverage"], matching_diagnostics=diagnostics)
+    if fragments:
+        decision["diagnostics"]["left_out_event_ids"] = sorted(fragments)
     decision.setdefault("candidates", candidates)
     if config.get("spectral_comparison") is not None:
         spectral = _compare_retained_spectra(recording, rows, prepared_events, indexes, config, start_window)
