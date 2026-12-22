@@ -236,7 +236,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     provenance["searched_ridges"] = len(events)
     state["events"] = events
     if recording.time_status == "needs_input":
-        return finish("needs_input", "recording_time_required", "Supply a defensible UTC window for the start of this recording. File creation and upload times are not recording clocks.", required_fields=["time_window"])
+        return finish("needs_input", "recording_time_required", "Add when this recording started, in UTC, to search for a location. File creation and upload times are not recording clocks.", required_fields=["time_window"])
     if not events:
         if excluded_event_ids:
             return finish("inconclusive", "no_supported_events", "All discovered acoustic proposals were excluded by review.")

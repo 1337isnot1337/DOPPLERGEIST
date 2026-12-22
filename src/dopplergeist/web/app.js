@@ -159,11 +159,26 @@ function renderCoverage(coverage, status) {
   container.append(card);
 }
 async function api(path, options) {
-  const response = await fetch(path, options);
+  let response;
+  try { response = await fetch(path, options); }
+  catch (_) { throw new Error('the service did not answer. Check that it is still running'); }
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
   return value;
 }
+let connectionLost = false;
+
+function showError(message = '') {
+  $('connection').textContent = message;
+  $('group-focus-error').textContent = $('group-focus')?.open ? message : '';
+}
+
+function uploadError(message, field) {
+  $('upload-error').textContent = message;
+  $('upload-error').scrollIntoView({block: 'nearest'});
+  if (field) $(field).focus();
+}
+
 // The service draws one missing curve image at a time, and a browser opens only about six
 // connections to a host. Asking for one at a time keeps the page responsive.
 const waitingImages = [];
@@ -268,7 +283,7 @@ async function refreshEvidence(id, value, force = false) {
     renderEvents(value);
   } catch (error) {
     evidenceKey = '';
-    if (id === activeJob) $('connection').textContent = `Could not read curve evidence: ${error.message}`;
+    if (id === activeJob) showError(`Could not read curve evidence: ${error.message}`);
   }
 }
 
@@ -335,8 +350,10 @@ function formatDuration(seconds) {
   return `${s} s`;
 }
 
+const shortTime = value => value.replace('T', ' ').replace(/(\.\d+)?Z$/, '');
+
 function stageLabel(value) {
-  if (terminal.has(value.status)) return value.stage || '';
+  if (terminal.has(value.status)) return '';
   if (value.status === 'queued') return 'Waiting in queue';
   const index = STAGES.findIndex(([name]) => name === value.stage);
   const label = index < 0 ? (value.stage || '').replaceAll('_', ' ')
@@ -357,7 +374,7 @@ function candidateCard(candidate, index) {
   } else facts.append(node('span', 'Location uncertainty was not established.'));
   card.append(facts);
   const trip = node('p', undefined, 'candidate-trip');
-  trip.append(node('span', `Flights: ${candidate.flight_ids.join(', ')}`));
+  trip.append(node('span', `Flights: ${[...new Set(candidate.flight_ids)].join(', ')}`));
   trip.append(node('span', `Recording start: ${candidate.recording_start_utc}`));
   card.append(trip);
   const links = node('div', undefined, 'candidate-links');
@@ -381,7 +398,7 @@ function hypothesisPopup(candidate, rank) {
   popup.append(node('p', `${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
   popup.append(node('p', `Score ${candidate.score.toPrecision(5)} (relative rank, not a probability)`));
   if (candidate.flight_ids?.length) {
-    popup.append(node('p', `Flights: ${candidate.flight_ids.join(', ')}`));
+    popup.append(node('p', `Flights: ${[...new Set(candidate.flight_ids)].join(', ')}`));
   }
   return popup;
 }
@@ -489,6 +506,8 @@ function restoreForm(values) {
 }
 
 async function startSearchAgain(id) {
+  if (!id) return;
+  if (searchAgainJob === id) { showSearchAgainForm(); return; }
   let saved, profile;
   try {
     saved = await api(artifactUrl(id, 'request.json'));
@@ -496,7 +515,7 @@ async function startSearchAgain(id) {
     profile = countryProfiles.find(item => (country ? item.country === country : item.coverage === coverage));
     if (!profile) throw new Error('its search area is not offered by this service');
   } catch (error) {
-    if (id === activeJob) $('connection').textContent = `The saved time and area cannot be used: ${error.message}.`;
+    if (id === activeJob) showError(`The saved time and area cannot be used: ${error.message}.`);
     return;
   }
   if (id !== activeJob) return;
@@ -516,6 +535,10 @@ async function startSearchAgain(id) {
   $('country').value = profile.country;
   areaControl?.refreshCountry(true);
   if (saved.search.bounds_wsen) areaControl?.setBounds(saved.search.bounds_wsen, true);
+  showSearchAgainForm();
+}
+
+function showSearchAgainForm() {
   $('upload-heading').scrollIntoView({block: 'start'});
   $('start').focus({preventScroll: true});
 }
@@ -540,9 +563,19 @@ function stopSearchAgain() {
 
 function renderRequired(value) {
   const required = $('required');
-  required.hidden = !value.required_fields?.length;
+  const uncombined = value.reason_code === 'unreconciled_discovery_group' && !value.group_review;
+  const noCurves = Array.isArray(value.events) && !value.events.length;
+  required.hidden = !value.required_fields?.length && !uncombined;
   required.replaceChildren();
   if (required.hidden) return;
+  if (uncombined) {
+    required.append(node('p', 'The curves could not be combined into one flyover automatically, so no location was searched. In the table below, mark the groups that follow an aircraft as Good, then choose "Analyze good groups".'));
+    return;
+  }
+  if (noCurves) {
+    required.append(node('p', 'No aircraft curves were found in this recording, so a recording time cannot help yet. A longer or clearer part of the original recording may contain a flyover that can be measured.'));
+    return;
+  }
   const time = value.required_fields.includes('time_window');
   required.append(node('p', time
     ? 'The curves are measured and saved. To search for a location, add when the recording started.'
@@ -582,6 +615,9 @@ function leaveJob() {
   renderedJob = null;
   if (typeof eventsSignature !== 'undefined') eventsSignature = '';
   setJobMode(false);
+  showError();
+  for (const id of ['search-again', 'cancel', 'resume']) $(id).hidden = true;
+  $('recent').querySelector('[aria-current]')?.removeAttribute('aria-current');
   $('job').hidden = true;
   $('empty').hidden = false;
   $('group-review').replaceChildren();
@@ -599,11 +635,21 @@ function leaveJob() {
 }
 
 function render(value) {
+  const before = renderedJob;
   const changed = renderedJob?.job_id !== value.job_id || renderedJob.status !== value.status;
   renderedJob = value;
   if (changed) void renderRecent();
   setJobMode(true);
   $('empty').hidden = true; $('job').hidden = false;
+  $('job').dataset.status = value.status;
+  const window = value.recording?.time_window, area = value.coverage?.requested_area;
+  const country = area && countryProfiles.find(item => (area.country ? item.country === area.country : item.coverage === area.coverage));
+  $('job-context').textContent = [
+    value.recording && formatDuration(value.recording.duration_s),
+    window && (window.start_utc === window.end_utc ? `started ${shortTime(window.start_utc)} UTC`
+      : `started between ${shortTime(window.start_utc)} and ${shortTime(window.end_utc)} UTC`),
+    country && `search area: ${area.bounds_wsen && String(area.bounds_wsen) !== String(country.bounds_wsen) ? 'part of ' : ''}${country.name}`,
+  ].filter(Boolean).join(' · ');
   $('job-id').textContent = value.filename || `JOB ${value.job_id.slice(0, 12)}`;
   $('job-id').title = `Job ${value.job_id}`;
   $('status').textContent = value.status.replaceAll('_', ' ');
@@ -650,15 +696,18 @@ function render(value) {
     const groups = value.group_review.groups?.length || 0;
     const targets = value.group_review.target_event_ids?.length || 0;
     const source = value.group_review.source_job_id ? ` from job ${value.group_review.source_job_id.slice(0, 12)}` : '';
-    assist.textContent = `Reviewed curve groups${source}: ${groups} good group${groups === 1 ? '' : 's'} re-measured and searched, ${targets} target${targets === 1 ? '' : 's'}. This is a user-assisted result.`;
+    assist.textContent = `Reviewed curve groups${source}: ${groups} good group${groups === 1 ? '' : 's'} re-measured${value.candidates?.length || value.coverage?.search_complete ? ' and searched' : ''}, ${targets} target${targets === 1 ? '' : 's'}. This is a user-assisted result.`;
     assist.hidden = false;
   } else {
     assist.textContent = ''; assist.hidden = true;
   }
   $('keyboard-help').hidden = GROUP_REVIEW_MODE;
-  void loadSourceReview(value);
-  renderEvents(value);
-  renderOverview(value);
+  // Rebuilding the table takes the keyboard focus away, so do it only for new curves.
+  if (changed || value.events !== before?.events) {
+    void loadSourceReview(value);
+    renderEvents(value);
+    renderOverview(value);
+  }
 }
 const svgNode = (tag, attributes = {}) => {
   const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -796,9 +845,16 @@ function groupBand(group) {
   return [low, high];
 }
 
+// Groups are numbered by their start. Merging must not renumber the others.
+function rawGroupIndex(value, groupId) {
+  return [...eventGroups(value)]
+    .map(([id, group], order) => ({id, order, start: groupStartTime(group)}))
+    .sort((left, right) => (left.start - right.start) || (left.order - right.order))
+    .findIndex(entry => entry.id === groupId);
+}
+
 function rawGroupShortLabel(value, groupId) {
-  const ids = [...eventGroups(value).keys()];
-  const index = ids.indexOf(groupId);
+  const index = rawGroupIndex(value, groupId);
   return index < 0 ? 'G?' : `G${index + 1}`;
 }
 
@@ -927,7 +983,7 @@ function orderedGroups(groups, jobId) {
 }
 
 const GROUP_COLORS = ['#39ff14', '#00e5ff', '#ffe600', '#ff3df2', '#ff7a00',
-  '#ffffff', '#7cff9b', '#00ffb3', '#ff5c8a', '#b6ff00', '#00b3ff', '#ffb000'];
+  '#a99bff', '#7cff9b', '#00ffb3', '#ff5c8a', '#b6ff00', '#00b3ff', '#ffb000'];
 const svgElement = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
 
 function groupIdentityEntries(value) {
@@ -953,9 +1009,9 @@ function groupReviewFor(groupId, value = renderedJob) {
 }
 
 function groupShortLabel(value, groupId) {
-  const index = groupIdentityEntries(value).findIndex(entry => entry.groupId === groupId);
-  const entry = groupIdentityEntries(value)[index];
-  return index < 0 ? 'G?' : `${entry?.merged ? 'M' : 'G'}${index + 1}`;
+  const merged = groupIdentityEntries(value).filter(entry => entry.merged)
+    .findIndex(entry => entry.groupId === groupId);
+  return merged < 0 ? rawGroupShortLabel(value, groupId) : `M${merged + 1}`;
 }
 
 function groupStateLabel(state) {
@@ -965,8 +1021,9 @@ function groupStateLabel(state) {
 function groupColor(groupId, value = renderedJob) {
   const state = groupReviewFor(groupId, value);
   if (state.real_curve === 'bad') return '#69747a';
-  const index = groupIdentityEntries(value).findIndex(entry => entry.groupId === groupId);
-  return index < 0 ? GROUP_COLORS[0] : GROUP_COLORS[index % GROUP_COLORS.length];
+  const entry = groupIdentityEntries(value).find(item => item.groupId === groupId);
+  const index = rawGroupIndex(value, entry?.merged ? entry.memberIds[0] : groupId);
+  return GROUP_COLORS[Math.max(0, index) % GROUP_COLORS.length];
 }
 
 function overviewFreqY(meta, frequency) {
@@ -1135,7 +1192,8 @@ function drawOverview(value) {
           if (current.length) segments.push(current);
           current = [];
         }
-        current.push(ridge[index]);
+        // A curve outside the image must not appear as a line along its edge.
+        if (ridge[index].frequency_hz >= meta.frequency_hz[0] && ridge[index].frequency_hz <= meta.frequency_hz[1]) current.push(ridge[index]);
       }
       if (current.length) segments.push(current);
       for (const segment of segments) {
@@ -1166,13 +1224,19 @@ function drawOverview(value) {
     }
     svg.append(groupNode);
   }
+  // The drawing is stretched to the image, so undo that for the text.
+  const stack = $('overview-image-stack');
+  const scaleX = meta.width / (parseFloat(stack.style.width) || meta.width);
+  const scaleY = meta.height / (parseFloat(stack.style.height) || meta.height);
   for (const entry of entries) {
-    const first = entry.group.find(event => (event.ridge || []).length);
+    const first = entry.group.find(event => event.ridge?.length && event.ridge[0].frequency_hz >= meta.frequency_hz[0]);
     if (!first) continue;
     const point = first.ridge[0];
     const label = svgElement('text');
-    label.setAttribute('x', (point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width + 4);
-    label.setAttribute('y', overviewFreqY(meta, point.frequency_hz) - 5);
+    const x = (point.time_s - meta.start_s) / (meta.end_s - meta.start_s) * meta.width;
+    label.setAttribute('transform', `translate(${x} ${overviewFreqY(meta, point.frequency_hz)}) scale(${scaleX} ${scaleY})`);
+    label.setAttribute('x', '4');
+    label.setAttribute('y', '-5');
     label.setAttribute('fill', entry.groupId === selectedGroup ? '#ffffff' : groupColor(entry.groupId, value));
     label.setAttribute('font-size', '13');
     label.setAttribute('font-family', 'ui-monospace,monospace');
@@ -1275,9 +1339,34 @@ function groupFlagsCell(entry, value) {
   return flags;
 }
 
+const FOCUSABLE = 'button, input, select, a[href]';
+
+// Rebuilding the table removes the focused control. Return a function that
+// focuses its replacement, or the row that took its place.
+function keepGroupFocus(container) {
+  const active = document.activeElement;
+  if (!container.contains(active)) return () => {};
+  const row = active.closest('.group-row');
+  const rowIndex = row ? visibleGroupIds().indexOf(row.dataset.groupId) : -1;
+  const index = [...(row || container).querySelectorAll(FOCUSABLE)].indexOf(active);
+  return () => {
+    const rows = [...container.querySelectorAll('.group-row')];
+    const same = row && rows.find(item => item.dataset.groupId === row.dataset.groupId);
+    const scope = row ? same || rows[Math.min(rowIndex, rows.length - 1)] : container;
+    const control = same || !row ? scope?.querySelectorAll(FOCUSABLE)[index] : null;
+    (control && !control.disabled ? control : scope)?.focus({preventScroll: true});
+  };
+}
+
 function renderGroupReview(value) {
   const container = $('group-review');
   if (!container) return;
+  const restoreFocus = keepGroupFocus(container);
+  buildGroupReview(container, value);
+  restoreFocus();
+}
+
+function buildGroupReview(container, value) {
   container.replaceChildren();
   const entries = logicalGroupEntriesOrdered(value).map(entry => ({
     ...entry, start: groupStartTime(entry.group),
@@ -1376,6 +1465,7 @@ function renderGroupReview(value) {
       openGroupFocus(entry.groupId);
     });
     row.addEventListener('keydown', key => {
+      if (key.target !== row) return;
       if (key.key === 'Enter' || key.key === ' ') {
         key.preventDefault();
         selectGroup(entry.groupId, {scroll: true});
@@ -1495,7 +1585,7 @@ async function mergeGroupsSelected(button) {
     renderOverview(renderedJob, true);
     renderEvents(renderedJob, true);
   } catch (error) {
-    $('connection').textContent = `Could not merge groups: ${error.message}`;
+    showError(`Could not merge groups: ${error.message}`);
     button.disabled = false;
   }
 }
@@ -1522,7 +1612,7 @@ async function unmergeGroup(mergedId) {
       if (fallback) openGroupFocus(fallback); else $('group-focus').close();
     }
   } catch (error) {
-    $('connection').textContent = `Could not unmerge groups: ${error.message}`;
+    showError(`Could not unmerge groups: ${error.message}`);
   }
 }
 
@@ -1880,8 +1970,11 @@ function straightPassFit(entry) {
   // A harmonic group can contain several octave-related ridges. Fit the
   // lowest-frequency cluster, then take its longest ridge; this is the
   // fundamental curve the reviewer is normally looking at.
-  const minimumMedian = Math.min(...candidates.map(item => item.median));
-  let pool = candidates.filter(item => item.median <= minimumMedian * 1.5);
+  // Short fragments below it, such as mains hum, do not describe the flyover.
+  const longest = Math.max(...candidates.map(item => item.count));
+  const substantial = candidates.filter(item => item.count >= longest / 2);
+  const minimumMedian = Math.min(...substantial.map(item => item.median));
+  let pool = substantial.filter(item => item.median <= minimumMedian * 1.5);
   if (!pool.length) pool = candidates;
   pool.sort((left, right) => right.count - left.count);
   const reference = pool[0];
@@ -2225,7 +2318,7 @@ async function generateGroupAudio(event, value, button) {
     focusAudioKey = '';
     button.disabled = false;
     button.textContent = 'Generate group audio';
-    $('connection').textContent = `Could not generate group audio: ${error.message}`;
+    showError(`Could not generate group audio: ${error.message}`);
   }
 }
 
@@ -2365,7 +2458,7 @@ async function useManualLine(button) {
     }
     if ($('group-focus')?.open) renderGroupFocus();
   } catch (error) {
-    $('connection').textContent = `Could not save the manual line: ${error.message}`;
+    showError(`Could not save the manual line: ${error.message}`);
   } finally {
     button.disabled = false;
     button.textContent = previous;
@@ -2397,7 +2490,7 @@ async function resetManualLine(button) {
     renderEvents(renderedJob, true);
     if ($('group-focus')?.open) renderGroupFocus();
   } catch (error) {
-    $('connection').textContent = `Could not reset the manual line: ${error.message}`;
+    showError(`Could not reset the manual line: ${error.message}`);
   } finally {
     button.disabled = false;
   }
@@ -2450,9 +2543,12 @@ async function saveGroupReview(groupId, realCurve, target) {
     evidenceKey = '';
     renderOverview(renderedJob, true);
     renderEvents(renderedJob, true);
+    showError();
     if (focusGroupId === groupId && $('group-focus')?.open) renderGroupFocus();
   } catch (error) {
-    $('connection').textContent = `Could not save group review: ${error.message}`;
+    // Show the saved state again, because the control already changed.
+    if (renderedJob) renderOverview(renderedJob, true);
+    showError(`Could not save group review: ${error.message}.`);
   }
 }
 
@@ -2465,7 +2561,7 @@ async function startGroupReanalysis(count, button) {
     const queued = await api(`/api/jobs/${activeJob}/reanalyze-groups`, {method: 'POST'});
     selectJob(queued.job_id);
   } catch (error) {
-    $('connection').textContent = `Could not start group analysis: ${error.message}`;
+    showError(`Could not start group analysis: ${error.message}`);
     button.disabled = false;
   } finally {
     reanalysisPending = false;
@@ -2608,7 +2704,7 @@ async function submitReview(jobId, eventIds, label, note = '') {
     renderEvents(renderedJob, true);
   } catch (error) {
     if (jobId !== activeJob) return;
-    $('connection').textContent = `Could not save review labels: ${error.message}`;
+    showError(`Could not save review labels: ${error.message}`);
     renderEvents(renderedJob, true);
   }
 }
@@ -2886,7 +2982,7 @@ async function startReanalysis(count, button) {
     const queued = await api(`/api/jobs/${activeJob}/reanalyze`, {method: 'POST'});
     selectJob(queued.job_id);
   } catch (error) {
-    $('connection').textContent = `Could not start re-analysis: ${error.message}`;
+    showError(`Could not start re-analysis: ${error.message}`);
     button.disabled = false;
   } finally {
     reanalysisPending = false;
@@ -2996,7 +3092,7 @@ function eventCard(value, event) {
         mediaJob = null;
         await refreshEvidence(value.job_id, renderedJob, true);
       } catch (error) {
-        $('connection').textContent = `Could not generate audio for ${id}: ${error.message}`;
+        showError(`Could not generate audio for ${id}: ${error.message}`);
         button.disabled = false; button.textContent = previous;
       }
     });
@@ -3073,7 +3169,7 @@ function renderEvents(value, force = false) {
   const title = node('div');
   title.append(node('h3', `${countLabel(groups.size, 'group')} · ${countLabel(all.length, 'ridge')} · ${countLabel(flaggedCount, 'shape flag')}`));
   title.append(node('p', `${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}.`, 'help'));
-  if (allCollapsed && all.length > 30) {
+  if (allCollapsed && all.length > 30 && groups.size > 1) {
     title.append(node('p', 'Large recording: groups start collapsed. Use Expand all groups.', 'help'));
   }
   header.append(title);
@@ -3283,7 +3379,9 @@ async function poll(id) {
     const value = await api(`/api/jobs/${id}${known?.events_version ? `?known_events=${known.events_version}` : ''}`);
     if (known && value.events_version === known.events_version) value.events ??= known.events;
     if (id !== activeJob) return;
-    $('connection').textContent = ''; render(value);
+    if (connectionLost) showError();
+    connectionLost = false;
+    render(value);
     if (terminal.has(value.status)) {
       await Promise.all([refreshEvidence(id, value, true), readGuidance(value)]);
     } else {
@@ -3292,7 +3390,9 @@ async function poll(id) {
     }
   } catch (error) {
     if (id !== activeJob) return;
-    $('connection').textContent = `Could not read this job: ${error.message}. Start the service with the same jobs directory to reconnect.`;
+    connectionLost = true;
+    showError(`Could not read this job: ${error.message}. The page tries again every few seconds.`);
+    if (renderedJob?.job_id === id && !terminal.has(renderedJob.status)) { $('status').textContent = 'connection lost'; $('stage').textContent = ''; }
     if (!renderedJob || renderedJob.job_id !== id) {
       setJobMode(false);
       $('job').hidden = true;
@@ -3310,6 +3410,15 @@ function selectJob(id) {
   history.replaceState(null, '', `/?job=${encodeURIComponent(id)}`);
   poll(id);
 }
+for (const type of ['dragover', 'dragleave', 'drop']) {
+  $('audio-drop').addEventListener(type, event => {
+    event.preventDefault();
+    $('audio-drop').classList.toggle('dragging', type === 'dragover');
+    if (type !== 'drop' || !event.dataTransfer.files.length) return;
+    $('audio').files = event.dataTransfer.files;
+    $('audio').dispatchEvent(new Event('change'));
+  });
+}
 const defaultFileLabel = $('file-label').textContent;
 $('audio').addEventListener('change', () => {
   $('file-label').textContent = $('audio').files[0]?.name || defaultFileLabel;
@@ -3319,12 +3428,12 @@ $('upload-form').addEventListener('submit', async event => {
   const file = $('audio').files[0], source = searchAgainJob;
   if (!source && (!file || file.size <= 0 || file.size > maxBytes)) { $('upload-error').textContent = `Choose a nonempty recording up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB.`; return; }
   const start = $('start').value, end = $('end').value;
-  if (source && !start && renderedJob?.required_fields?.includes('time_window')) { $('upload-error').textContent = 'Enter the earliest recording start.'; return; }
-  if (end && !start) { $('upload-error').textContent = 'Enter the earliest recording start as well.'; return; }
-  if (start && end && end < start) { $('upload-error').textContent = 'The latest start must be at or after the earliest start.'; return; }
+  if (source && !start && renderedJob?.required_fields?.includes('time_window')) { uploadError('Enter the earliest recording start.', 'start'); return; }
+  if (end && !start) { uploadError('Enter the earliest recording start as well.', 'start'); return; }
+  if (start && end && end < start) { uploadError('The latest start must be at or after the earliest start.', 'end'); return; }
   let bounds;
   try { bounds = readSearchBounds(); }
-  catch (error) { $('upload-error').textContent = error.message; return; }
+  catch (error) { uploadError(error.message, 'bbox-w'); return; }
   const profile = selectedProfile();
   const request = {schema_version: 1, search: {coverage: profile.coverage, bounds_wsen: bounds}};
   if (countrySelectionSupported) request.search.country = profile.country;
@@ -3340,7 +3449,7 @@ $('upload-form').addEventListener('submit', async event => {
     try {
       const value = await api(`/api/jobs/${source}/search`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
       selectJob(value.job_id); render(value);
-    } catch (error) { $('upload-error').textContent = error.message; }
+    } catch (error) { uploadError(`Could not start the search: ${error.message}`); }
     finally { $('submit').disabled = false; }
     return;
   }
@@ -3350,16 +3459,16 @@ $('upload-form').addEventListener('submit', async event => {
   try {
     const value = await api('/api/jobs', {method: 'POST', headers: {'Content-Type': 'application/octet-stream', 'X-Dopplergeist-Request': requestMetadata, 'X-Filename': encodeURIComponent(file.name)}, body: file});
     render(value); selectJob(value.job_id);
-  } catch (error) { $('upload-error').textContent = error.message; }
+  } catch (error) { uploadError(`Could not upload the recording: ${error.message}`); }
   finally { $('submit').disabled = false; }
 });
 $('cancel').addEventListener('click', async () => {
   try { const value = await api(`/api/jobs/${activeJob}/cancel`, {method: 'POST'}); render(value); await refreshEvidence(activeJob, value, true); }
-  catch (error) { $('connection').textContent = error.message; }
+  catch (error) { showError(error.message); }
 });
 $('resume').addEventListener('click', async () => {
   try { const value = await api(`/api/jobs/${activeJob}/resume`, {method: 'POST'}); render(value); poll(activeJob); }
-  catch (error) { $('connection').textContent = error.message; }
+  catch (error) { showError(error.message); }
 });
 api('/api/capabilities').then(value => {
   setCountryProfiles(value.countries, value.default_country);
@@ -3403,6 +3512,11 @@ if (focusDialog) {
     } else if (key.key === 'ArrowRight' || key.key === 'j') {
       key.preventDefault();
       focusStep(1);
+    } else if (focusGroupId && ['g', 'b', 't'].includes(key.key)) {
+      key.preventDefault();
+      const state = groupReviewFor(focusGroupId);
+      if (key.key === 't') void saveGroupReview(focusGroupId, 'good', !state.target);
+      else void saveGroupReview(focusGroupId, key.key === 'g' ? 'good' : 'bad', key.key === 'g' && state.target);
     }
   });
   $('group-focus-curve').addEventListener('change', event => {
@@ -3426,7 +3540,7 @@ if (focusDialog) {
 }
 $('new-analysis').addEventListener('click', leaveJob);
 $('search-again').addEventListener('click', () => startSearchAgain(activeJob));
-$('search-again-cancel').addEventListener('click', stopSearchAgain);
+$('search-again-cancel').addEventListener('click', () => { stopSearchAgain(); window.scrollTo({top: 0}); });
 $('overview-full-band').addEventListener('change', event => {
   overviewFullBand = event.target.checked;
   if (!renderedJob) return;
@@ -3474,7 +3588,7 @@ function boundsMessage(message = '') {
 }
 
 function initMap() {
-  let map, rectangle, preview, drawOrigin, panStart;
+  let map, rectangle, preview, drawOrigin, panStart, fitWhenShown = false;
   let selectedBounds = selectedProfile().bounds_wsen.slice();
 
   function setBounds(bounds, fit = false, updateInputs = true) {
@@ -3487,7 +3601,10 @@ function initMap() {
       else rectangle = L.rectangle(corners, {
         color: '#baf078', weight: 2, fillColor: '#baf078', fillOpacity: 0.18, interactive: false
       }).addTo(map);
-      if (fit) map.fitBounds(corners, {padding: [20, 20]});
+      // An animated move would compete with the one from setMaxBounds. A hidden map has
+      // no size, so fit it again when it is shown.
+      if (fit) map.fitBounds(corners, {padding: [20, 20], animate: false});
+      if (fit) fitWhenShown = !map.getSize().x;
     }
     boundsMessage();
   }
@@ -3518,7 +3635,10 @@ function initMap() {
       setBounds(profile.bounds_wsen, true);
     }
   }
-  areaControl = {refreshCountry, setBounds, invalidateSize: () => map?.invalidateSize()};
+  areaControl = {refreshCountry, setBounds, invalidateSize: () => {
+    map?.invalidateSize({animate: false});
+    if (fitWhenShown && map?.getSize().x) setBounds(selectedBounds, true, false);
+  }};
   $('country').addEventListener('change', () => refreshCountry(true));
   BOUND_INPUTS.forEach(id => {
     $(id).addEventListener('input', () => {
