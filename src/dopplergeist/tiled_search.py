@@ -747,7 +747,8 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
     # Sparse tiles showed no benefit from caching batched propagation. Keep
     # the exact-input cache for dense association sets, where repetition can
     # outweigh key and copy costs, and preserve the ordinary path elsewhere.
-    if not screened or len(candidates) < 1000:
+    # With one event group no two associations share a propagation at all.
+    if not screened or len(candidates) < 1000 or len(events) == 1:
         from .matching import _ridge_fit_cache
         _ridge_fit_cache.get().acoustic_limit = 0
     # Every accepted association has a nonnegative score, even before K modes

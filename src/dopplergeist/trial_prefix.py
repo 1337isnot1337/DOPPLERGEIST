@@ -153,7 +153,8 @@ class _Request:
         return None
 
     def remember(self, processed, outcomes, rejected, bounded):
-        if (not processed or not outcomes
+        # A one-group association has no longer association to serve.
+        if (len(self.pairs) < 2 or not processed or not outcomes
                 or not all(type(outcome) is tuple and len(outcome) == 3
                            and outcome[0] is None and outcome[2] is None
                            and type(outcome[1]) is float and outcome[1] < math.inf
