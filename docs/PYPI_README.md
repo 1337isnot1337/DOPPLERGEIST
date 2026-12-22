@@ -31,6 +31,8 @@ For a Python environment:
 python -m pip install dopplergeist
 ```
 
+The installed environment takes about 1 GB.
+
 ## Use
 
 Check a recording first. This needs no flight data:

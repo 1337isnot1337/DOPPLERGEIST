@@ -24,8 +24,10 @@ dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
 Open `http://127.0.0.1:8765`. The same persistent directory must be supplied after
 restarting. Each upload gets a new job ID and its own original file, normalized
 request, provenance, intermediate diagnostics, result and worker log. Completed
-jobs are read back without rerunning. Interrupted jobs are explicitly failed;
-they are never silently replayed. Stopping preserves partial artifacts. After
+jobs are read back without rerunning. Stopping the
+service cancels its running and waiting jobs, and their message says that the
+service was stopped. After a crash, the next start marks unfinished jobs as failed.
+No job is silently replayed. Stopping preserves partial artifacts. After
 whole-recording discovery finishes, the job writes an atomic `resume.json`.
 Use **Resume job** to continue a stopped job with that checkpoint. Completed
 audio discovery is reused, as are valid completed search tiles; a partially
@@ -79,21 +81,22 @@ disk-space limit is currently enforced. The example gives each job four hours; a
 for your system. Omit `--online` and supply `--config operator.json` to use
 preconfigured offline data. An unconfigured backend reports missing data.
 
-CLI equivalents:
+CLI equivalents. A running `serve` keeps its jobs folder to itself, so `analyze`,
+`search` and `resume` use another one here:
 
 ```bash
-dopplergeist analyze recording.mp3 --jobs jobs --online --max-runtime 14400 \
+dopplergeist analyze recording.mp3 --jobs cli-jobs --online --max-runtime 14400 \
   --start-utc "$RECORDING_START_UTC_MIN" --end-utc "$RECORDING_START_UTC_MAX" \
   --time-source 'Your evidence for this recording time'
-dopplergeist search JOB_ID --jobs jobs --start-utc "$RECORDING_START_UTC_MIN" \
+dopplergeist search JOB_ID --jobs cli-jobs --start-utc "$RECORDING_START_UTC_MIN" \
   --end-utc "$RECORDING_START_UTC_MAX" --time-source 'Your evidence for this recording time'
-dopplergeist jobs --jobs jobs
-dopplergeist job JOB_ID --jobs jobs
-dopplergeist job JOB_ID --jobs jobs --watch --interval 10
+dopplergeist jobs --jobs cli-jobs
+dopplergeist job JOB_ID --jobs cli-jobs
+dopplergeist job JOB_ID --jobs cli-jobs --watch --interval 10
+dopplergeist cancel JOB_ID --jobs cli-jobs
+dopplergeist resume JOB_ID --jobs cli-jobs
+# For a job of the running service:
 dopplergeist cancel JOB_ID
-dopplergeist cancel JOB_ID --jobs jobs
-dopplergeist resume JOB_ID --jobs jobs
-# If the upload service still owns the job store:
 dopplergeist resume JOB_ID --server-url http://127.0.0.1:8765
 dopplergeist job JOB_ID --jobs jobs --watch
 ```
@@ -124,8 +127,8 @@ when another tile completes. A single long-running tile cannot report partial
 work it has not completed. The CLI and upload UI hide the percentage when an
 active job's status has not refreshed for 60 seconds; the job may still be
 processing.
-`job --watch` reports the status-file progress field, the
-count/rate of matching coarse and fine search filenames, the newest matching
+`job --watch` shows the same progress line as `analyze`. With `--counters` it reports
+the status-file progress field, the count/rate of matching coarse and fine search filenames, the newest matching
 file modification age, and the job status-file age on standard error. These are
 unverified filesystem indicators: the watcher does not validate payload hashes
 or retention evidence, and the file-count rate is not a completed-work rate or
@@ -136,8 +139,10 @@ cancelling the analysis.
 
 Direct `analyze`, `search` and `resume --jobs` print a short summary in a terminal
 and the complete result as JSON when the output goes to a pipe or a file. Use
-`--json` to get JSON in a terminal too. `job` and `jobs` work the same way. They exit
-with status 1 for a failed job or 130 for cancellation. They exit 0 for
+`--json` to get JSON in a terminal too. `job` and `jobs` use the same output rules.
+Commands that run a local analysis and `job --watch` exit with status 1 for a
+failed job or 130 for cancellation. A plain `job` lookup can read a failed job
+successfully. The analysis commands exit 0 for
 `succeeded`, `needs_input`, or `inconclusive`: a zero exit status means the
 command completed, not that a location was established. Automation must inspect
 the JSON `status`. A server-side resume only requests that the job be queued;
@@ -648,7 +653,7 @@ The automatic path always uses one shared clock inside the supplied start window
 and robust ridge loss. Its default association path considers every proposed
 independent group; harmonics count once and unsupported acoustic proposals remain
 explicitly unmatched. A smaller operator event cap is incomplete work and is shown
-in coverage limitations, rather than silently keeping an initial subset. Every discovered event remains in the diagnostics. A
+in the coverage report, rather than silently keeping an initial subset. Every discovered event remains in the diagnostics. A
 location requires the confidence producer's evidence checks, including independent
 events, alternative hypotheses, complete coverage, residuals and measurement/model
 sensitivity. A small altitude-only profile is insufficient. The final decision
@@ -693,7 +698,7 @@ The accepted leading estimate still needs successful full sensitivity, datum,
 optimizer, clock, actual-radius and competing-mode checks.
 
 Unperformed refinements and continuous locations are outside that conditional
-finite claim. Their limitations are displayed in coverage and saved in the
+finite claim. They are listed in `coverage.technical_details` and saved in the
 artifacts. The old `alternatives_evaluated` flag keeps its older meaning and is
 not flipped to force success. An absent finite object preserves old outcomes;
 missing mappings, incomplete work or an unaccounted near-tied discard remain

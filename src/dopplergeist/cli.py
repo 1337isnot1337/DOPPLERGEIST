@@ -23,6 +23,8 @@ OPERATOR_SETTINGS = {
     "plot_event_details", "refine_finalists", "refine_radius_m", "resume_legacy_first_batch", "search_budget",
     "search_workers", "sound_speed_mps", "spectral_comparison", "terrain"}
 
+COUNTRIES_URL = "https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/COUNTRIES.md"
+
 
 def operator_config(path, online, saved=None):
     config = json.loads(Path(path).read_text()) if path else dict(saved or {})
@@ -84,7 +86,7 @@ def country_code(value):
     from .geography import public_profiles
     code={"UK":"GB"}.get(value.upper(),value.upper())
     if code not in {profile["country"] for profile in public_profiles()}:
-        raise argparse.ArgumentTypeError(f"unknown country code {value!r}; docs/COUNTRIES.md lists the codes")
+        raise argparse.ArgumentTypeError(f"unknown country code {value!r}. The codes are listed at {COUNTRIES_URL}")
     return code
 
 
@@ -126,7 +128,7 @@ def add_search_arguments(command):
     command.add_argument("--end-utc",help="Latest UTC recording start; without it, the earliest is taken as exact")
     command.add_argument("--time-source",help="How the recording start window was established")
     command.add_argument("--country",type=country_code,metavar="CODE",
-                         help="Receiver country as an ISO 3166-1 alpha-2 code: US (CONUS, default), DE (Germany), ES (Spain), FR (metropolitan France, including Corsica), IT (Italy, including Sicily and Sardinia), or any other country listed in docs/COUNTRIES.md")
+                         help="Receiver country as an ISO 3166-1 alpha-2 code: US (CONUS, default), DE (Germany), ES (Spain), FR (metropolitan France, including Corsica), IT (Italy, including Sicily and Sardinia), or any other country listed at "+COUNTRIES_URL)
     command.add_argument("--bounds",type=float,nargs=4,metavar=("WEST", "SOUTH", "EAST", "NORTH"),
                          help="Limit the selected country profile to a WGS84 rectangle in decimal degrees")
     command.add_argument("--jobs",default="jobs",help="Persistent job directory")
@@ -201,19 +203,98 @@ def progress_reporter():
                 shown["text"]=None
             return
         now=time.monotonic()
+        elapsed=value.get("elapsed_seconds",now-started)
         stage=value.get("stage") or value["status"]
         text=value.get("message") or STAGE_TEXT.get(stage,stage)
-        if value["status"]=="running" and "progress" in value:
+        if value["status"]=="running" and value.get("progress") is not None:
             text=f"{value['progress']:4.0%}  {text}"
         if live:
-            line=f"[{now-started:4.0f} s] {text}"
+            line=f"[{elapsed:4.0f} s] {text}"
             print("\r\x1b[K"+line[:shutil.get_terminal_size().columns-1],end="",file=sys.stderr,flush=True)
         elif text!=shown["text"] and (value.get("stage")!=shown["stage"] or now-shown["time"]>=30):
-            print(f"[{now-started:4.0f} s] {text}",file=sys.stderr,flush=True)
+            print(f"[{elapsed:4.0f} s] {text}",file=sys.stderr,flush=True)
             shown["time"]=now
         else:
             return
         shown.update(stage=value.get("stage"),text=text)
+    return report
+
+
+def search_counter(directory):
+    """Return a callback that prints the counts of a job's saved search files on stderr."""
+    previous_count=previous_time=previous_fine_support_count=previous_split_count=None
+
+    def report(value):
+        nonlocal previous_count,previous_time,previous_fine_support_count,previous_split_count
+        search=directory/"search"
+        tiles=[path for path in search.glob("tile-*.json") if not path.name.endswith(".error.json")]
+        fine_files=[path for path in search.glob("fine-tile-*.json")
+                    if not path.name.endswith(".error.json")]
+        split_count=sum(1 for _ in search.glob("split-*.json"))
+        support_files=list((search/"support").glob("*.json"))
+        fine_support_files=[path for path in support_files if path.name.startswith("fine-")]
+        fine_support_count=len(fine_support_files)
+        count=len(tiles)+len(fine_files)
+        wall_now=time.time()
+        progress=value.get("progress")
+        result_age=max(0.0,wall_now-(directory/"result.json").stat().st_mtime)
+        age_text=lambda seconds: f"{seconds:.0f}s" if seconds<60 else f"{seconds/60:.1f}m"
+        progress_stale=value.get("progress_stale", False)
+        if progress_stale:
+            progress_text=f", overall progress hidden (last update {age_text(result_age)} ago)"
+        else:
+            progress_text=(f", overall progress {progress:.1%}"
+                           if isinstance(progress,(int,float)) and math.isfinite(progress) else "")
+        stage_message=value.get("message")
+        activity_text=(f", {stage_message}"
+                       if value.get("stage") in {"intake", "discovery", "acquisition", "search", "refinement", "decision"}
+                       and isinstance(stage_message,str) else "")
+        now=time.monotonic()
+        rate=""
+        if previous_count is not None and count >= previous_count and now > previous_time:
+            rate=f", file-count rate {(count-previous_count)*60/(now-previous_time):.1f} files/min"
+        split_rate=""
+        if previous_split_count is not None and split_count >= previous_split_count and now > previous_time:
+            split_rate=(f", coarse split-marker rate "
+                        f"{(split_count-previous_split_count)*60/(now-previous_time):.1f} markers/min")
+        fine_support_rate=""
+        if (previous_fine_support_count is not None
+                and fine_support_count >= previous_fine_support_count and now > previous_time):
+            fine_support_rate=(f", fine support record rate "
+                               f"{(fine_support_count-previous_fine_support_count)*60/(now-previous_time):.1f} records/min")
+        search_files=tiles+fine_files
+        # Support diagnostics, worker ledgers and retention writes show
+        # activity, not completed payloads. Keep them outside the count and rate.
+        activity_files=(search_files+support_files
+                        +list((search/".tile-workers").glob("*.sqlite*"))
+                        +[search/"retention.sqlite", search/"retention.sqlite-wal"])
+        modified={}
+        for path in activity_files:
+            try:
+                modified[path]=path.stat().st_mtime
+            except FileNotFoundError:
+                # A WAL can disappear during a normal SQLite checkpoint.
+                continue
+        latest=max((modified[path] for path in search_files if path in modified),default=None)
+        file_age=(f", newest matching file modified {age_text(max(0.0,wall_now-latest))} ago"
+                  if latest is not None else "")
+        latest_fine_support=max((modified[path] for path in fine_support_files if path in modified),
+                                default=None)
+        fine_support_age=(f", newest fine support record modified "
+                          f"{age_text(max(0.0,wall_now-latest_fine_support))} ago"
+                          if latest_fine_support is not None else "")
+        activity=max(modified,key=modified.get,default=None)
+        activity_age=(f", newest search write {age_text(max(0.0,wall_now-modified[activity]))} ago "
+                      f"({activity.relative_to(search)}; unverified file activity)"
+                      if activity is not None else "")
+        print(f"{value['status']} ({value.get('stage', 'no stage')}{progress_text}{activity_text}): "
+              f"{count} search files observed (unverified: {len(tiles)} coarse, "
+              f"{len(fine_files)} fine, {split_count} coarse split markers){rate}{split_rate}{file_age}, "
+              f"{fine_support_count} fine support records observed (unverified)"
+              f"{fine_support_rate}{fine_support_age}{activity_age}, "
+              f"status updated {age_text(result_age)} ago",file=sys.stderr,flush=True)
+        previous_count,previous_time,previous_fine_support_count,previous_split_count=(
+            count,now,fine_support_count,split_count)
     return report
 
 
@@ -295,6 +376,7 @@ def run_command():
     discover.add_argument("--output",required=True,help="New directory for the scan and diagnostics")
     discover.add_argument("--plot-summary",action="store_true",help="Render a recording-level ridge overview")
     discover.add_argument("--plot-event-details",action="store_true",help="Render a spectrogram for each proposal")
+    add_json_argument(discover)
     analyze=sub.add_parser("analyze",help="Automatically locate aircraft audio, or explain insufficient evidence")
     analyze.add_argument("audio")
     add_search_arguments(analyze)
@@ -329,6 +411,7 @@ def run_command():
     job.add_argument("--jobs",default="jobs")
     job.add_argument("--watch",action="store_true",help="Watch local checkpoints until the job stops")
     job.add_argument("--interval",type=positive_runtime,default=10,help="Watch interval in seconds")
+    job.add_argument("--counters",action="store_true",help="With --watch, print the counts of the saved search files instead")
     add_json_argument(job)
     cancel=sub.add_parser("cancel",help="Request cancellation of a managed job")
     cancel.add_argument("job_id",type=job_identifier)
@@ -387,11 +470,25 @@ def run_command():
                      "groups_found":len({event.get("harmonic_group_id") or event["event_id"] for event in events}),
                      "scope":"Acoustic proposals only; aircraft identity and location are not established"}
             (output/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")
+            picture=output/"discovery/discovery.png"
+            if args.json or not sys.stdout.isatty():
+                print(json.dumps(summary,indent=2))
+                if picture.is_file():
+                    print(f"Picture of the curves: {picture}",file=sys.stderr)
+            else:
+                from .job_summary import duration_text
+                print(f"Recording: {duration_text(recording.metadata['duration_s'])}")
+                print(f"Curves: {summary['events_found']} in {summary['groups_found']} group"
+                      f"{'' if summary['groups_found']==1 else 's'}")
+                if picture.is_file():
+                    print(f"Picture of the curves: {picture}")
+                print(f"All data: {output/'discovery/discovery.json'}")
+        except FileExistsError:
+            parser.error(f"Could not complete discovery: {output} already exists. Choose another folder with --output.")
         except (OSError, ValueError) as exc:
             if created:  # The corrected command must be able to use this name.
                 shutil.rmtree(output,ignore_errors=True)
             parser.error(f"Could not complete discovery: {exc}")
-        print(json.dumps(summary,indent=2))
     elif args.command=="serve":
         from .service import serve
         try:
@@ -424,7 +521,6 @@ def run_command():
             validate_request(dict(request, audio_path=str(audio)))
         except (OverflowError, ValueError) as exc:
             parser.error(str(exc))
-        warn_without_flight_data(config,window)
         try:
             manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,
                                max_upload_bytes=args.max_upload_mb*1024*1024)
@@ -436,6 +532,7 @@ def run_command():
                     queued=manager.submit(request,source,audio_size,suffix=audio.suffix,filename=audio.name)
             except (OSError, ValueError, OverflowError) as exc:
                 parser.error(f"Could not submit recording: {exc}")
+            warn_without_flight_data(config,window)
             finish_job(manager,queued["job_id"],args)
         finally:
             manager.close()
@@ -443,11 +540,14 @@ def run_command():
         from .jobs import JobManager, read_json
         directory=Path(args.jobs)/args.job_id
         try:
-            saved=read_json(directory/"request.json")
+            saved,saved_result=(read_json(directory/name) for name in ("request.json","result.json"))
             config=operator_config(args.config,args.online,read_json(directory/"operator.json"))
         except (OSError, ValueError) as exc:
             parser.error(f"Could not read job {args.job_id}: {exc}")
         window=requested_time_window(args,parser,saved.get("time_window"))
+        if (not window and not saved.get("time_window") and not args.config
+                and saved_result.get("status")=="needs_input"):
+            parser.error("This job has no recording time, so there is nothing to search. Add --start-utc and --end-utc.")
         changes={"search":requested_area(args,saved["search"])}
         if window:
             changes["time_window"]=window
@@ -456,7 +556,6 @@ def run_command():
                 parser.error("The running service uses its own configuration; --config and --online cannot be combined with --server-url")
             print(json.dumps(post_job_action(args.server_url,args.job_id,"search",parser,changes),indent=2))
             return
-        warn_without_flight_data(config,window or saved.get("time_window"))
         try:
             # The saved upload already passed the limit it was submitted with.
             manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,max_upload_bytes=sys.maxsize)
@@ -481,88 +580,19 @@ def run_command():
     elif args.command=="job":
         from .jobs import read_json, show_interruption, status_for_display
         directory=Path(args.jobs)/args.job_id
-        previous_count=previous_time=previous_fine_support_count=previous_split_count=None
-        stale_after=60.0
+        report=search_counter(directory) if args.counters else progress_reporter()
         try:
             while True:
                 try:
                     value = show_interruption(args.jobs, status_for_display(
-                        directory, read_json(directory/"result.json"), stale_after_s=stale_after))
+                        directory, read_json(directory/"result.json")))
                 except (OSError, ValueError) as exc:
                     parser.error(f"Could not read job {args.job_id}: {exc}")
                 if not args.watch:
                     break
-                search=directory/"search"
-                tiles=[path for path in search.glob("tile-*.json") if not path.name.endswith(".error.json")]
-                fine_files=[path for path in search.glob("fine-tile-*.json")
-                            if not path.name.endswith(".error.json")]
-                split_count=sum(1 for _ in search.glob("split-*.json"))
-                support_files=list((search/"support").glob("*.json"))
-                fine_support_files=[path for path in support_files if path.name.startswith("fine-")]
-                fine_support_count=len(fine_support_files)
-                count=len(tiles)+len(fine_files)
-                wall_now=time.time()
-                progress=value.get("progress")
-                result_age=max(0.0,wall_now-(directory/"result.json").stat().st_mtime)
-                age_text=lambda seconds: f"{seconds:.0f}s" if seconds<60 else f"{seconds/60:.1f}m"
-                progress_stale=value.get("progress_stale", False)
-                if progress_stale:
-                    progress_text=f", overall progress hidden (last update {age_text(result_age)} ago)"
-                else:
-                    progress_text=(f", overall progress {progress:.1%}"
-                                   if isinstance(progress,(int,float)) and math.isfinite(progress) else "")
-                stage_message=value.get("message")
-                activity_text=(f", {stage_message}"
-                               if value.get("stage") in {"intake", "discovery", "acquisition", "search", "refinement", "decision"}
-                               and isinstance(stage_message,str) else "")
-                now=time.monotonic()
-                rate=""
-                if previous_count is not None and count >= previous_count and now > previous_time:
-                    rate=f", file-count rate {(count-previous_count)*60/(now-previous_time):.1f} files/min"
-                split_rate=""
-                if previous_split_count is not None and split_count >= previous_split_count and now > previous_time:
-                    split_rate=(f", coarse split-marker rate "
-                                f"{(split_count-previous_split_count)*60/(now-previous_time):.1f} markers/min")
-                fine_support_rate=""
-                if (previous_fine_support_count is not None
-                        and fine_support_count >= previous_fine_support_count and now > previous_time):
-                    fine_support_rate=(f", fine support record rate "
-                                       f"{(fine_support_count-previous_fine_support_count)*60/(now-previous_time):.1f} records/min")
-                search_files=tiles+fine_files
-                # Support diagnostics, worker ledgers and retention writes show
-                # activity, not completed payloads. Keep them outside the count and rate.
-                activity_files=(search_files+support_files
-                                +list((search/".tile-workers").glob("*.sqlite*"))
-                                +[search/"retention.sqlite", search/"retention.sqlite-wal"])
-                modified={}
-                for path in activity_files:
-                    try:
-                        modified[path]=path.stat().st_mtime
-                    except FileNotFoundError:
-                        # A WAL can disappear during a normal SQLite checkpoint.
-                        continue
-                latest=max((modified[path] for path in search_files if path in modified),default=None)
-                file_age=(f", newest matching file modified {age_text(max(0.0,wall_now-latest))} ago"
-                          if latest is not None else "")
-                latest_fine_support=max((modified[path] for path in fine_support_files if path in modified),
-                                        default=None)
-                fine_support_age=(f", newest fine support record modified "
-                                  f"{age_text(max(0.0,wall_now-latest_fine_support))} ago"
-                                  if latest_fine_support is not None else "")
-                activity=max(modified,key=modified.get,default=None)
-                activity_age=(f", newest search write {age_text(max(0.0,wall_now-modified[activity]))} ago "
-                              f"({activity.relative_to(search)}; unverified file activity)"
-                              if activity is not None else "")
-                print(f"{value['status']} ({value.get('stage', 'no stage')}{progress_text}{activity_text}): "
-                      f"{count} search files observed (unverified: {len(tiles)} coarse, "
-                      f"{len(fine_files)} fine, {split_count} coarse split markers){rate}{split_rate}{file_age}, "
-                      f"{fine_support_count} fine support records observed (unverified)"
-                      f"{fine_support_rate}{fine_support_age}{activity_age}, "
-                      f"status updated {age_text(result_age)} ago",file=sys.stderr,flush=True)
+                report(value)
                 if value["status"] in {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}:
                     break
-                previous_count,previous_time,previous_fine_support_count,previous_split_count=(
-                    count,now,fine_support_count,split_count)
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             print("Stopped watching; the job continues.",file=sys.stderr)

@@ -161,7 +161,7 @@ def test_acquisition_budget_counts_utc_archive_days_across_midnight(tmp_path):
              "ridge": [{"time_s": float(t), "frequency_hz": 115.-t} for t in range(10)]}
     recording = SimpleNamespace(metadata={"time_window": window, "duration_s": 61.})
     request = {"schema_version": 1, "audio_path": "unused", "time_window": window, "search": {"coverage": "conus"}}
-    with pytest.raises(MissingData, match="acquisition budget"):
+    with pytest.raises(MissingData, match="flight data of 2 days"):
         _search(request, recording, [event], tmp_path, {"cache_root": str(tmp_path), "max_acquisition_days": 1}, lambda *args: None)
     assert not (tmp_path/"flights").exists()
 
@@ -222,7 +222,8 @@ def test_an_explicit_event_cap_is_incomplete_work_not_missing_flight_data():
          "event_limit_reason": "Configured limit 3 omits proposed groups from this four-group recording."}, {})
     assert coverage["search_complete"] is False
     assert coverage["data_status"] == "available"
-    assert any("limit 3" in message for message in coverage["limitations"])
+    assert any("limit 3" in message for message in coverage["technical_details"])
+    assert any("Not every flyover" in message for message in coverage["limitations"])
 
 
 @pytest.mark.parametrize("options", [None, {"min_frequency_hz": 400.}, {"chunk_s": "bad"},
@@ -259,12 +260,13 @@ def test_model_support_work_is_explicit_in_product_coverage(flag, changes, compl
          "model_support_complete": flag, "model_support": support}, {})
     assert coverage["search_complete"] is complete
     assert coverage["data_status"] == "available"
-    assert any("Trajectory model" in item for item in coverage["limitations"]) is (not complete)
+    assert any("Trajectory model" in item for item in coverage["technical_details"]) is (not complete)
+    assert any("could not be compared" in item for item in coverage["limitations"]) is (not complete)
     if counts_known and not complete:
-        assert f'unknown clock trials: {support["unknown_trials"]}' in ' '.join(coverage["limitations"])
-        assert f'unreported trial envelopes: {support["unreported_trial_envelopes"]}' in ' '.join(coverage["limitations"])
+        assert f'unknown clock trials: {support["unknown_trials"]}' in ' '.join(coverage["technical_details"])
+        assert f'unreported trial envelopes: {support["unreported_trial_envelopes"]}' in ' '.join(coverage["technical_details"])
     elif not complete:
-        assert "unavailable or malformed" in ' '.join(coverage["limitations"])
+        assert "unavailable or malformed" in ' '.join(coverage["technical_details"])
 
 
 @pytest.mark.parametrize("missing", ["counters", "flag"])
@@ -279,6 +281,6 @@ def test_missing_model_support_evidence_cannot_become_completed_work(missing):
     coverage = _coverage({"search": {"coverage": "conus"}}, report, {})
     assert coverage["search_complete"] is False
     assert coverage["data_status"] == "available"
-    assert "Trajectory model assessment is incomplete" in ' '.join(coverage["limitations"])
+    assert "Trajectory model assessment is incomplete" in ' '.join(coverage["technical_details"])
     if missing == "counters":
-        assert "unavailable or malformed" in ' '.join(coverage["limitations"])
+        assert "unavailable or malformed" in ' '.join(coverage["technical_details"])

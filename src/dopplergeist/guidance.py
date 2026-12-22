@@ -7,7 +7,21 @@ import json
 import math
 from pathlib import Path
 
-from .contracts import validate_result
+from .confidence import INCOMPLETE_BECAUSE, POOR_FIT
+from .contracts import utc_timestamp, validate_result
+from .job_summary import duration_text
+from .places import flyover_fit
+
+# What can help after an incomplete search. Partial flight data have their own advice.
+_AFTER_INCOMPLETE_SEARCH = {
+    "area_not_finished": "Resume the job to search the rest. A smaller area needs less time.",
+    "refinement_failed": "Resume the job to try this step again.",
+    "aircraft_types_missing": "Use a flight index that names the aircraft types. The public flight data (--online) do.",
+    "chosen_groups_unmeasured": "Look at the chosen groups in the original job. Correct or remove the ones that could not be measured.",
+    "groups_left_out": "Look at the curves. Mark the groups that follow an aircraft as Good and choose \"Analyze good groups\". This measures them again.",
+    "flyover_limit": "Remove max_events from the configuration, or raise it, and search again.",
+    "flight_paths_not_compared": "A narrower time or a smaller area leaves fewer aircraft to compare.",
+}
 
 
 def guidance(result, decision=None):
@@ -20,7 +34,7 @@ def guidance(result, decision=None):
     if (not isinstance(decision, dict)
             or decision.get("status") != result["status"]
             or decision.get("reason_code") != reason
-            or not result.get("candidates")
+            or result.get("candidates") is None
             or decision.get("candidates") != result["candidates"]):
         decision = {}
     diagnostics = decision.get("diagnostics", {})
@@ -35,30 +49,32 @@ def guidance(result, decision=None):
                       "benefit": "unmeasured"})
 
     if reason == "recording_time_required" and "time_window" in result.get("required_fields", []):
-        add("recording_time", "The recording start time is not established.",
-            "Add the earliest and latest UTC time at which the recording could have started, with \"Add the recording time\" or `dopplergeist search`. The curves need not be measured again.",
+        add("recording_time", "The start time of the recording is not known.",
+            "Add the earliest and latest UTC time at which the recording could have started, with \"Add the recording time\" or `dopplergeist search`. The curves are not measured again.",
             ["result.json#/reason_code", "result.json#/required_fields"])
 
+    # Results from before technical_details have the same report among their limitations.
+    report = next((name for name in ("technical_details", "limitations")
+                   if isinstance(coverage.get(name), list)
+                   and any(isinstance(value, str) and value.strip() for value in coverage[name])), None)
     if (reason == "unreconciled_discovery_group" and result.get("status") == "inconclusive"
-            and isinstance(result.get("events"), list) and result["events"]
-            and isinstance(coverage.get("limitations"), list)
-            and any(isinstance(value, str) and value.strip() for value in coverage["limitations"])):
+            and isinstance(result.get("events"), list) and result["events"] and report):
         add("acoustic_preparation",
-            "Detected acoustic groups could not be prepared for flight matching.",
+            "The measured curves could not be used for a search.",
             "Mark the groups that follow an aircraft as Good and choose \"Analyze good groups\". This measures them again and searches with them.",
-            ["result.json#/reason_code", "result.json#/events", "result.json#/coverage/limitations"])
+            ["result.json#/reason_code", "result.json#/events", f"result.json#/coverage/{report}"])
 
     if reason in {"recording_time_required", "no_supported_events", "no_doppler_events"} and result.get("events") == []:
         review = result.get("review", {})
         excluded = review.get("excluded_event_ids") if isinstance(review, dict) else None
         if isinstance(review, dict) and review.get("user_assisted") is True and isinstance(excluded, list) and excluded:
-            add("excluded_events", "No acoustic events remain after the user's review exclusions.",
-                "Inspect the excluded curves in the original job. If a curve was excluded in error, correct its review label before starting another analysis.",
+            add("excluded_events", "No curves are left, because all of them were excluded in the review.",
+                "Look at the excluded curves in the original job. If one of them follows an aircraft, correct its mark and analyze again.",
                 ["result.json#/reason_code", "result.json#/events",
                  "result.json#/review/user_assisted", "result.json#/review/excluded_event_ids"])
         else:
-            add("no_events", "No supported Doppler events were found in this recording.",
-                "If available, try more of the original recording. It may contain another usable event; this has not been assessed.",
+            add("no_events", "The program looks for a tone that falls while an aircraft flies past. It found none.",
+                "Try a longer part of the original recording, in which an aircraft can be heard before and after it passes.",
                 ["result.json#/reason_code", "result.json#/events"])
 
     if reason == "insufficient_independent_events":
@@ -66,14 +82,10 @@ def guidance(result, decision=None):
         count = diagnostics.get("independent_event_groups")
         if (isinstance(overlap, dict) and overlap and count is None
                 and "independent_event_groups" in diagnostics):
-            add("event_independence", "The matched acoustic groups may share one flyover; their independence is not established.",
-                "Inspect the overlapping ridges. More of the original recording may contain a separate flyover, but improvement is unmeasured.",
+            add("event_independence", "The matched curves overlap, so they may all come from one flyover.",
+                "Try a longer recording in which a second aircraft flies past.",
                 ["result.json#/reason_code", "decision.json#/diagnostics/possible_harmonic_overlap",
                  "decision.json#/diagnostics/independent_event_groups"])
-        elif type(count) is int and count >= 0:
-            add("more_events", f"The leading hypothesis uses {count} distinct flight segment(s), below the independent-flyover requirement.",
-                "If available, try more of the original recording containing a separate flyover. Another usable event is not guaranteed.",
-                ["result.json#/reason_code", "decision.json#/diagnostics/independent_event_groups"])
         elif count is None and "independent_event_groups" in diagnostics:
             assessment = diagnostics.get("matched_group_overlap_assessment")
             if isinstance(assessment, dict):
@@ -83,11 +95,31 @@ def guidance(result, decision=None):
                         and 0 <= examined == budget):
                     base = "decision.json#/diagnostics/matched_group_overlap_assessment"
                     add("event_assessment_limit",
-                        f"The event-independence check reached its work limit after examining {examined} acoustic-group pair(s); independence is not established.",
-                        "Ask the operator to inspect the unfinished overlap assessment and its work limit. More audio or a longer location search has not been shown to resolve this limit.",
+                        f"The program compares the matched curves in pairs, to see whether they come from separate flyovers. It stopped at its limit of {budget} pairs.",
+                        "Mark the groups that follow an aircraft as Good and choose \"Analyze good groups\". Then each group is one curve, which leaves far fewer pairs.",
                         ["result.json#/reason_code", "decision.json#/diagnostics/independent_event_groups",
                          base + "/conclusive", base + "/exhaustive",
                          base + "/pairs_examined", base + "/pair_budget"])
+
+    if result.get("candidates") == [] and coverage.get("search_complete") is not None and reason in {
+            "no_matching_flights", "partial_flight_coverage", "search_incomplete"}:
+        add("no_match", "None of the aircraft that were searched fits the curves.",
+            "Recording times are often local times, so convert the start to UTC. If the time is right, choose a larger area. "
+            "If that does not help, the aircraft may be a jet, or it may be missing from the flight data.",
+            ["result.json#/reason_code", "result.json#/candidates"])
+    fit = flyover_fit(result["candidates"][0], result["events"]) if result.get("candidates") and result.get("events") else None
+    poor = fit is not None and fit < POOR_FIT
+    if poor and reason not in {"work_limit", "invalid_evidence"}:
+        add("poor_fit", f"The best fit is {fit} on a scale where 1 is perfect.",
+            "Check that the time is UTC and that the area is right. Jets are not searched, so a recording of a jet has no right place in the list.",
+            ["result.json#/candidates/0/score", "result.json#/candidates/0/event_ids"])
+
+    count = diagnostics.get("independent_event_groups")
+    if diagnostics.get("rests_on_one_flyover") or (
+            reason == "insufficient_independent_events" and type(count) is int):
+        add("more_events", f"Only {count} flyover{'' if count == 1 else 's'} could be matched with an aircraft.",
+            "Try a longer recording in which a second aircraft flies past. Two flyovers together fit far fewer places than one.",
+            ["result.json#/reason_code", "decision.json#/diagnostics/independent_event_groups"])
 
     # Explain measured fit failures only when the saved decision still matches
     # this result and identifies the offending event and policy threshold.
@@ -110,8 +142,8 @@ def guidance(result, decision=None):
                     actual = fit.get("support_fraction")
                     limit = policy.get("min_support_fraction")
                     if (measured(actual) and measured(limit) and 0 <= actual < limit <= 1):
-                        add("track_support", f"Event {event_id} has {actual:.1%} observed trajectory support, below the decision policy's {limit:.1%} minimum.",
-                            "Inspect the saved track coverage and this event's original audio. Additional historical track data may help, but its availability and benefit are unmeasured.",
+                        add("track_support", f"The flight data cover {actual:.0%} of one matched flyover. At least {limit:.0%} are needed.",
+                            "Flight data from another source may cover all of it. A longer recording with a second aircraft can also help.",
                             refs + [base + "/support_fraction", "decision.json#/diagnostics/policy/min_support_fraction"])
                         break
 
@@ -119,60 +151,65 @@ def guidance(result, decision=None):
                     rmse, outliers = fit.get("rmse_hz"), fit.get("outlier_fraction")
                     rmse_limit, outlier_limit = policy.get("max_event_rmse_hz"), policy.get("max_outlier_fraction")
                     if measured(rmse) and measured(rmse_limit) and rmse > rmse_limit >= 0:
-                        add("acoustic_fit", f"Event {event_id} has a measured fit RMSE of {rmse:.2f} Hz, above the policy limit of {rmse_limit:.2f} Hz.",
-                            "Inspect the original audio segment and competing flight associations. This failed fit does not establish a location; an improved result has not been measured.",
+                        add("acoustic_fit", f"One matched curve is typically {rmse:.1f} Hz away from the tone that its aircraft would cause at this place. The limit is {rmse_limit:.1f} Hz.",
+                            "Check that the time is UTC and that the area is right. The right aircraft can also be missing from the flight data.",
                             refs + [base + "/rmse_hz", "decision.json#/diagnostics/policy/max_event_rmse_hz"])
                         break
                     if (measured(outliers) and measured(outlier_limit) and 0 <= outlier_limit < outliers <= 1):
-                        add("acoustic_fit", f"Event {event_id} has a measured outlier fraction of {outliers:.1%}, above the policy limit of {outlier_limit:.1%}.",
-                            "Inspect the original audio segment and competing flight associations. This failed fit does not establish a location; an improved result has not been measured.",
+                        add("acoustic_fit", f"In one matched curve, {outliers:.0%} of the points are far from the tone that its aircraft would cause at this place. The limit is {outlier_limit:.0%}.",
+                            "Check that the time is UTC and that the area is right. The right aircraft can also be missing from the flight data.",
                             refs + [base + "/outlier_fraction", "decision.json#/diagnostics/policy/max_outlier_fraction"])
                         break
 
                 elif fit.get("drift_at_bound") is True:
-                    add("source_drift", f"Event {event_id} reached the allowed source-frequency drift bound in the fitted model.",
-                        "Inspect the recorded ridge and drift fit before trusting this association. A different model or more audio has not been shown to resolve it.",
+                    add("source_drift", "One matched curve fits only if the engine tone itself changes as much as the program allows.",
+                        "Look at this curve in the spectrogram. If it jumps to another tone, mark its group as Bad and analyze the good groups.",
                         refs + [base + "/drift_at_bound"])
                     break
 
     # Coverage and the primary reason can describe different simultaneous limits.
     # The initial unavailable state, before acquisition, is not an archive gap.
     missing = coverage.get("missing_data", [])
-    data_problem = coverage.get("data_status") == "partial" or bool(missing)
-    if data_problem and (coverage.get("limitations") or missing):
+    if coverage.get("data_status") == "partial" or missing:
         evidence = ["result.json#/coverage/data_status"]
-        if coverage.get("limitations"):
-            evidence.append("result.json#/coverage/limitations")
         if missing:
             evidence.append("result.json#/coverage/missing_data")
-        add("missing_data", "Required flight or terrain data are incomplete or unavailable; the coverage report identifies the limits.",
-            "Ask the operator to restore the missing data before repeating the analysis. Downloaded archives do not guarantee receiver coverage.",
-            evidence)
-    elif (reason in {"missing_flight_data", "data_unavailable"}
-          and coverage.get("data_status") == "unavailable" and coverage.get("limitations")):
-        # The automatic producer also uses data_unavailable for acquisition
-        # budgets and invalid provider settings. This is not proof of a gap.
-        add("data_access_limit", "Required data could not be obtained or assessed; the coverage report records the limiting condition.",
-            "Ask the operator to inspect the recorded data-access or configuration limit before repeating the analysis.",
-            ["result.json#/reason_code", "result.json#/coverage/data_status", "result.json#/coverage/limitations"])
+        if coverage.get("data_status") == "partial":
+            add("missing_data", "The flight index that was used does not cover everything around this time and area.",
+                "Use an index that covers the whole day and the surroundings of the area. Or start `dopplergeist serve --online` without your own index, to use the public flight data.",
+                evidence)
+        else:
+            add("missing_data", "The search of some parts of the area failed.",
+                "Resume the job to try them again, or choose a smaller area.", evidence)
+    elif reason in {"missing_flight_data", "data_unavailable"} and coverage.get("data_status") == "unavailable":
+        # The automatic producer also uses data_unavailable for a missing source,
+        # too many days and invalid settings. This is not proof of a gap.
+        add("data_access_limit", "The search needs flight data and ground heights.",
+            "Follow the message of this result, then search again. The curves are not measured again.",
+            ["result.json#/reason_code", "result.json#/coverage/data_status"])
 
     if reason == "work_limit" and coverage.get("search_complete") is not True:
         evidence = ["result.json#/reason_code"]
         if coverage.get("search_complete") is False:
             evidence.append("result.json#/coverage/search_complete")
-        add("work_limit", "The configured wall-time limit ended the analysis before completion.",
-            "Ask the operator to allow more time. If a compatible saved checkpoint exists, resume it. Otherwise, run the analysis again. Completion is not guaranteed.",
+        add("work_limit", "The time limit ended the analysis before it was complete.",
+            "Resume the job. It continues from the last finished step. To give it more time, use a larger --max-runtime. A smaller area needs less time.",
             evidence)
     elif reason == "search_incomplete" and coverage.get("search_complete") is False:
-        add("incomplete_assessment", "Search coverage or assessment of competing hypotheses is incomplete.",
-            "Ask the operator to inspect unfinished work and unsupported model assessments. More runtime alone may not address these limits.",
-            ["result.json#/reason_code", "result.json#/coverage/search_complete"])
+        cause = diagnostics.get("search_incomplete_cause")
+        if not isinstance(cause, str):
+            cause = None
+        if cause != "flight_data_partial":
+            because = INCOMPLETE_BECAUSE.get(cause)
+            add("incomplete_assessment", "The search was not complete" + (f": {because}." if because else "."),
+                _AFTER_INCOMPLETE_SEARCH.get(cause, "If the search stopped early, resume the job. A narrower time or a smaller area leaves less to compare."),
+                ["result.json#/reason_code", "result.json#/coverage/search_complete"])
     elif (reason == "finite_search_incomplete" and coverage.get("search_complete") is True
           and isinstance(diagnostics.get("finite_search"), dict)):
         # Completed tile coverage is distinct from assessment of every retained
         # or discarded competitor. The decision checks these separately.
-        add("incomplete_assessment", "Assessment of competing hypotheses is incomplete, even though the requested search scope was processed.",
-            "Ask the operator to inspect unassessed hypotheses and unsupported model assessments. More runtime alone may not address these limits.",
+        add("incomplete_assessment", "The whole area was searched, but not every other possible place was compared.",
+            _AFTER_INCOMPLETE_SEARCH["flight_paths_not_compared"],
             ["result.json#/reason_code", "result.json#/coverage/search_complete",
              "decision.json#/diagnostics/finite_search"])
 
@@ -181,13 +218,13 @@ def guidance(result, decision=None):
         if isinstance(competitor, dict):
             separation = competitor.get("separation_m")
             if type(separation) in (int, float) and math.isfinite(separation) and separation >= 0:
-                observation = f"A competing hypothesis is about {separation:.0f} m from the leading one."
+                observation = f"The place that fits almost as well is about {separation:.0f} m from the first one."
                 evidence = ["result.json#/reason_code", "decision.json#/diagnostics/competing_hypothesis/separation_m"]
                 if competitor.get("same_flight_association") is False:
-                    observation += " It assigns the acoustic events to different flight segments."
+                    observation += " It uses another aircraft."
                     evidence.append("decision.json#/diagnostics/competing_hypothesis/same_flight_association")
                 add("competing_hypotheses", observation,
-                    "Inspect both alternatives. Whether a narrower recording-start window or more audio separates them has not been assessed.",
+                    "Look at both places in the list. A longer recording with a second aircraft can tell them apart.",
                     evidence)
         if reason == "ambiguous_locations" and "competing_hypothesis" not in diagnostics:
             # A finite-search envelope can reject the combined spatial extent
@@ -212,9 +249,17 @@ def guidance(result, decision=None):
                                 "decision.json#/diagnostics/finite_envelope/included_candidate_indices"]
                     evidence.extend(f"result.json#/candidates/{index}" for index in indices)
                     add("competing_hypotheses",
-                        f"The retained hypotheses and their tested sensitivity extend to a reported radius of about {radius:.0f} m. This exceeds the recorded precision target of {target:g} m.",
-                        "Inspect the included alternatives and sensitivity limits. Whether a defensible narrower recording-start window or more of the original recording reduces this envelope has not been assessed.",
+                        f"The places that fit almost equally well reach up to {radius:.0f} m from the first one. The limit is {target:g} m.",
+                        "Look at these places in the list. A longer recording with a second aircraft can tell them apart.",
                         evidence)
+
+    window = (result.get("recording") or {}).get("time_window")
+    if (result.get("candidates") and not poor and result["status"] == "inconclusive"
+            and window and window["start_utc"] != window["end_utc"]):
+        width = (utc_timestamp(window["end_utc"]) - utc_timestamp(window["start_utc"])).total_seconds()
+        add("narrower_search", f"The search allowed a start time range of {duration_text(width)} and the whole chosen area.",
+            "If you know the time or the area more exactly, search again with \"Change time or area\" or `dopplergeist search`. Fewer aircraft and places fit then.",
+            ["result.json#/recording/time_window"])
     return items
 
 
@@ -223,13 +268,13 @@ def explain_job(job_dir):
     directory = Path(job_dir)
     result = validate_result(json.loads((directory / "result.json").read_text()))
     decision = None
-    limitations = ["Suggestions are not ranked. Their benefit has not been measured; they do not change the job's decision."]
+    limitations = ["These steps can help, but their benefit has not been measured. They do not change this result."]
     try:
         decision = json.loads((directory / "decision.json").read_text())
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
-        limitations.append("The saved decision could not be read; suggestions requiring its diagnostics are omitted.")
+        limitations.append("The file decision.json could not be read, so some steps are missing here.")
     return {"schema_version": 1, "job_id": result["job_id"], "status": result["status"],
             "reason_code": result.get("reason_code"), "ranked": False,
             "items": guidance(result, decision), "limitations": limitations}

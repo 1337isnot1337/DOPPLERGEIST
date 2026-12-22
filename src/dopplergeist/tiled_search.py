@@ -1538,9 +1538,6 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     finite = ledger.evidence(ranked, complete=complete, spacing_m=budget.spacing_m,
                              refine_spacing_m=min(budget.spacing_m, budget.refine_spacing_m), max_event_groups=len(events),
                              expected_stages={"coarse": done, "global": done, "fine": fine_stages, "fine-global": fine_stages})
-    finite["limitations"].append("Only aircraft classified as piston or turbine were searched; jets and unknown types were excluded.")
-    if unclassified_only:
-        finite["limitations"].append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
     if tile_budget_exhausted:
         finite["limitations"].append(
             "The per-invocation coarse tile-evaluation budget was exhausted; unvisited tiles remain.")

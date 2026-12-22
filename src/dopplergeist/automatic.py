@@ -183,7 +183,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         state["coverage"]["limitations"].extend(review_failures)
         if not events:
             return finish("inconclusive", "reviewed_groups_unmeasurable",
-                          "None of the reviewed curve groups produced a supported Doppler measurement.")
+                          "None of the chosen groups could be measured again, so no place was searched.")
         state["group_review"] = _group_review_record(request, reviewed_groups, events)
         provenance["event_selection"] = "reviewed_curve_groups"
         provenance["reviewed_groups"] = [group["group_id"] for group in reviewed_groups]
@@ -242,13 +242,13 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     provenance["searched_ridges"] = len(events)
     state["events"] = events
     if recording.time_status == "needs_input" and not events and not excluded_event_ids:
-        return finish("needs_input", "recording_time_required", "No supported Doppler events were found in this recording, so a recording time alone will not give a location. Try a longer or clearer part of the original recording.", required_fields=["time_window"])
+        return finish("needs_input", "recording_time_required", "No curve of a passing aircraft was found in this recording, so a recording time alone will not give a location. Try a longer or clearer part of the original recording.", required_fields=["time_window"])
     if recording.time_status == "needs_input":
-        return finish("needs_input", "recording_time_required", "Add when this recording started, in UTC, to search for a location. File creation and upload times are not recording clocks.", required_fields=["time_window"])
+        return finish("needs_input", "recording_time_required", "Add when this recording started, in UTC, to search for a location. The date of the file is often not the time of the recording.", required_fields=["time_window"])
     if not events:
         if excluded_event_ids:
-            return finish("inconclusive", "no_supported_events", "All discovered acoustic proposals were excluded by review.")
-        return finish("inconclusive", "no_supported_events", "No supported moving-tone Doppler events were discovered in the recording.")
+            return finish("inconclusive", "no_supported_events", "All curves were excluded by review, so there is nothing to search.")
+        return finish("inconclusive", "no_supported_events", "No curve of a passing aircraft was found in this recording, so no place was searched.")
     # Coverage remains unassessed until the search report is available.
     # Keep the initial state for explicit acquisition failure results.
     running_state = {key: value for key, value in state.items() if key != "coverage"}
@@ -287,11 +287,11 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     def report_search_progress(fraction=0.0):
         fraction = min(1.0, max(0.0, float(fraction)))
         if fraction <= 0.8:
-            message = f"Coarse search area: {fraction / 0.8:.1%} processed; coverage not assessed."
+            message = f"Searching the area: {fraction / 0.8:.1%} done."
         elif fraction < 1.0:
-            message = f"Finalist refinement: {(fraction - 0.8) / 0.2:.1%} complete; coverage not assessed."
+            message = f"Searching around the best places: {(fraction - 0.8) / 0.2:.1%} done."
         else:
-            message = "Search scoring complete; coverage not assessed."
+            message = "The search of the area is done."
         progress("search", 0.55 + 0.29 * fraction,
                  message=message, **running_state)
 
@@ -303,20 +303,19 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     except ImportError as exc:
         return finish("failed", "component_unavailable", f"Automatic matching/data components are not installed: {exc}")
     except EmptySearchArea as exc:
-        state["coverage"]["limitations"].append(str(exc))
         return finish("needs_input", exc.reason_code, str(exc), required_fields=["search.bounds_wsen"])
     except MissingData as exc:
-        state["coverage"]["limitations"].append(str(exc))
         return finish("inconclusive", "data_unavailable", str(exc))
     except UnreconciledDiscovery as exc:
-        state["coverage"]["limitations"].append(str(exc))
-        return finish("inconclusive", "unreconciled_discovery_group", str(exc))
+        state["coverage"]["technical_details"] = [str(exc)]
+        return finish("inconclusive", "unreconciled_discovery_group",
+                      "No place was searched, because the curves in a group do not move together or are too short.")
     except DataUnavailable as exc:
-        state["coverage"]["limitations"].append(str(exc))
-        return finish("failed", "data_unavailable", str(exc))
+        return finish("failed", "data_unavailable", f"The flight or terrain data could not be loaded, so no place was searched. {exc}")
     state["coverage"] = _coverage(request, search, config, review_failures=review_failures)
+    search["incomplete_cause"] = _incomplete_cause(search, review_failures)
     provenance["search_run_hash"] = search.get("run_hash")
-    progress("refinement", 0.85, message="Preparing finalist refinements.", **state)
+    progress("refinement", 0.85, message="Checking the best places.", **state)
 
     last_decision_report = 0.0
     last_decision_fraction = -1.0
@@ -422,7 +421,7 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
             step = 0.5
             span = end - start
             if span <= 0:
-                failures.append(f"Reviewed group {group['group_id']} has no usable time span.")
+                failures.append(f"Group {group['group_id']} was not used, because it has no usable time span.")
                 continue
             if span < 1.5:
                 step = span / 4.0
@@ -446,11 +445,11 @@ def _measure_reviewed_groups(request, output, reviewed_groups, progress):
                     ridge.append(last)
             if len(ridge) < 3:
                 failures.append(
-                    f"Reviewed group {group['group_id']} manual line stays outside the group band "
-                    f"({low:g}..{high:g} Hz) over the group time.")
+                    f"Group {group['group_id']} was not used, because its drawn line lies outside "
+                    f"the frequencies of the group ({low:g} to {high:g} Hz).")
                 continue
             if any(after["time_s"] <= before["time_s"] for before, after in zip(ridge, ridge[1:])):
-                failures.append(f"Reviewed group {group['group_id']} manual line is not monotonic in time.")
+                failures.append(f"Group {group['group_id']} was not used, because its drawn line does not move forward in time.")
                 continue
             quality = {
                 "f0_hz": float(manual["f0_hz"]),
@@ -749,12 +748,14 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     earliest = _earliest_emission(lo, prepared, max_distance, c, filters)
     latest = _latest_emission(hi, recording.metadata["duration_s"], prepared, filters)
     if not config.get("flight_indexes") and not config.get("cache_root"):
-        raise MissingData("No flight data source is configured, so no location was searched. Start DOPPLERGEIST with --online to download public data, or with --config to use cache_root or prebuilt flight indexes with a terrain model.")
+        raise MissingData("No flight data source is set, so no place was searched. Start DOPPLERGEIST with --online to download public data, or with --config to use your own flight indexes and terrain.")
     first_day = datetime.fromtimestamp(earliest, timezone.utc).date()
     last_day = datetime.fromtimestamp(latest, timezone.utc).date()
     acquisition_days = (last_day-first_day).days+1
-    if not config.get("flight_indexes") and acquisition_days > config.get("max_acquisition_days", 3):
-        raise MissingData("Recording time window exceeds the configured historical-data acquisition budget. Supply a narrower defensible window.")
+    day_limit = config.get("max_acquisition_days", 3)
+    if not config.get("flight_indexes") and acquisition_days > day_limit:
+        raise MissingData(f"This recording time needs the flight data of {acquisition_days} days, but max_acquisition_days allows {day_limit}. "
+                          "Give a narrower time.")
     ground = config.get("terrain", {})
     hashes = {"terrain_configuration": ground}
     profile = profile_for_search(request["search"])
@@ -764,15 +765,13 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     if receiver_mask is not None:
         if receiver_mask.preflight_grid(request["search"].get("bounds_wsen", profile.bounds_wsen),
                                         budget.spacing_m, profile.crs) is not True:
-            raise MissingData("The bounded receiver-grid check could not establish a German receiver "
-                "point in this selection. No flight data were acquired. Choose a smaller area, "
-                "or ask the operator to inspect the search area and coarse-grid spacing; "
-                "this does not establish that the receiver area is empty.")
+            raise MissingData("The program could not check whether this area contains a point in Germany, "
+                              "so no place was searched. Choose a smaller area.")
     if ground.get("rasters") or "constant_m" in ground:
         # Explicit offline/test terrain override; normal provider acquisition stays
         # in the data owner's adapter. Never infer flight coverage from this model.
         if not config.get("flight_indexes"):
-            raise MissingData("A declared local terrain model requires prebuilt flight indexes.")
+            raise MissingData("Your configuration names your own terrain. It also needs your own flight indexes (flight_indexes).")
         indexes = [FlightIndex(path) for path in config["flight_indexes"]]
         terrain = Terrain(ground.get("rasters", []), ground.get("constant_m"), ground.get("geoid_raster"))
         time_range = (earliest, latest)
@@ -863,24 +862,76 @@ def _bounded_model_assessment(search, support):
     return upper is None
 
 
+def _model_support(search):
+    """Return whether every flight path was compared with the curves, and the counts of the search."""
+    if not any(name in search for name in ("model_support_complete", "model_support", "model_assessment_complete")):
+        return True, []
+    support = search.get("model_support")
+    names = ("unsupported_cpa_track_evaluations", "unclassified_score_candidates",
+             "evaluated_trials", "rejected_trials", "unknown_trials", "unreported_trial_envelopes")
+    valid_counts = (isinstance(support, dict) and
+                    all(type(support.get(name)) is int and support[name] >= 0 for name in names))
+    if (search.get("model_support_complete") is True and valid_counts and search.get("model_assessment_complete", True) is True
+            and not any(support[name] for name in names if name not in ("evaluated_trials", "rejected_trials"))):
+        return True, []
+    bounded = valid_counts and _bounded_model_assessment(search, support)
+    details = [
+        "Some finite acoustic trials lack full trajectory support. Their certified score bounds or rejections are accounted for; the decision still checks whether any bound could compete with the leading location."
+        if bounded else
+        "Trajectory model assessment is incomplete; unsupported competitors remain unassessed. See the search support diagnostics.",
+        f"Unsupported CPA track evaluations: {support[names[0]]}; unclassified score candidates: {support[names[1]]}; unknown clock trials: {support['unknown_trials']}; unreported trial envelopes: {support['unreported_trial_envelopes']}. Counts describe work evaluations, not distinct aircraft."
+        if valid_counts else
+        "Trajectory model support counts are unavailable or malformed; missing work is not treated as zero."]
+    return bounded, details
+
+
+def _incomplete_cause(search, review_failures=()):
+    """Name the main reason why a search did not compare everything, or None if it did.
+
+    The names are keys of ``confidence.INCOMPLETE_BECAUSE``.
+    """
+    if (not 0 < search.get("tiles_total", 0) == search.get("tiles_completed") or search.get("tile_failures")):
+        return "area_not_finished"
+    if search.get("refinement_failure"):
+        return "refinement_failed"
+    if search.get("aircraft_classification_incomplete"):
+        return "aircraft_types_missing"
+    if review_failures:
+        return "chosen_groups_unmeasured"
+    if any(not (isinstance(item, dict) and item.get("kind") == "fragment" and item.get("inside_group"))
+           for item in search.get("shape_exclusions") or ()):
+        return "groups_left_out"
+    if search.get("all_event_groups_considered") is False:
+        return "flyover_limit"
+    if not _model_support(search)[0]:
+        # Score bounds count only in a search with complete flight data.
+        return ("flight_data_partial" if search.get("model_assessment_complete") is True
+                and not search.get("data_scope_complete") else "flight_paths_not_compared")
+    return None
+
+
 def _coverage(request, search, config, *, review_failures=()):
-    limitations = ["Historical receiver archives may omit aircraft or trajectory samples."]
+    """Describe the search: limits that a person can understand and act on, and technical details."""
+    limitations = ["Flight data never contain every aircraft. Some send no position, and some are not received."]
+    cause = _incomplete_cause(search, review_failures)
+    model_details = _model_support(search)[1]
+    details = []
     if search.get("aircraft_scope") == "confirmed_nonjet":
-        limitations.append("Only aircraft classified as piston or turbine were searched; jets and unknown types were excluded.")
-    search_complete = (search.get("tiles_total", 0) > 0 and search.get("tiles_completed") == search.get("tiles_total")
-                       and not search.get("tile_failures") and not search.get("refinement_failure")
-                       and search.get("all_event_groups_considered") is not False)
+        limitations.append("Only propeller aircraft and helicopters are searched. Jets and aircraft of unknown type are left out.")
+    if cause == "area_not_finished":
+        limitations.append(f"Only {search.get('tiles_completed', 0)} of {search.get('tiles_total', 0)} parts of the area were "
+                           "searched, so the right place can be missing.")
+    if search.get("refinement_failure"):
+        limitations.append("The closer search around the best places failed, so their positions are less exact.")
+        details.append(f"Refinement failure: {search['refinement_failure']}")
     if search.get("first_grid_spacing_m", 0) > 1000:
         limitations.append(
-            f"The points of the first search grid were {search['first_grid_spacing_m'] / 1000:g} km apart, "
-            "so a place where the flyover fits only over a small area can be missed. "
-            "By default, areas up to 250,000 km2 are searched with points 1 km apart.")
-    if review_failures:
-        search_complete = False
-        limitations.extend(review_failures)
+            f"The first search used points {search['first_grid_spacing_m'] / 1000:g} km apart, so it can miss a place "
+            "where the flyover fits only over a small area. By default the points are 1 km apart in areas up to 250,000 km2.")
+    limitations.extend(review_failures)
     if search.get("aircraft_classification_incomplete"):
-        search_complete = False
-        limitations.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
+        limitations.append("The flight data for this time and area name no propeller aircraft. The aircraft types may be missing from the data.")
+        details.append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
     shape_exclusions = search.get("shape_exclusions")
     if isinstance(shape_exclusions, list) and shape_exclusions:
         unusable = [item for item in shape_exclusions
@@ -890,8 +941,6 @@ def _coverage(request, search, config, *, review_failures=()):
         gated = [item for item in shape_exclusions if item not in unusable and item not in fragments]
         inside = [item for item in fragments if item.get("inside_group")]
         apart = len(fragments) - len(inside)
-        if unusable or gated or apart:
-            search_complete = False
         if inside:
             limitations.append(
                 f"{len(inside)} short group{'' if len(inside) == 1 else 's'} of Doppler curves during a longer flyover "
@@ -904,9 +953,8 @@ def _coverage(request, search, config, *, review_failures=()):
                 "It could be another flyover.")
         if unusable:
             limitations.append(
-                f"{len(unusable)} group{'' if len(unusable) == 1 else 's'} of Doppler curves could not be used "
-                "because the curves do not share one motion or have too few samples; "
-                "the location search used the other groups only.")
+                f"{len(unusable)} group{'' if len(unusable) == 1 else 's'} of Doppler curves could not be used, "
+                "because the curves do not move together or are too short. The search used the other groups only.")
         if gated:
             excluded_groups = sum(1 for item in gated
                                   if isinstance(item, dict) and item.get("kind") == "group")
@@ -914,53 +962,41 @@ def _coverage(request, search, config, *, review_failures=()):
                                   for item in gated
                                   if isinstance(item, dict) and item.get("kind") != "group")
             limitations.append(
+                "Some curves were left out of the location search, because their tone rises or turns back. "
+                "The tone of an aircraft that flies past only falls.")
+            details.append(
                 f"The Doppler shape gate excluded {excluded_groups} proposal "
                 f"group{'' if excluded_groups == 1 else 's'} and {excluded_ridges} "
                 f"ridge{'' if excluded_ridges == 1 else 's'} as sustained U/turns or "
                 "clearly increasing lines; their acoustic support is not represented "
                 "in the location search.")
-    if any(name in search for name in ("model_support_complete", "model_support", "model_assessment_complete")):
-        support = search.get("model_support")
-        count_names = ("unsupported_cpa_track_evaluations", "unclassified_score_candidates",
-                       "evaluated_trials", "rejected_trials", "unknown_trials", "unreported_trial_envelopes")
-        valid_counts = (isinstance(support, dict) and
-                        all(type(support.get(name)) is int and support[name] >= 0 for name in count_names))
-        model_complete = (search.get("model_support_complete") is True and valid_counts and
-                          all(support[name] == 0 for name in (count_names[0], count_names[1], "unknown_trials", "unreported_trial_envelopes")))
-        if "model_assessment_complete" in search and search["model_assessment_complete"] is not True:
-            model_complete = False
-        bounded_assessment = valid_counts and _bounded_model_assessment(search, support)
-        if not model_complete and not bounded_assessment:
-            search_complete = False
-            limitations.append("Trajectory model assessment is incomplete; unsupported competitors remain unassessed. See the search support diagnostics.")
-        elif bounded_assessment:
-            limitations.append("Some finite acoustic trials lack full trajectory support. Their certified score bounds or rejections are accounted for; the decision still checks whether any bound could compete with the leading location.")
-        if not model_complete:
-            if valid_counts:
-                limitations.append(f"Unsupported CPA track evaluations: {support[count_names[0]]}; unclassified score candidates: {support[count_names[1]]}; unknown clock trials: {support['unknown_trials']}; unreported trial envelopes: {support['unreported_trial_envelopes']}. Counts describe work evaluations, not distinct aircraft.")
-            else:
-                limitations.append("Trajectory model support counts are unavailable or malformed; missing work is not treated as zero.")
-    if not search_complete:
-        limitations.append("The search did not assess the complete requested scope within its work or physical model limits.")
+    details.extend(model_details)
+    if model_details and search.get("model_assessment_complete") is not True:
+        limitations.append("The flight paths of some aircraft could not be compared with the curves, for example because of errors in their positions.")
+    if cause:
+        details.append("The search did not assess the complete requested scope within its work or physical model limits.")
     if search.get("all_event_groups_considered") is False:
-        limitations.append(search.get("event_limit_reason") or "Not every proposed flyover group was considered within the configured budget.")
+        limitations.append("Not every flyover in the recording was used, because the settings limit their number.")
+        details.append(search.get("event_limit_reason") or "Not every proposed flyover group was considered within the configured budget.")
     if "constant_m" in config.get("terrain", {}):
-        limitations.append("A constant terrain model was supplied; real terrain and altitude-datum accuracy are not established.")
+        limitations.append("The ground was taken as flat, so a place can be wrong where the ground is higher or lower.")
+        details.append("A constant terrain model was supplied; real terrain and altitude-datum accuracy are not established.")
     finite = search.get("finite_search_evidence")
     if finite is not None:
         descriptions = finite.get("limitations") if isinstance(finite, dict) else None
         if isinstance(descriptions, list) and descriptions and all(isinstance(item, str) for item in descriptions):
-            limitations.extend(descriptions)
+            details.extend(descriptions)
         else:
-            limitations.append("Only evaluated grid points and bounded refinements are covered; continuous-space uniqueness is not established.")
+            details.append("Only evaluated grid points and bounded refinements are covered; continuous-space uniqueness is not established.")
     elif search.get("alternative_modes_exhaustively_assessed") is not True:
-        limitations.append("Candidate retention is bounded; exhaustive alternative-location assessment is not established.")
+        details.append("Candidate retention is bounded; exhaustive alternative-location assessment is not established.")
     missing = [str(item) for item in search.get("tile_failures", [])]
     if not search.get("data_scope_complete"):
         missing.append("historical_flight_scope_or_audible_border_region")
-        limitations.append("Flight inputs do not establish complete coverage of the required emission-time interval and audible border region.")
-    return {"search_complete": search_complete, "data_status": "available" if search.get("data_scope_complete") else "partial",
-            "limitations": limitations, "requested_area": request["search"], "missing_data": missing}
+        limitations.append("The flight data do not cover everything around this time and area, so the right aircraft can be missing.")
+        details.append("Flight inputs do not establish complete coverage of the required emission-time interval and audible border region.")
+    return {"search_complete": cause is None, "data_status": "available" if search.get("data_scope_complete") else "partial",
+            "limitations": limitations, "technical_details": details, "requested_area": request["search"], "missing_data": missing}
 
 
 def _comparable_refinement(candidate, original, prepared_events):
@@ -1052,14 +1088,14 @@ def _refinement_tracks(indexes, needed, bounds, time_range, sample_limit):
 def _decide(search, events, prepared_events, measurements, indexes, terrain, state, output, config, finish, decision_progress, *, recording=None):
     # The confidence producer supplies this adapter; missing decision machinery
     # can never turn the highest raw score into a supported location.
-    from .confidence import decide_location
+    from .confidence import POOR_FIT, decide_location
     from .geography import profile_for_search, receiver_mask_for_search
     from .matching import _cache_ridge_fits, profile_candidate, refine_candidate
     # Each finalist and the complete sensitivity profile own an exact-input
     # cache. Profile's internal refinements share its scope; other calls do not.
     refine_candidate = _cache_ridge_fits(refine_candidate)
     profile_candidate = _cache_ridge_fits(profile_candidate)
-    from .places import spread_rows
+    from .places import flyover_fit, spread_rows
     raw = list(search.get("ranked", []))
     refined, refinement_failures = [], []
     window = state["recording"]["time_window"]
@@ -1114,18 +1150,7 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
                 return
             fraction = min(1.0, max(0.0, float(fraction)))
             overall = 0.4 * ((finalist_index - 1 + fraction) / finalist_total)
-            iteration = fields.get("optimizer_iteration")
-            evaluations = fields.get("optimizer_evaluations")
-            activity = f"Finalist {finalist_index}/{finalist_total}"
-            altitude_profile = fields.get("altitude_profile")
-            altitude_profiles = fields.get("altitude_profiles")
-            if altitude_profile is not None and altitude_profiles is not None:
-                activity += f", altitude profile {altitude_profile}/{altitude_profiles}"
-            if iteration is not None:
-                activity += f", optimizer iteration {iteration}/60"
-            if evaluations is not None:
-                activity += f", {evaluations} score evaluations"
-            decision_progress(overall, activity)
+            decision_progress(overall, f"Checking place {finalist_index} of {finalist_total} more closely: {fraction:.0%} done.")
 
         try:
             max_range = float(config.get("max_distance_m", 20000.0))
@@ -1161,22 +1186,7 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
         try:
             def report_sensitivity_progress(fraction, **fields):
                 fraction = min(1.0, max(0.0, float(fraction)))
-                overall = 0.4 + 0.6 * fraction
-                scenario = fields.get("scenario")
-                iteration = fields.get("optimizer_iteration")
-                evaluations = fields.get("optimizer_evaluations")
-                activity = "Sensitivity profile"
-                if scenario:
-                    activity += f" {scenario}"
-                altitude_profile = fields.get("altitude_profile")
-                altitude_profiles = fields.get("altitude_profiles")
-                if altitude_profile is not None and altitude_profiles is not None:
-                    activity += f", altitude profile {altitude_profile}/{altitude_profiles}"
-                if iteration is not None:
-                    activity += f", optimizer iteration {iteration}/60"
-                if evaluations is not None:
-                    activity += f", {evaluations} score evaluations"
-                decision_progress(overall, activity)
+                decision_progress(0.4 + 0.6 * fraction, f"Checking how far off the best place can be: {fraction:.0%} done.")
 
             profiled = profile_candidate(leading, track_sets[mode_key(leading)], prepared_events, measurements, terrain,
                          radius_m=config.get("refine_radius_m", 500.0), recording_start_window_s=start_window,
@@ -1213,7 +1223,8 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
     original_ids = {event["event_id"]: event.get("event_ids", [event["event_id"]]) for event in prepared_events}
     unmatched_groups = best.get("unmatched_event_ids", list(original_ids) if not rows else [])
     unmatched_ids = [event_id for group in unmatched_groups for event_id in original_ids.get(group, [group])]
-    diagnostics = {"recording_start_window_s": list(start_window), "unmatched_event_ids": unmatched_ids, "clock_locked": search.get("scoring_time_is_locked", False), "refinement_failures": refinement_failures,
+    diagnostics = {"search_incomplete_cause": search.get("incomplete_cause"),
+                   "recording_start_window_s": list(start_window), "unmatched_event_ids": unmatched_ids, "clock_locked": search.get("scoring_time_is_locked", False), "refinement_failures": refinement_failures,
                    "refinement_boundary_limited": best.get("sensitivity", {}).get("boundary_limited", True),
                    "sensitivity": best.get("sensitivity", {}),
                    "altitude_basis": best.get("altitude_basis", {}),
@@ -1242,7 +1253,7 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
         return finish("failed", "region_policy_unavailable",
                       "The result could not be checked against the configured regional boundaries.")
     write_json(output / "refined-candidates.json", {"ranked": rows, "matching_diagnostics": diagnostics})
-    decision_progress(1.0, "Refinement complete; applying inconclusive and uncertainty gates.")
+    decision_progress(1.0, "Checking whether the best place can be confirmed.")
     # Fragments were not searched. They are neither unexplained flyovers nor evidence for a place.
     fragments = {event_id for item in search.get("shape_exclusions", ()) if item.get("kind") == "fragment"
                  for event_id in item["invalid_ridges"]}
@@ -1251,6 +1262,11 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
     if fragments:
         decision["diagnostics"]["left_out_event_ids"] = sorted(fragments)
     decision.setdefault("candidates", candidates)
+    details = state["coverage"].setdefault("technical_details", [])
+    details.append(decision["diagnostics"]["detail"])
+    fit = flyover_fit(candidates[0], events) if candidates else None
+    if fit is not None and fit >= POOR_FIT:
+        details.append("A high score alone cannot confirm a place. Different aircraft can fit the same curves.")
     if config.get("spectral_comparison") is not None:
         spectral = _compare_retained_spectra(recording, rows, prepared_events, indexes, config, start_window)
         write_json(output / "spectral-comparison.json", spectral)

@@ -93,6 +93,7 @@ class CoverageReport(TypedDict):
     search_complete: bool
     data_status: Literal["available", "partial", "unavailable"]
     limitations: list[str]
+    technical_details: NotRequired[list[str]]
     requested_area: NotRequired[SearchArea]
     missing_data: NotRequired[list[str]]
 
@@ -296,9 +297,12 @@ def validate_request(value):
         if not isinstance(bounds, list) or len(bounds) != 4:
             raise ValueError("bounds_wsen must contain west, south, east, north")
         for i, number in enumerate(bounds):
-            _number(number, "bounds_wsen", -180 if i % 2 == 0 else -90, 180 if i % 2 == 0 else 90)
+            try:
+                _number(number, "bounds_wsen", -180 if i % 2 == 0 else -90, 180 if i % 2 == 0 else 90)
+            except ValueError as error:
+                raise ValueError(f"{error}. The order is WEST SOUTH EAST NORTH.") from None
         if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
-            raise ValueError("Bounds must be increasing; antimeridian crossing is unsupported")
+            raise ValueError("Bounds must be increasing. The order is WEST SOUTH EAST NORTH. An area across the 180th meridian is not supported.")
         west, south, east, north = profile.bounds_wsen
         if not (west <= bounds[0] < bounds[2] <= east and south <= bounds[1] < bounds[3] <= north):
             name = "CONUS" if profile.coverage == "conus" else profile.name
@@ -404,10 +408,10 @@ def validate_result(value):
     if "recording" in result:
         result["recording"] = validate_recording(result["recording"])
     if "coverage" in result:
-        coverage = _record(result["coverage"], ("search_complete", "data_status", "limitations"), ("requested_area", "missing_data"))
+        coverage = _record(result["coverage"], ("search_complete", "data_status", "limitations"), ("technical_details", "requested_area", "missing_data"))
         if type(coverage["search_complete"]) is not bool or coverage["data_status"] not in ("available", "partial", "unavailable"):
             raise ValueError("Coverage must state search completion and data availability")
-        for name in ("limitations", "missing_data"):
+        for name in ("limitations", "technical_details", "missing_data"):
             if not isinstance(coverage.get(name, []), list):
                 raise ValueError(f"{name} must be a list")
             for description in coverage.get(name, []):

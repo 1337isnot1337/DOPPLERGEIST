@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import shlex
 import unicodedata
 import uuid
@@ -95,7 +96,8 @@ def duration_text(seconds):
 def time_window_text(window):
     if not window:
         return "recording time not given"
-    start, end = (str(window[key]).replace("T", " ").replace("Z", "") for key in ("start_utc", "end_utc"))
+    start, end = (re.sub(r"\.?0*$", "", text) if "." in text else text for text in
+                  (str(window[key]).replace("T", " ").replace("Z", "") for key in ("start_utc", "end_utc")))
     return f"started {start} UTC" if start == end else f"started between {start} and {end} UTC"
 
 
@@ -141,25 +143,42 @@ def result_lines(result, *, filename=None, jobs="jobs"):
             lines.append(f"    and {len(groups) - 3} smaller groups")
     candidates = result.get("candidates") or []
     if candidates:
-        lines.append("Supported location:" if status == "succeeded"
-                     else "Best places for different aircraft or areas. The evidence does not support any of them as the location:")
-        for place in distinct_places(candidates, 1 if status == "succeeded" else 6):
+        harmonic_group = {event["event_id"]: event.get("harmonic_group_id") or event["event_id"] for event in events}
+        places = distinct_places(candidates, 1 if status == "succeeded" else 6, events)
+        lines.append("Supported location:" if status == "succeeded" else "Best place. It is not confirmed:" if len(places) == 1
+                     else "Best places for different aircraft or areas. None of them is confirmed:")
+        for number, place in enumerate(places, 1):
             candidate = candidates[place["rank"] - 1]
+            quality = f"score {candidate['score']:.3f}"
+            if "fit" in place:
+                flyovers = len({harmonic_group[event_id] for event_id in candidate["event_ids"]})
+                quality = f"fit {place['fit']:.2f}" + (f" in {flyovers} flyovers" if flyovers > 1 else "")
             aircraft = ", ".join(dict.fromkeys(map(aircraft_label, candidate["flight_ids"])))
-            away = f", {place['distance_m'] / 1000:.1f} km from the first" if place["rank"] > 1 else ""
-            lines.append(f"    {place['rank']:3}. {candidate['lat']:.5f}, {candidate['lon']:.5f}  "
-                         f"score {candidate['score']:.3f}  aircraft {aircraft}{away}")
-        lines.append("    A score ranks places. It is not a probability.")
+            away = f", {place['distance_m'] / 1000:.1f} km from the first" if number > 1 else ""
+            lines.append(f"    {number}. {candidate['lat']:.5f}, {candidate['lon']:.5f}  {quality}  aircraft {aircraft}{away}")
+        lines.append("    A fit of 1.00 is perfect. It is not a probability." if "fit" in places[0]
+                     else "    A score ranks places. It is not a probability.")
     coverage = result.get("coverage") or {}
-    for limitation in (coverage.get("limitations") or [])[:3]:
-        lines.append(f"Limit: {limitation}")
+    limitations = coverage.get("limitations") or []
+    if "technical_details" not in coverage:
+        limitations = limitations[:3]  # Older results list the technical details here.
+    lines += [f"Limit: {limitation}" for limitation in limitations]
+    directory = Path(jobs) / job_id
     option = "" if str(jobs) == "jobs" else f" --jobs {shlex.quote(str(jobs))}"
+    config = _read(directory / "operator.json")
+    online = "" if config.get("flight_indexes") or config.get("cache_root") else " --online"
     if status in {"queued", "running"}:
         return lines + [f"Watch: dopplergeist job {job_id}{option} --watch"]
     if "time_window" in result.get("required_fields", []) and events:
-        lines.append(f"Next: dopplergeist search {job_id}{option} --start-utc YYYY-MM-DDTHH:MM:SSZ --end-utc YYYY-MM-DDTHH:MM:SSZ")
-    elif status in {"succeeded", "inconclusive"}:
+        lines.append(f"Next: dopplergeist search {job_id}{option} --start-utc YYYY-MM-DDTHH:MM:SSZ --end-utc YYYY-MM-DDTHH:MM:SSZ{online}")
+    elif result.get("reason_code") == "data_unavailable" and online:
+        lines.append(f"Next: dopplergeist search {job_id}{option}{online}")
+    elif ((status == "cancelled" or result.get("reason_code") in {"work_limit", "interrupted"})
+          and (directory / "resume.json").is_file()):
+        lines.append(f"Next: dopplergeist resume {job_id}{option}")
+    elif status in {"succeeded", "inconclusive"} and events:
         lines.append(f"Another time or area: dopplergeist search {job_id}{option} --help")
-    lines.append(f"Look at the curves: dopplergeist serve{option}, then open /?job={job_id}")
-    lines.append(f"All data: {(Path(jobs) / job_id / 'result.json').resolve()}")
+    if events:
+        lines.append(f"Curves and advice: dopplergeist serve{option}, then open http://127.0.0.1:8765/?job={job_id}")
+    lines.append(f"All data: {(directory / 'result.json').resolve()}")
     return lines
