@@ -6,9 +6,15 @@ When a plane flies past, its sound drops in pitch, like a passing siren. **DOPPL
 
 It searches propeller aircraft only and leaves out jets. You need to know when the recording started, at least as an earliest and a latest time in UTC. Many recordings end as "inconclusive", above all those with a single flyover.
 
-![Automatic MP3 flyover analysis and ranked aircraft search](https://raw.githubusercontent.com/1337isnot1337/DOPPLERGEIST/main/docs/assets/livermore-automatic-mp3.png)
+## Two planes, one pier
 
-In a development test near Livermore, California, the first suggestion was within 1 km of the phone in 12 of 17 cases. Every result remained inconclusive. The search used a start time known to within 5 seconds and a 35 by 33 km area. [Benchmark and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md). The picture shows an older experiment, described [here](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/LIVERMORE_DEMO.md).
+[An hour of audio](https://www.youtube.com/watch?v=4CxVxuMVkMc) was posted as "Unknown location - raw audio". DOPPLERGEIST compared two flyovers in it with a full day of flights around Long Island: 952 aircraft, after known jets were removed. It was not told when the recording was made. Only one pair of planes fit, and the best point was at the end of a pier in Oyster Bay, New York, **44 m from the listed position of an osprey-nest camera**.
+
+![Two recorded pitch curves with the curves predicted from the flight tracks of a Pilatus PC-12 and a King Air 350, beside a map of Oyster Bay with the best point 44 m from the listed camera position](https://raw.githubusercontent.com/1337isnot1337/DOPPLERGEIST/main/docs/assets/two-flyovers-oyster-bay.webp)
+
+This was a guided search. We marked the two passes by hand, took rough speed and distance limits from a video about the recording, and searched a 10 by 10 km box. The camera position is not surveyed. The figure shows the November 2026 run. The December 2026 source picks the same planes and puts the point 64 m from the camera. [Settings and both runs](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/verification/CLEAN_REPLAY.md).
+
+On 17 phone recordings from Livermore, California, with the start time known to 5 seconds and a 35 by 33 km area, the first suggestion was within 1 km of the phone in 12. [Benchmark and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md). No real recording has passed the program's own test for a confirmed location yet.
 
 ## Install
 

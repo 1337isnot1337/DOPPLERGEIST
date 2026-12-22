@@ -151,7 +151,15 @@
     updateParameters();
   });
 
-  const recording = document.querySelector('.recording');
+  document.querySelectorAll('[data-ridge]').forEach(toggle => {
+    const curves = toggle.closest('.recording').querySelectorAll('.ridge');
+    const sync = () => curves.forEach(curve => curve.toggleAttribute('hidden', !toggle.checked));
+    toggle.addEventListener('change', sync);
+    toggle.parentElement.hidden = false;
+    sync();
+  });
+
+  const recording = document.querySelector('.recording audio')?.closest('.recording');
   if (recording) {
     const audio = recording.querySelector('audio');
     const controls = recording.querySelector('.transport-controls');
@@ -160,7 +168,6 @@
     const seek = controls.querySelector('.seek');
     const elapsed = controls.querySelector('[data-elapsed]');
     const playhead = recording.querySelector('.playhead');
-    const ridgeToggle = recording.querySelector('[data-ridge]');
     const error = recording.querySelector('.audio-error');
 
     function syncPosition() {
@@ -192,15 +199,11 @@
       if (Number.isFinite(audio.duration)) audio.currentTime = Number(seek.value);
       syncPosition();
     });
-    ridgeToggle.addEventListener('change', () => {
-      recording.querySelector('.ridge').toggleAttribute('hidden', !ridgeToggle.checked);
-    });
     audio.addEventListener('error', showError);
     audio.addEventListener('loadedmetadata', syncPosition);
     audio.addEventListener('timeupdate', syncPosition);
     for (const event of ['play', 'pause', 'ended']) audio.addEventListener(event, syncPlayback);
     playhead.hidden = false;
-    ridgeToggle.parentElement.hidden = false;
     controls.hidden = false;
     audio.controls = false;
     if (audio.error) showError();

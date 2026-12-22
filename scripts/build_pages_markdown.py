@@ -44,6 +44,7 @@ def render(name, route):
         raise ValueError(f"Missing main content or canonical URL for {name}")
     article = re.sub(r"<svg\b[^>]*?/\s*>", "", main[1])
     article = re.sub(r"<(svg|button|noscript)\b[^>]*>.*?</\1\s*>", "", article, flags=re.DOTALL)
+    article = re.sub(r"</?(picture|source)\b[^>]*>", "", article)
     article = re.sub(r"<br\s*/?>", " ", article)
     document = json.loads(pandoc(article, "html", "json"))
     resolve_links(document["blocks"], url)
