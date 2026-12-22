@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from dopplergeist.tiled_search import _distance_m, spread_rows
+from dopplergeist.places import _distance_m, spread_rows
 
 DATA = json.loads((Path(__file__).parent / "data/real-coarse-rows-n2933a.json").read_text())
 ROWS = [{"flight_ids": [flight] * curves, "lat": lat, "lon": lon, "score": score}

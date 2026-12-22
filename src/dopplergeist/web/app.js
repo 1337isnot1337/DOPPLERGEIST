@@ -362,7 +362,53 @@ function stageLabel(value) {
   return `${label}${elapsed}`;
 }
 
-function candidateCard(candidate, index) {
+// The aircraft of a candidate by registration, each with its track of that day.
+function aircraftLinks(candidate, names = {}) {
+  const list = node('span');
+  const flights = new Map(candidate.flight_ids.map(flight => [flight.split(':')[0], names[flight] || flight]));
+  for (const [address, name] of flights) {
+    const link = node('a', name);
+    link.href = `https://adsb.lol/?icao=${encodeURIComponent(address)}&showTrace=${candidate.recording_start_utc.slice(0, 10)}`;
+    link.title = 'Show the track of this aircraft on adsb.lol';
+    link.target = '_blank'; link.rel = 'noopener noreferrer';
+    list.append(list.childNodes.length ? ', ' : '', link);
+  }
+  return list;
+}
+
+function mapLink(candidate, text) {
+  const link = node('a', text);
+  link.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
+  link.target = '_blank'; link.rel = 'noopener noreferrer';
+  return link;
+}
+
+// Neighbouring points of one flyover fill the first ranks. List the best place of
+// other aircraft, and places of the same aircraft that are more than 1 km apart.
+function otherPlaces(value) {
+  const others = (value.places || []).filter(place => place.rank > 1);
+  if (!others.length || value.status === 'succeeded') return '';
+  const section = node('section', undefined, 'other-places');
+  section.append(node('h3', 'Other possible places'),
+    node('p', 'The best place of other aircraft, and other places for the same one. A wrong place can rank first.', 'help'));
+  const table = node('table'), head = node('tr');
+  for (const title of ['Rank', 'Place', 'Aircraft', 'From the first', 'Score']) {
+    const cell = node('th', title); cell.scope = 'col'; head.append(cell);
+  }
+  const body = node('tbody');
+  for (const {rank, distance_m: distance} of others) {
+    const candidate = value.candidates[rank - 1], row = node('tr');
+    const cells = [String(rank), mapLink(candidate, `${candidate.lat.toFixed(5)}, ${candidate.lon.toFixed(5)}`),
+      aircraftLinks(candidate, value.aircraft), `${(distance / 1000).toFixed(1)} km`, candidate.score.toFixed(3)];
+    for (const content of cells) { const cell = node('td'); cell.append(content); row.append(cell); }
+    body.append(row);
+  }
+  const top = node('thead'); top.append(head); table.append(top, body);
+  section.append(table);
+  return section;
+}
+
+function candidateCard(candidate, index, names) {
   const card = node('div', undefined, `candidate${index === 0 ? ' top-candidate' : ''}`);
   card.append(node('strong', `${index + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
   const facts = node('p', undefined, 'candidate-facts');
@@ -374,13 +420,12 @@ function candidateCard(candidate, index) {
   } else facts.append(node('span', 'Location uncertainty was not established.'));
   card.append(facts);
   const trip = node('p', undefined, 'candidate-trip');
-  trip.append(node('span', `Flights: ${[...new Set(candidate.flight_ids)].join(', ')}`));
+  const aircraft = node('span', 'Aircraft: '); aircraft.append(aircraftLinks(candidate, names));
+  trip.append(aircraft);
   trip.append(node('span', `Recording start: ${candidate.recording_start_utc}`));
   card.append(trip);
   const links = node('div', undefined, 'candidate-links');
-  const map = node('a', 'OpenStreetMap');
-  map.href = `https://www.openstreetmap.org/?mlat=${candidate.lat}&mlon=${candidate.lon}#map=14/${candidate.lat}/${candidate.lon}`;
-  map.target = '_blank'; map.rel = 'noopener noreferrer'; links.append(map);
+  links.append(mapLink(candidate, 'OpenStreetMap'));
   if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon)) {
     links.append(coordinateCopyControl(candidate.lat, candidate.lon));
   }
@@ -392,18 +437,18 @@ function hypothesisColor(fraction) {
   return `hsl(${Math.round(120 * (1 - Math.max(0, Math.min(1, fraction))))} 85% 50%)`;
 }
 
-function hypothesisPopup(candidate, rank) {
+function hypothesisPopup(candidate, rank, names = {}) {
   const popup = node('div', undefined, 'hypothesis-popup');
   popup.append(node('strong', `Rank ${rank + 1}`));
   popup.append(node('p', `${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
   popup.append(node('p', `Score ${candidate.score.toPrecision(5)} (relative rank, not a probability)`));
   if (candidate.flight_ids?.length) {
-    popup.append(node('p', `Flights: ${[...new Set(candidate.flight_ids)].join(', ')}`));
+    popup.append(node('p', `Aircraft: ${[...new Set(candidate.flight_ids.map(flight => names[flight] || flight))].join(', ')}`));
   }
   return popup;
 }
 
-function renderHypothesisMap(container, candidates) {
+function renderHypothesisMap(container, candidates, names) {
   if (hypothesisMap) {
     hypothesisMap.remove();
     hypothesisMap = null;
@@ -451,7 +496,7 @@ function renderHypothesisMap(container, candidates) {
       fillColor: color,
       fillOpacity: 0.92,
     });
-    marker.bindPopup(hypothesisPopup(candidate, index));
+    marker.bindPopup(hypothesisPopup(candidate, index, names));
     marker.addTo(map);
   });
   if (coordinates.length === 1) {
@@ -473,7 +518,7 @@ function renderHypothesisMap(container, candidates) {
   legend.addTo(map);
 }
 
-function hypothesisMapPanel(candidates, jobId) {
+function hypothesisMapPanel(candidates, jobId, names) {
   const panel = node('section', undefined, 'hypothesis-map-panel');
   const head = node('div', undefined, 'hypothesis-map-head');
   head.append(node('strong', 'Hypothesis map'),
@@ -484,7 +529,7 @@ function hypothesisMapPanel(candidates, jobId) {
   panel.append(head, mapElement);
   setTimeout(() => {
     if (renderedJob?.job_id !== jobId || !document.body.contains(mapElement)) return;
-    renderHypothesisMap(mapElement, candidates);
+    renderHypothesisMap(mapElement, candidates, names);
   }, 0);
   return panel;
 }
@@ -683,8 +728,8 @@ function render(value) {
     $('candidates').replaceChildren();
     if (value.candidates?.length) {
       $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
-      $('candidates').append(candidateCard(value.candidates[0], 0));
-      $('candidates').append(hypothesisMapPanel(value.candidates, value.job_id));
+      $('candidates').append(candidateCard(value.candidates[0], 0, value.aircraft));
+      $('candidates').append(otherPlaces(value), hypothesisMapPanel(value.candidates, value.job_id, value.aircraft));
     }
   }
   const assist = $('review-assist');

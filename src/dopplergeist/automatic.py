@@ -1038,7 +1038,7 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
     # cache. Profile's internal refinements share its scope; other calls do not.
     refine_candidate = _cache_ridge_fits(refine_candidate)
     profile_candidate = _cache_ridge_fits(profile_candidate)
-    from .tiled_search import spread_rows
+    from .places import spread_rows
     raw = list(search.get("ranked", []))
     refined, refinement_failures = [], []
     window = state["recording"]["time_window"]

@@ -29,6 +29,7 @@ from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
 from .native_cpa import CPA_BACKEND
 from .native_screen import SCREEN_BACKEND
 from .native_trials import TRIALS_BACKEND
+from .places import spread_rows
 from .search import (_CPA_DTYPE, _PreparedCPATrack, _ordered_cpa_rows,
                      filter_association_event, pair_candidates, score_candidate)
 
@@ -200,52 +201,6 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
             raise ValueError("Retention accounting requires a stage identity")
         ledger.record(stage, list(unique.values()), kept, occurrences, bounds=bounds)
     return kept
-
-
-def spread_rows(rows, limit, reach_m, clock_s=None):
-    """Choose up to ``limit`` rows to refine, from different places and aircraft.
-
-    ``rows`` are ordered best first. A row within ``reach_m`` of a chosen row of
-    the same aircraft is left out, because refining that one covers its place.
-    With ``clock_s``, refinement also stays with one flyover and within that many
-    seconds of the row's start time, so rows that differ in either are kept.
-    Half of the choices (rounded down) go to aircraft that have none yet. A
-    flyover often fits a wrong aircraft over a wide area, whose rows would
-    otherwise take every place before the right aircraft is refined at all.
-    """
-    places, leaders, points = [], {}, {}
-    for index, row in enumerate(rows):
-        flights = tuple(row["flight_ids"])
-        near = points.setdefault((flights, tuple(row.get("event_indices", ()))), [])
-        if any(_covers(other, row, reach_m, clock_s) for other in near):
-            continue
-        near.append(row)
-        places.append(index)
-        leaders.setdefault(frozenset(flights), index)
-    chosen = places[:limit - limit // 2]
-    covered = {frozenset(rows[index]["flight_ids"]) for index in chosen}
-    chosen += [index for flights, index in leaders.items() if flights not in covered][:limit // 2]
-    rest = sorted(set(places) - set(chosen))
-    chosen += rest[:limit - len(chosen)]
-    return [rows[index] for index in sorted(chosen)]
-
-
-def _covers(chosen, row, reach_m, clock_s):
-    distance = _distance_m(chosen, row)
-    if distance > reach_m or clock_s is None:
-        return distance <= reach_m
-    # Two rows at one point are different flyovers or start times. Moving the
-    # receiver shifts the closest approach by at most distance / aircraft speed.
-    return (distance > 0 and abs(chosen["recording_start_time_s"] - row["recording_start_time_s"]) <= clock_s
-            and all(abs(a - b) <= clock_s + distance / 30.0 for a, b in
-                    zip(chosen.get("pass_emission_times_s", ()), row.get("pass_emission_times_s", ()))))
-
-
-def _distance_m(first, second):
-    """Distance between two nearby rows, accurate to well under 1 % within 100 km."""
-    north = math.radians(second["lat"] - first["lat"])
-    east = math.radians((second["lon"] - first["lon"] + 180) % 360 - 180)
-    return 6371008.8 * math.hypot(north, east * math.cos(math.radians((first["lat"] + second["lat"]) / 2)))
 
 
 def _grid_extent(bounds, spacing_m, crs):
@@ -845,7 +800,8 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
     # Sparse tiles showed no benefit from caching batched propagation. Keep
     # the exact-input cache for dense association sets, where repetition can
     # outweigh key and copy costs, and preserve the ordinary path elsewhere.
-    if not screened or len(candidates) < 1000:
+    # With one event group no two associations share a propagation at all.
+    if not screened or len(candidates) < 1000 or len(events) == 1:
         from .matching import _ridge_fit_cache
         _ridge_fit_cache.get().acoustic_limit = 0
     # Every accepted association has a nonnegative score, even before K modes
@@ -1434,61 +1390,64 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                 from .data_access import _index_pool
                 from .parallel_tiles import discard_pending_fine_ledgers, score_fine_tile
 
+                # Every finalist's square is known now, so all pieces share one
+                # ordered queue; workers need not wait for a finalist to finish.
+                pending = deque()
+                for seed_index, row in enumerate(chosen):
+                    cx, cy = round(row["x"] / fine), round(row["y"] / fine)
+                    pending.extend((seed_index, tuple(completed_rectangles),
+                                    (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
+                                     min(cy + width + 1, y0 + budget.tile_cells)))
+                                   for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
+                                   for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
+                    completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+                inflight = deque()
                 with _index_pool(workers, initialize_tile_worker, initargs) as fine_pool:
-                    for seed_index, row in enumerate(chosen):
-                        cx, cy = round(row["x"] / fine), round(row["y"] / fine)
-                        pending = deque((x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
-                                         min(cy + width + 1, y0 + budget.tile_cells))
-                                        for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
-                                        for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
-                        inflight = deque()
-                        try:
-                            while pending or inflight:
-                                while pending and len(inflight) < workers:
-                                    cells = pending.popleft()
-                                    stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
-                                    # The currently retained floor is conservative for every
-                                    # submitted piece, even if later merges raise it.
-                                    floor = _retained_score_floor(ranked, budget.top_k)
-                                    cached = fine_checkpoint(stage, cells, completed_rectangles, floor)
-                                    if cached is None:
-                                        future = fine_pool.submit(score_fine_tile, stage, cells, fine,
-                                                                  tuple(completed_rectangles), floor)
-                                    else:
-                                        future = Future()
-                                        future.set_result((cached, None))
-                                    inflight.append((cells, stage, future, floor))
-                                cells, stage, future, floor = inflight.popleft()
-                                try:
-                                    payload, worker_path = future.result()
-                                except (DataUnavailable, ValueError, OSError) as error:
-                                    if isinstance(error, TileFailure):
-                                        restore_terrain(error.provenance)
-                                    parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
-                                    if not parts:
-                                        raise
-                                    pending.extendleft(reversed(parts))
-                                    continue
-                                restore_terrain(payload)
-                                refinement_points_skipped += payload["skipped"]
-                                if worker_path is None and "retention_checksum" not in payload:
-                                    advance_fine_progress(cells)
-                                    continue
-                                if worker_path is not None:
-                                    import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
-                                    discard_retention_stage(worker_path)
-                                    fine_checkpoint(stage, cells, completed_rectangles, floor, payload)
+                    try:
+                        while pending or inflight:
+                            while pending and len(inflight) < 2 * workers:
+                                seed_index, exclusions, cells = pending.popleft()
+                                stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
+                                # The currently retained floor is conservative for every
+                                # submitted piece, even if later merges raise it.
+                                floor = _retained_score_floor(ranked, budget.top_k)
+                                cached = fine_checkpoint(stage, cells, exclusions, floor)
+                                if cached is None:
+                                    future = fine_pool.submit(score_fine_tile, stage, cells, fine, exclusions, floor)
                                 else:
-                                    fine_resumed += 1
-                                _record_support(output, stage, payload["counts"], support)
-                                fine_stages += 1
-                                refinement_points_searched += payload["grid_points"]
-                                ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
-                                                          ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
+                                    future = Future()
+                                    future.set_result((cached, None))
+                                inflight.append((cells, stage, future, floor, seed_index, exclusions))
+                            cells, stage, future, floor, seed_index, exclusions = inflight.popleft()
+                            try:
+                                payload, worker_path = future.result()
+                            except (DataUnavailable, ValueError, OSError) as error:
+                                if isinstance(error, TileFailure):
+                                    restore_terrain(error.provenance)
+                                parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
+                                if not parts:
+                                    raise
+                                pending.extendleft((seed_index, exclusions, part) for part in reversed(parts))
+                                continue
+                            restore_terrain(payload)
+                            refinement_points_skipped += payload["skipped"]
+                            if worker_path is None and "retention_checksum" not in payload:
                                 advance_fine_progress(cells)
-                        finally:
-                            discard_pending_fine_ledgers(inflight)
-                        completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+                                continue
+                            if worker_path is not None:
+                                import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
+                                discard_retention_stage(worker_path)
+                                fine_checkpoint(stage, cells, exclusions, floor, payload)
+                            else:
+                                fine_resumed += 1
+                            _record_support(output, stage, payload["counts"], support)
+                            fine_stages += 1
+                            refinement_points_searched += payload["grid_points"]
+                            ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
+                                                      ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
+                            advance_fine_progress(cells)
+                    finally:
+                        discard_pending_fine_ledgers(inflight)
             else:
                 for seed_index, row in enumerate(chosen):
                     # Subdivide the refinement square as well, retaining hard grid limits.

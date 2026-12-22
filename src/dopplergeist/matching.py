@@ -94,9 +94,9 @@ _CANONICAL_GRID_NUMPY = (np.unique, np.add, np.frombuffer)
 
 def _receive_grid(starts, times):
     """Deduplicate the complete original clock/sample grid, with exact inverse."""
-    from .native_clock_grid import try_unique_receive_grid
+    from .native_clock_grid import try_receive_grid
 
-    grid = try_unique_receive_grid(starts, times)
+    grid = try_receive_grid(starts, times)
     if grid is not None:
         return grid[0], grid[1], (len(starts), len(times))
     receive = starts[:, None] + times[None, :]
