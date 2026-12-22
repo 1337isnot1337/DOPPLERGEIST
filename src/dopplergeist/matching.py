@@ -87,6 +87,24 @@ class RidgeTimes:
 _ridge_fit_cache = ContextVar("ridge_fit_cache", default=None)
 
 
+_CANONICAL_GRID_NUMPY = (np.unique, np.add, np.frombuffer)
+
+
+def _receive_grid(starts, times):
+    """Deduplicate the complete original clock/sample grid, with exact inverse."""
+    from .native_clock_grid import try_unique_receive_grid
+
+    grid = try_unique_receive_grid(starts, times)
+    if grid is not None:
+        return grid[0], grid[1], (len(starts), len(times))
+    receive = starts[:, None] + times[None, :]
+    unique, inverse = np.unique(receive, return_inverse=True)
+    return unique, inverse, receive.shape
+
+
+_CANONICAL_RECEIVE_GRID = _receive_grid
+
+
 def _fit_argument_key(value):
     """Preserve scalar precision and array shape without rounding fit inputs."""
     if type(value) is float:
@@ -155,11 +173,10 @@ class _RidgeFitCache:
             self.acoustic_entries.move_to_end(key)
             _, factors, emissions, _ = self.acoustic_entries[key]
             return factors.copy(), emissions.copy()
-        receive = starts[:, None] + times[None, :]
-        unique, inverse = np.unique(receive, return_inverse=True)
+        unique, inverse, shape = _receive_grid(starts, times)
         factors, emissions, _ = track.acoustic(unique, observer, c)
-        factors = factors[inverse].reshape(receive.shape)
-        emissions = emissions[inverse].reshape(receive.shape)
+        factors = factors[inverse].reshape(shape)
+        emissions = emissions[inverse].reshape(shape)
         size = factors.nbytes + emissions.nbytes + starts.nbytes + times.nbytes + 512
         if key is not None and size <= self.acoustic_limit:
             while self.acoustic_bytes + size > self.acoustic_limit:
@@ -825,10 +842,9 @@ def _iter_acoustic_trials(tracks, measurements, observer, starts, c=343.0, max_s
         try:
             cache = _ridge_fit_cache.get()
             if cache is None or cache.acoustic_limit <= 0:
-                receive = starts[:, None] + times[measured][None, :]
-                unique, inverse = np.unique(receive, return_inverse=True)
+                unique, inverse, shape = _receive_grid(starts, times[measured])
                 factor, emission, _ = track.acoustic(unique, observer, c)
-                batch = factor[inverse].reshape(receive.shape), emission[inverse].reshape(receive.shape)
+                batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
             else:
                 batch = cache.acoustic_batch(track, observer, starts, times[measured], c)
         except AcousticSupportError:

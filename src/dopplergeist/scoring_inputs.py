@@ -108,7 +108,7 @@ def _prepare_score_inputs(events, measurements):
     from . import matching
 
     cache = matching._ridge_fit_cache.get()
-    if (cache is None or type(events) not in (list, tuple)
+    if (cache is None or type(events) not in (list, tuple, matching.PreparedEvents)
             or type(measurements) not in (list, tuple) or len(events) != len(measurements)
             or not _canonical_functions(matching) or np.geterr() != matching._NATIVE_RIDGE_ERROR_POLICY):
         return events, measurements
