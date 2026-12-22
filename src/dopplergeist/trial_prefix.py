@@ -57,7 +57,7 @@ def _canonical():
     ceiling = (search._association_event_ceiling, search._association_event_ceiling_uncached,
                search._ridge_trial_classification)
     incomplete = (unsupported_fits.incomplete_acoustic_rows, unsupported_fits.incomplete_ridge_fit)
-    grid = (native_clock_grid.canonical_backend, native_clock_grid.try_unique_receive_grid)
+    grid = (native_clock_grid.canonical_backend, native_clock_grid.try_receive_grid)
     groups = ((current, getattr(matching, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (batch, getattr(batch_ridge, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (screen, acoustic_screen._CANONICAL_SCREEN_FUNCTIONS),
@@ -82,7 +82,7 @@ def _canonical():
             and matching.association_score is matching._CANONICAL_ASSOCIATION_SCORE
             and matching._receive_grid is matching._CANONICAL_RECEIVE_GRID
             and native_clock_grid._native is native_clock_grid._CANONICAL_NATIVE[0]
-            and getattr(native_clock_grid._native, "unique_receive_grid", None)
+            and getattr(native_clock_grid._native, "receive_grid", None)
                 is native_clock_grid._CANONICAL_NATIVE[1]
             and all(current is original for current, original in zip(
                 (search._ridge_result, search._association_trial_bound),
@@ -153,7 +153,8 @@ class _Request:
         return None
 
     def remember(self, processed, outcomes, rejected, bounded):
-        if (not processed or not outcomes
+        # A one-group association has no longer association to serve.
+        if (len(self.pairs) < 2 or not processed or not outcomes
                 or not all(type(outcome) is tuple and len(outcome) == 3
                            and outcome[0] is None and outcome[2] is None
                            and type(outcome[1]) is float and outcome[1] < math.inf
