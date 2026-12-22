@@ -18,7 +18,11 @@
   <a href="https://bestgithubrepositories.com/1337isnot1337/DOPPLERGEIST" target="_blank"><img src="https://bestgithubrepositories.com/badge/1337isnot1337/DOPPLERGEIST.svg" alt="1337isnot1337/DOPPLERGEIST | Best GitHub Repos: Featured Repository" width="250" height="55"/></a>
 </p>
 
-**DOPPLERGEIST** uses aircraft Doppler signatures in audio recordings and ADS-B flight data to geolocate recordings. It includes a Python CLI and a local browser interface.
+When a plane flies past, its sound drops in pitch, like a passing siren. **DOPPLERGEIST** measures that drop in a recording and compares it with public ADS-B flight tracks to work out where the microphone could have been. It runs on your own computer, from the command line or in a browser.
+
+The search covers **propeller aircraft only** and leaves out jets and aircraft of unknown type. You also need to know **when the recording started**, in UTC. An earliest and a latest time are enough, and a narrow window helps. The date stored in a file is often wrong.
+
+The result is a ranked list of possible places on a map, or "inconclusive". Inconclusive is common, above all with a single flyover. No real recording has yet passed the program's own test for a confirmed location.
 
 <p align="center">
   <a href="https://itsdavis.com/DOPPLERGEIST/">Website</a> &middot;
@@ -52,10 +56,9 @@ The integrated application and command-line workflow are available on `main`. Se
 
 Install the [published PyPI package](https://pypi.org/project/dopplergeist/) with `pipx`. It requires Python 3.11+; Intel Macs require Python 3.11–3.13. Install **FFmpeg** separately and make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
 
-The full CLI and browser workflow require Linux or macOS. On native Windows,
-the published wheels support `discover` only; `analyze`, `serve`, and `job`
-depend on POSIX facilities and fail to start. Windows users can run the full
-workflow inside WSL with Linux, Python, and FFmpeg installed there.
+DOPPLERGEIST is developed on Linux and also supports macOS. On Windows the program,
+its browser page and job control are checked in CI. A full analysis there is untested,
+so use WSL, which works like Linux.
 
 ```bash
 pipx install dopplergeist
@@ -64,13 +67,21 @@ dopplergeist --help
 
 To install in an existing Python environment instead, use `python -m pip install dopplergeist`. The commands below work with either installation. See the [PyPI and packaging guide](docs/PYPI.md).
 
+### First: check that the recording is usable
+
+```bash
+dopplergeist discover path/to/recording.mp3 --output scan --plot-summary
+```
+
+This needs no flight data and takes about a minute for a one-minute clip. Open `scan/discovery/discovery.png`. The search needs long lines that fall smoothly from left to right.
+
 ### Option A: use the browser interface
 
 ```bash
 dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
 ```
 
-Open **http://127.0.0.1:8765** and upload a recording. For historical flight matching, supply a supported UTC time window for the **first audio sample**. The interface runs locally; `--online` permits downloading public aircraft and terrain data.
+Open **http://127.0.0.1:8765** and upload a recording. Enter the earliest and latest UTC time at which it could have started, and draw a box around the town or county if you know it. `--online` permits downloading public aircraft and terrain data. The recording itself stays on your computer.
 
  
 ![DOPPLERGEIST local browser application with the upload form and analysis panel](docs/assets/browser-ui.jpg)
@@ -80,22 +91,26 @@ Open **http://127.0.0.1:8765** and upload a recording. For historical flight mat
 ### Option B: analyze a recording from the CLI
 
 ```bash
-dopplergeist analyze path/to/recording.mp3 --jobs jobs
+dopplergeist analyze path/to/recording.mp3 --jobs cli-jobs
 ```
 
-This command creates a job and analyzes the audio. Historical flight matching requires `--start-utc`, `--end-utc`, and an evidence-based `--time-source`. Add `--online` to acquire missing public data. Without a reliable recording time, the job measures the curves and returns `needs_input`. Add the time later without repeating the audio analysis:
+This command creates a job and analyzes the audio. A running `serve` keeps its jobs folder to itself, so use another folder here. Without a recording time, the job measures the curves and returns `needs_input`. Add the time later without repeating the audio analysis:
 
 ```bash
-dopplergeist search JOB_ID --jobs jobs --start-utc "2026-01-01T00:00:00Z" --end-utc "2026-01-01T00:10:00Z"
+dopplergeist search JOB_ID --jobs cli-jobs --online \
+  --start-utc "2026-05-17T18:00:00Z" --end-utc "2026-05-17T18:10:00Z"
 ```
 
-A full online regional analysis includes data acquisition and geographic search. The job limit defaults to **one hour**. Initial data acquisition can take longer. The example below uses sample times and Berlin bounds. Replace them with evidence for your recording and adjust `--max-runtime` for the expected workload:
+Flight matching needs at least `--start-utc`. Give `--end-utc` too unless you know the exact second. `--time-source` records how you know the time.
+
+A full online analysis downloads flight data and then searches the area. The job limit defaults to **one hour**, and the first download can take longer. The example below uses sample times and Berlin bounds. Replace them with those of your recording:
 
 ```bash
 dopplergeist analyze path/to/recording.mp3 \
-  --start-utc "2026-01-01T00:00:00Z" \
-  --end-utc "2026-01-01T00:10:00Z" \
-  --time-source "replace with the source establishing the first-sample clock" \
+  --jobs cli-jobs \
+  --start-utc "2026-05-17T18:00:00Z" \
+  --end-utc "2026-05-17T18:10:00Z" \
+  --time-source "how you know the time" \
   --country DE --bounds 13.0 52.0 14.0 53.0 \
   --online --max-runtime 21600
 ```
@@ -103,15 +118,15 @@ dopplergeist analyze path/to/recording.mp3 \
 The command shows its progress and ends with a short summary. Scripts get the complete result as JSON. To list saved jobs, or to follow one from another terminal:
 
 ```bash
-dopplergeist jobs --jobs jobs
-dopplergeist job JOB_ID --jobs jobs --watch
+dopplergeist jobs --jobs cli-jobs
+dopplergeist job JOB_ID --jobs cli-jobs --watch
 ```
 
 The progress percentage is stage-based and can remain unchanged during long tile subdivisions. Recent search-file activity is a liveness clue, not proof that the queue is shrinking or that a location was found.
 
 The default country profile is `US` (contiguous United States). Other profiles include Germany (`DE`), Spain (`ES`), metropolitan France including Corsica (`FR`), and Italy including Sicily and Sardinia (`IT`). Spain, France, and Italy use broad geographic envelopes without country polygons. For regional searches, set independently justified `--bounds WEST SOUTH EAST NORTH`. The France profile excludes overseas territories. See [country profiles](docs/COUNTRIES.md) and the [browser workflow](docs/PRODUCT.md) for configuration and job management.
 
-**Data requirements:** Initial online acquisition may take hours and tens of gigabytes of disk space, depending on the recording time and search region. Downloads and caches are reusable; the application does not enforce an automatic disk-space cap.
+**Data requirements:** ADSB.lol publishes one archive per UTC day, usually by the next morning, starting in March 2023. The six 2026 days we checked were 2.4 to 3.7 GB each, and the search index of a day needs about 2 GB more. A recording near midnight UTC needs two days. Later searches of the same day reuse the data. The application does not limit its disk use.
 
 ### Option C: discover acoustic events without flight data
 
@@ -123,7 +138,7 @@ dopplergeist discover \
 
 Discovery uses the same detector as automatic analysis. It decodes the recording at two sample rates, groups related measured tracks into acoustic proposals, and retains the individual tracks for subsequent analysis. A proposal alone does not establish aircraft identity.
 
-This scans the full recording locally without downloading ADS-B archives. Inspect `results/my-discovery/summary.json` and the saved `discovery/` diagnostics. See [Automatic audio discovery](docs/AUDIO_DISCOVERY.md) for detector details and options.
+This scans the full recording locally without downloading ADS-B archives. Inspect `results/my-discovery/summary.json` and the saved `discovery/` diagnostics. Add `--plot-summary` for a picture of the curves. See [Automatic audio discovery](docs/AUDIO_DISCOVERY.md) for detector details and options.
 
 For configured research workflows, `dopplergeist run` and `dopplergeist measure` remain available; see [Methodology](docs/METHODOLOGY.md).
 
@@ -164,7 +179,7 @@ DOPPLERGEIST accepts MP3 recordings and can automatically detect candidate aircr
 
 ### Do I need to know when the recording was made?
 
-**Yes, for historical flight matching.** The software needs a defensible UTC time or bounded time window for the first audio sample. Without that information, it can still analyze the sound, but geographic matching returns `needs_input`.
+**Yes, for historical flight matching.** The software needs the UTC time at which the recording starts, or an earliest and a latest possible time. Without that information, it can still analyze the sound, but geographic matching returns `needs_input`.
 
 ### Can DOPPLERGEIST run offline?
 
