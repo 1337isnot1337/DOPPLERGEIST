@@ -4,6 +4,7 @@ The recording and its license are described in
 tests/fixtures/real_lowrate_piston.LICENSE.txt. These checks cover software
 behavior. They say nothing about detection or location accuracy.
 """
+import argparse
 from dataclasses import replace
 import gzip
 from http.client import HTTPConnection
@@ -19,12 +20,12 @@ from matplotlib.image import imread
 import numpy as np
 import pytest
 
-from dopplergeist.cli import operator_config
+from dopplergeist.cli import operator_config, requested_time_window
 from dopplergeist.discovery import DiscoverySettings, _plot_event, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
 from dopplergeist.event_reviews import apply_review, read_reviews
 from dopplergeist.job_summary import clean_filename, describe_job, list_jobs, result_lines
-from dopplergeist.jobs import JobManager
+from dopplergeist.jobs import JobManager, show_interruption
 from dopplergeist.service import JobServer
 
 RECORDING = gzip.decompress(
@@ -310,6 +311,52 @@ def test_wrongly_typed_review_gets_an_answer(service):
     status, _, body = call(server, "POST", f"/api/jobs/{first['job_id']}/reviews",
                            {"label": "confirmed", "event_ids": [{}]})
     assert status >= 400 and json.loads(body)["error"]
+
+
+def test_job_in_a_moved_folder_keeps_its_measured_curves(service, tmp_path):
+    server, first = service
+    manager = JobManager(tmp_path / "moved")
+    try:
+        shutil.copytree(server.manager.directory(first["job_id"]), manager.root / first["job_id"])
+        again = manager.wait(manager.search_again(first["job_id"], time_window=WINDOW)["job_id"])
+        assert saved(manager.directory(again["job_id"]), "provenance.json")["resumed_from"] == "audio_complete"
+        assert "note" not in describe_job(manager.directory(again["job_id"]))
+    finally:
+        manager.close()
+
+
+def test_job_of_a_killed_process_is_shown_as_failed(service, tmp_path):
+    server, first = service
+    directory = tmp_path / first["job_id"]
+    directory.mkdir()
+    running = {"schema_version": 1, "job_id": first["job_id"], "status": "running", "stage": "discovery", "progress": 0.3}
+    (directory / "result.json").write_text(json.dumps(running))
+    assert show_interruption(server.manager.root, running) == running  # That folder has a manager.
+    watched = subprocess.run([sys.executable, "-m", "dopplergeist.cli", "job", first["job_id"][:8],
+                              "--jobs", str(tmp_path), "--watch"], capture_output=True, text=True, timeout=60)
+    assert watched.returncode == 1 and json.loads(watched.stdout)["reason_code"] == "interrupted"
+    assert saved(directory, "result.json") == running
+
+
+@pytest.mark.parametrize(("start", "end", "message"), [
+    ("2999-01-01T00:00:00Z", "2999-01-01T00:00:00Z", "in the future"),
+    ("2026-05-01T00:00:00Z", "2026-05-09T00:00:00Z", "covers 9 days"),
+    ("9999-12-31T23:59:59-05:00", "9999-12-31T23:59:59-05:00", "supported years")])
+def test_unusable_time_is_refused_before_the_analysis(service, start, end, message):
+    manager = service[0].manager
+    before = set(manager.root.iterdir())
+    with pytest.raises(ValueError, match=message):
+        analyze(manager, {"schema_version": 1, "time_window": {"start_utc": start, "end_utc": end, "source": "user"}})
+    assert set(manager.root.iterdir()) == before
+
+
+def test_left_out_time_options_keep_the_saved_time():
+    parser = argparse.ArgumentParser()
+    given = argparse.Namespace(start_utc=None, end_utc="2026-09-08T20:05:00Z", time_source=None)
+    assert requested_time_window(given, parser, dict(WINDOW, source_detail="clock")) == {
+        "start_utc": WINDOW["start_utc"], "end_utc": "2026-09-08T20:05:00Z", "source": "user", "source_detail": "clock"}
+    with pytest.raises(SystemExit):
+        requested_time_window(given, parser)
 
 
 def test_jobs_are_listed_by_their_file_name(service):

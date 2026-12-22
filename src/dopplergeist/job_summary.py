@@ -151,7 +151,7 @@ def result_lines(result, *, filename=None, jobs="jobs"):
     option = "" if str(jobs) == "jobs" else f" --jobs {shlex.quote(str(jobs))}"
     if status in {"queued", "running"}:
         return lines + [f"Watch: dopplergeist job {job_id}{option} --watch"]
-    if "time_window" in result.get("required_fields", []):
+    if "time_window" in result.get("required_fields", []) and events:
         lines.append(f"Next: dopplergeist search {job_id}{option} --start-utc YYYY-MM-DDTHH:MM:SSZ --end-utc YYYY-MM-DDTHH:MM:SSZ")
     elif status in {"succeeded", "inconclusive"}:
         lines.append(f"Another time or area: dopplergeist search {job_id}{option} --help")

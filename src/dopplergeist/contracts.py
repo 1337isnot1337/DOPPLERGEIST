@@ -186,7 +186,10 @@ def utc_timestamp(value):
         raise ValueError("Timestamp must be ISO 8601 with an explicit timezone") from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("Timestamp requires an explicit timezone")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("Timestamp is outside the supported years") from exc
 
 
 def _utc(value):

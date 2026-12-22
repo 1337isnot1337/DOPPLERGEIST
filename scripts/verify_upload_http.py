@@ -30,7 +30,7 @@ import uuid
 
 import dopplergeist
 from dopplergeist.contracts import utc_timestamp, validate_recording, validate_request, validate_result
-from dopplergeist.jobs import TERMINAL, write_json
+from dopplergeist.jobs import DISPLAY_FIELDS, TERMINAL, write_json
 
 
 CANCELLABLE_STAGES = ("intake", "discovery", "acquisition", "search", "refinement", "decision")
@@ -171,6 +171,10 @@ class LocalClient:
             raise RuntimeError(f"GET {path} returned HTTP {code}")
         return value
 
+    def get_job(self, job_id):
+        """Return the saved result, without the fields that the service adds for display."""
+        return {key: value for key, value in self.get(f"/api/jobs/{job_id}").items() if key not in DISPLAY_FIELDS}
+
 
 def wait_for_service(process, log_path, deadline):
     while True:
@@ -187,7 +191,7 @@ def poll_job(client, job_id, history_path, *, interval_s, cancel_at_stage=None, 
     with history_path.open("x") as history:
         previous = None
         while True:
-            value = client.get(f"/api/jobs/{job_id}")
+            value = client.get_job(job_id)
             validate_result(value)
             if value["job_id"] != job_id:
                 raise ValueError("Polled result belongs to a different job")
@@ -233,7 +237,7 @@ def inspect_restart(output, command, environment, final, source_sha256, deadline
                 client = wait_for_service(process, output / "restart-service.log", deadline)
                 report["service"]["port"] = client.port
                 job_path = f"/api/jobs/{final['job_id']}"
-                if client.get(job_path) != final:
+                if client.get_job(final["job_id"]) != final:
                     raise ValueError("Restart changed the completed API result")
                 if repeat_cancel:
                     code, cancelled = client.request("POST", job_path + "/cancel")
@@ -248,7 +252,7 @@ def inspect_restart(output, command, environment, final, source_sha256, deadline
                                          destination=output / "downloaded-result-after-restart.json")
                 if code != 200 or sha256(output / "downloaded-result-after-restart.json") != result_digest:
                     raise ValueError("Restart changed the saved result bytes")
-                if client.get(job_path) != final:
+                if client.get_job(final["job_id"]) != final:
                     raise ValueError("Terminal API result changed during restart readback")
                 report.update(terminal_readback_verified=True, original_download_verified=True,
                               saved_result_bytes_verified=True)
@@ -269,7 +273,8 @@ def inspect_job(directory, final, wire, operator, original, implementation):
     """Check actual persisted evidence without changing it or opening truth."""
     read = lambda path: json.loads((directory / path).read_text())
     input_record, stored_request = read("input.json"), read("request.json")
-    if input_record != {"sha256": sha256(original), "bytes": original.stat().st_size, "path": "input.mp3"}:
+    submitted = {"sha256": sha256(original), "bytes": original.stat().st_size, "path": "input.mp3"}
+    if {key: input_record.get(key) for key in submitted} != submitted:
         raise ValueError("Persisted input receipt does not describe the submitted bytes")
     if sha256(directory / "input.mp3") != input_record["sha256"]:
         raise ValueError("Persisted original differs from the submitted MP3")

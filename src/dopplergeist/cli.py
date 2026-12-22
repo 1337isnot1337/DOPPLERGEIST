@@ -1,15 +1,19 @@
 import argparse
+from contextlib import suppress
 import json
 import math
+import os
+import re
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-import uuid
 
 
 def operator_config(path, online, saved=None):
@@ -50,12 +54,28 @@ def listen_port(value):
 
 
 def job_identifier(value):
-    try:
-        if uuid.UUID(value).hex != value:
-            raise ValueError
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("job_id must be the 32-character job identifier") from error
+    if not re.fullmatch("[0-9a-f]{6,32}",value):
+        raise argparse.ArgumentTypeError("job_id must be the 32-character job identifier, or at least its first 6 characters")
     return value
+
+
+def country_code(value):
+    from .geography import public_profiles
+    code={"UK":"GB"}.get(value.upper(),value.upper())
+    if code not in {profile["country"] for profile in public_profiles()}:
+        raise argparse.ArgumentTypeError(f"unknown country code {value!r}; docs/COUNTRIES.md lists the codes")
+    return code
+
+
+def complete_job_id(args, parser):
+    """Replace the first characters of a job ID with the ID of the saved job."""
+    if len(args.job_id)==32:
+        return
+    root=Path(args.jobs or "jobs")
+    matches=sorted(path.parent.name for path in root.glob(f"{args.job_id}*/result.json"))
+    if len(matches)!=1:
+        parser.error(f"{len(matches) or 'No'} jobs in {root} start with {args.job_id}. Use the full 32-character job ID.")
+    args.job_id=matches[0]
 
 
 def post_job_action(server_url, job_id, action, parser, body=None):
@@ -72,7 +92,8 @@ def post_job_action(server_url, job_id, action, parser, body=None):
             detail=str(exc)
         parser.error(f"Could not {action} job {job_id}: HTTP {exc.code}: {detail}")
     except (URLError,ValueError) as exc:
-        parser.error(f"Could not reach job service at {server_url}: {exc}")
+        hint="; for a job started on the command line, add --jobs DIRECTORY" if action=="cancel" else ""
+        parser.error(f"Could not reach job service at {server_url}: {exc}{hint}")
     try:
         return json.loads(body)
     except ValueError as exc:
@@ -80,11 +101,10 @@ def post_job_action(server_url, job_id, action, parser, body=None):
 
 
 def add_search_arguments(command):
-    from .geography import public_profiles
     command.add_argument("--start-utc",help="Earliest UTC recording start, including explicit timezone")
-    command.add_argument("--end-utc",help="Latest UTC recording start; defaults to earliest")
+    command.add_argument("--end-utc",help="Latest UTC recording start; without it, the earliest is taken as exact")
     command.add_argument("--time-source",help="How the recording start window was established")
-    command.add_argument("--country",type=str.upper,choices=sorted(p["country"] for p in public_profiles()),metavar="CODE",
+    command.add_argument("--country",type=country_code,metavar="CODE",
                          help="Receiver country as an ISO 3166-1 alpha-2 code: US (CONUS, default), DE (Germany), ES (Spain), FR (metropolitan France, including Corsica), IT (Italy, including Sicily and Sardinia), or any other country listed in docs/COUNTRIES.md")
     command.add_argument("--bounds",type=float,nargs=4,metavar=("WEST", "SOUTH", "EAST", "NORTH"),
                          help="Limit the selected country profile to a WGS84 rectangle in decimal degrees")
@@ -94,17 +114,31 @@ def add_search_arguments(command):
     command.add_argument("--max-runtime",type=positive_runtime,default=3600,help="Wall-time limit in seconds")
 
 
-def requested_time_window(args, parser):
-    if not args.start_utc:
-        if args.time_source:
-            parser.error("--time-source requires --start-utc")
-        if args.end_utc:
-            parser.error("--end-utc requires --start-utc")
-        return None
-    window={"start_utc":args.start_utc,"end_utc":args.end_utc or args.start_utc,"source":"user"}
+def requested_time_window(args, parser, saved=None):
+    """Return the given recording time. Options left out keep the saved start and source."""
+    if args.start_utc is None:
+        for option,value in (("--time-source",args.time_source),("--end-utc",args.end_utc)):
+            if value is not None and not saved:
+                parser.error(f"{option} requires --start-utc")
+        if args.end_utc is None and args.time_source is None:
+            return None
+        window=dict(saved,source="user")
+        if args.end_utc is not None:
+            window["end_utc"]=args.end_utc
+    else:
+        window={"start_utc":args.start_utc,"source":"user",
+                "end_utc":args.start_utc if args.end_utc is None else args.end_utc}
+        if args.end_utc is None:
+            print(f"Taking {args.start_utc} as the exact recording start. Add --end-utc to give a range.",file=sys.stderr)
     if args.time_source:
         window["source_detail"]=args.time_source
     return window
+
+
+def warn_without_flight_data(config, window):
+    if window and not config.get("flight_indexes") and not config.get("cache_root"):
+        print("No flight data source is set, so the curves are measured but no location is searched. "
+              "Add --online to download public data, or --config for your own.",file=sys.stderr)
 
 
 def requested_area(args, saved):
@@ -169,7 +203,26 @@ def finish_job(manager, job_id, args):
         print(note,file=sys.stderr,flush=True)
     print(f"Job {job_id} started. Monitor: dopplergeist job {job_id} "
           f"--jobs {shlex.quote(str(args.jobs))} --watch",file=sys.stderr,flush=True)
-    print_terminal_result(manager.wait(job_id,on_status=progress_reporter()),args)
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    for name in ("SIGTERM","SIGHUP"):
+        # nohup ignores SIGHUP; keep it that way.
+        number=getattr(signal,name,None)
+        if number is not None and signal.getsignal(number)==signal.SIG_DFL:
+            signal.signal(number,interrupt)
+    try:
+        result=manager.wait(job_id,on_status=progress_reporter())
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT,signal.SIG_IGN)
+        manager.close()
+        option="" if str(args.jobs)=="jobs" else f" --jobs {shlex.quote(str(args.jobs))}"
+        measured=(Path(args.jobs)/job_id/"resume.json").is_file()
+        with suppress(OSError):  # The terminal can be gone.
+            print(f"\nStopped. Continue with: dopplergeist resume {job_id}{option}" if measured else
+                  f"\nStopped before the curves were measured. Start again with: dopplergeist search {job_id}{option}",
+                  file=sys.stderr,flush=True)
+        raise SystemExit(130) from None
+    print_terminal_result(result,args)
 
 
 def print_result(result, args):
@@ -190,6 +243,16 @@ def print_terminal_result(result, args):
 
 
 def main():
+    try:
+        run_command()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader, for example head, has enough. Python must not fail again when it flushes.
+        os.dup2(os.open(os.devnull,os.O_WRONLY),sys.stdout.fileno())
+        raise SystemExit(1) from None
+
+
+def run_command():
     parser=argparse.ArgumentParser(description="Aircraft acoustic geolocation research pipeline")
     try:
         installed_version=version("dopplergeist")
@@ -259,6 +322,8 @@ def main():
     resume.add_argument("--max-runtime",type=positive_runtime,default=3600)
     add_json_argument(resume)
     args=parser.parse_args()
+    if "job_id" in args:
+        complete_job_id(args,parser)
     if args.command in {"analyze", "search", "serve"}:
         try:
             config=operator_config(args.config,args.online)
@@ -266,17 +331,29 @@ def main():
             parser.error(f"Invalid operator configuration: {exc}")
     if args.command=="run":
         from .pipeline import run
-        run(args.config,args.output)
+        try:
+            run(args.config,args.output)
+        except KeyError as exc:
+            parser.error(f"The configuration has no setting {exc}")
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(f"Could not complete the run: {exc}")
     elif args.command=="measure":
         from .audio import measure
-        result=measure(args.audio,{"start_s":args.start,"end_s":args.end,"band_hz":args.band},args.output)
+        if not Path(args.audio).is_file():
+            parser.error(f"Audio file is unavailable or not a regular file: {args.audio}")
+        try:
+            result=measure(args.audio,{"start_s":args.start,"end_s":args.end,"band_hz":args.band},args.output)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(f"Could not measure this event: {exc}")
         print(json.dumps(result[-1],indent=2))
     elif args.command=="discover":
         from .intake import intake_recording
         from .discovery import discover_events
         output=Path(args.output)
+        created=False
         try:
             output.mkdir(parents=True,exist_ok=False)
+            created=True
             recording=intake_recording(args.audio,output/"intake")
             events=discover_events(recording,output_dir=output/"discovery",
                                    plot_summary=args.plot_summary,plot_event_details=args.plot_event_details)
@@ -286,6 +363,8 @@ def main():
                      "scope":"Acoustic proposals only; aircraft identity and location are not established"}
             (output/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")
         except (OSError, ValueError) as exc:
+            if created:  # The corrected command must be able to use this name.
+                shutil.rmtree(output,ignore_errors=True)
             parser.error(f"Could not complete discovery: {exc}")
         print(json.dumps(summary,indent=2))
     elif args.command=="serve":
@@ -315,8 +394,9 @@ def main():
             request["time_window"]=window
         try:
             validate_request(dict(request, audio_path=str(audio)))
-        except ValueError as exc:
+        except (OverflowError, ValueError) as exc:
             parser.error(str(exc))
+        warn_without_flight_data(config,window)
         try:
             manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,
                                max_upload_bytes=args.max_upload_mb*1024*1024)
@@ -334,12 +414,12 @@ def main():
     elif args.command=="search":
         from .jobs import JobManager, read_json
         directory=Path(args.jobs)/args.job_id
-        window=requested_time_window(args,parser)
         try:
             saved=read_json(directory/"request.json")
             config=operator_config(args.config,args.online,read_json(directory/"operator.json"))
         except (OSError, ValueError) as exc:
             parser.error(f"Could not read job {args.job_id}: {exc}")
+        window=requested_time_window(args,parser,saved.get("time_window"))
         changes={"search":requested_area(args,saved["search"])}
         if window:
             changes["time_window"]=window
@@ -348,6 +428,7 @@ def main():
                 parser.error("The running service uses its own configuration; --config and --online cannot be combined with --server-url")
             print(json.dumps(post_job_action(args.server_url,args.job_id,"search",parser,changes),indent=2))
             return
+        warn_without_flight_data(config,window or saved.get("time_window"))
         try:
             # The saved upload already passed the limit it was submitted with.
             manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,max_upload_bytes=sys.maxsize)
@@ -363,21 +444,22 @@ def main():
             manager.close()
     elif args.command=="jobs":
         from .job_summary import job_table, list_jobs
-        listed=list_jobs(args.jobs,args.limit)
+        from .jobs import show_interruption
+        listed=[show_interruption(args.jobs,value) for value in list_jobs(args.jobs,args.limit)]
         if args.json or not sys.stdout.isatty():
             print(json.dumps({"jobs":listed},indent=2))
         else:
             print("\n".join(job_table(listed)) if listed else f"No saved jobs in {Path(args.jobs).resolve()}")
     elif args.command=="job":
-        from .jobs import read_json, status_for_display
+        from .jobs import read_json, show_interruption, status_for_display
         directory=Path(args.jobs)/args.job_id
         previous_count=previous_time=previous_fine_support_count=previous_split_count=None
         stale_after=60.0
         try:
             while True:
                 try:
-                    value = status_for_display(directory, read_json(directory/"result.json"),
-                                               stale_after_s=stale_after)
+                    value = show_interruption(args.jobs, status_for_display(
+                        directory, read_json(directory/"result.json"), stale_after_s=stale_after))
                 except (OSError, ValueError) as exc:
                     parser.error(f"Could not read job {args.job_id}: {exc}")
                 if not args.watch:
@@ -457,7 +539,7 @@ def main():
         except KeyboardInterrupt:
             print("Stopped watching; the job continues.",file=sys.stderr)
             raise SystemExit(130)
-        print_result(value,args)
+        (print_terminal_result if args.watch else print_result)(value,args)
     elif args.command=="cancel":
         if args.jobs is not None:
             from .jobs import request_local_cancel

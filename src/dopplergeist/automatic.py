@@ -22,7 +22,9 @@ def _digest(path):
 def _audio_identity(request, config):
     # Discovery's scale exporter also depends on the preparation contract.
     modules = ("intake.py", "discovery.py", "advanced_discovery.py", "audio.py", "matching.py")
-    identity = {"request": request, "source_sha256": _digest(request["audio_path"]),
+    # The hash identifies the recording. Its path changes when the jobs folder is moved.
+    identity = {"request": {key: value for key, value in request.items() if key != "audio_path"},
+            "source_sha256": _digest(request["audio_path"]),
             "discovery_settings": config.get("discovery", {}),
             "modules": {name: _digest(Path(__file__).parent / name) for name in modules},
             "packages": {name: version(name) for name in ("numpy", "scipy", "numba")}}
@@ -235,6 +237,8 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     provenance["searched_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["searched_ridges"] = len(events)
     state["events"] = events
+    if recording.time_status == "needs_input" and not events and not excluded_event_ids:
+        return finish("needs_input", "recording_time_required", "No supported Doppler events were found in this recording, so a recording time alone will not give a location. Try a longer or clearer part of the original recording.", required_fields=["time_window"])
     if recording.time_status == "needs_input":
         return finish("needs_input", "recording_time_required", "Add when this recording started, in UTC, to search for a location. File creation and upload times are not recording clocks.", required_fields=["time_window"])
     if not events:
@@ -706,7 +710,7 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     earliest = _earliest_emission(lo, prepared, max_distance, c, filters)
     latest = _latest_emission(hi, recording.metadata["duration_s"], prepared, filters)
     if not config.get("flight_indexes") and not config.get("cache_root"):
-        raise MissingData("Historical flight/terrain data are not configured. The operator must provide cache_root or prebuilt flight indexes with a terrain model.")
+        raise MissingData("No flight data source is configured, so no location was searched. Start DOPPLERGEIST with --online to download public data, or with --config to use cache_root or prebuilt flight indexes with a terrain model.")
     first_day = datetime.fromtimestamp(earliest, timezone.utc).date()
     last_day = datetime.fromtimestamp(latest, timezone.utc).date()
     acquisition_days = (last_day-first_day).days+1
