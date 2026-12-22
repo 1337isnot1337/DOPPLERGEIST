@@ -87,7 +87,7 @@ jobs:
                   assert f"dopplergeist/web/{filename}" in names, filename
               for prefix in ("licenses/LICENSE", "licenses/licenses/MIT-legacy.txt"):
                   assert any(name.endswith("/" + prefix) for name in names), prefix
-              for module in ("ridge", "acoustic", "cpa", "index"):
+              for module in ("ridge", "acoustic", "cpa", "index", "screen", "trials", "inputs"):
                   assert any(f"dopplergeist/_native_{module}." in name and name.endswith(".so") for name in names), module
           PY
       - name: Install built wheel and verify the CLI
@@ -99,6 +99,7 @@ jobs:
           python -I - <<'PY'
           from importlib import metadata, resources
           from dopplergeist import _native_acoustic, _native_cpa, _native_index, _native_ridge
+          from dopplergeist import _native_inputs, _native_screen, _native_trials
           assert metadata.version("dopplergeist")
           web = resources.files("dopplergeist.web")
           for name in ("index.html", "app.js", "style.css", "leaflet.js", "leaflet.css", "leaflet-license.txt"):

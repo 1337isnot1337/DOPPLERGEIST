@@ -6,6 +6,7 @@ from setuptools import Extension, setup
 extension = Extension(
     "dopplergeist._native_ridge",
     ["src/dopplergeist/_native_ridge.c"],
+    depends=["src/dopplergeist/_ridge_fit_impl.h"],
     optional=True,
     extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
         ["-O3", "-ffp-contract=off", "-fno-fast-math"],
@@ -46,4 +47,21 @@ screen_extension = Extension(
     libraries=[] if os.name == "nt" else ["m"],
 )
 
-setup(ext_modules=[extension, acoustic_extension, cpa_extension, index_extension, screen_extension])
+trials_extension = Extension(
+    "dopplergeist._native_trials",
+    ["src/dopplergeist/_native_trials.c"],
+    optional=True,
+    extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
+        ["-O3", "-ffp-contract=off", "-fno-fast-math"],
+    libraries=[] if os.name == "nt" else ["m"],
+)
+
+inputs_extension = Extension(
+    "dopplergeist._native_inputs",
+    ["src/dopplergeist/_native_inputs.c"],
+    optional=True,
+    extra_compile_args=["/O2"] if os.name == "nt" else ["-O3"],
+)
+
+setup(ext_modules=[extension, acoustic_extension, cpa_extension, index_extension, screen_extension,
+                   trials_extension, inputs_extension])

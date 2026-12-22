@@ -3,13 +3,50 @@ import hashlib
 import math
 import pickle
 import sys
+from functools import wraps
 
 import numpy as np
+
+try:
+    from . import _native_inputs
+except ImportError:
+    _native_inputs = None
+
+_CANONICAL_SIZEOF = sys.getsizeof
+_CANONICAL_FLOAT64 = np.float64
+_CANONICAL_RECURSION_LIMIT = sys.getrecursionlimit
+_NATIVE_COPY = getattr(_native_inputs, "copy_plain", None)
 
 _MISSING = object()
 _FLOAT64 = np.dtype("float64")
 _SETTING_KEYS = ("frequency_loss_scale_hz", "frequency_sigma_hz",
                  "frequency_uncertainty_hz", "source_drift_fraction")
+
+
+def _with_native_current(reference):
+    """Keep the exact Python check as the fallback for every unsupported call."""
+    provider = _native_inputs
+    native = getattr(provider, "prepared_current", None)
+    provider_dict = vars(provider) if provider is not None else {}
+    provider_type = type(provider)
+    numpy_module, numpy_dict = np, vars(np)
+    array_type, dtype, setting_keys, missing = np.ndarray, _FLOAT64, _SETTING_KEYS, _MISSING
+
+    @wraps(reference)
+    def current(self, measurement, event):
+        if (native is not None and _native_inputs is provider
+                and type(provider) is provider_type
+                and provider_dict.get("prepared_current") is native
+                and type(self) is _PreparedScoreInput
+                and np is numpy_module and numpy_dict.get("ndarray") is array_type and _FLOAT64 is dtype
+                and _SETTING_KEYS is setting_keys and _MISSING is missing):
+            result = native(self, measurement, event, _PreparedScoreInput,
+                            array_type, setting_keys, missing)
+            if result is not None:
+                return result
+        return reference(self, measurement, event)
+
+    return current
 
 
 def _plain_copy(value, remaining):
@@ -29,6 +66,24 @@ def _plain_copy(value, remaining):
     if type(value) is dict and all(type(key) is str for key in value):
         return {_plain_copy(key, remaining): _plain_copy(item, remaining) for key, item in value.items()}
     raise TypeError("Custom scoring input retains its original path")
+
+
+_CANONICAL_PLAIN_COPY = _plain_copy
+
+
+def _snapshot_plain(value, remaining):
+    if (_NATIVE_COPY is not None
+            and getattr(_native_inputs, "copy_plain", None) is _NATIVE_COPY
+            and _plain_copy is _CANONICAL_PLAIN_COPY
+            and sys.getsizeof is _CANONICAL_SIZEOF and np.float64 is _CANONICAL_FLOAT64
+            and type(remaining[0]) is int and 0 <= remaining[0] <= sys.maxsize
+            and sys.getrecursionlimit is _CANONICAL_RECURSION_LIMIT
+            and sys.getrecursionlimit() >= 512):
+        result = _NATIVE_COPY(value, remaining[0], np.float64, sys.getsizeof)
+        if result is not None:
+            copied, remaining[0] = result
+            return copied
+    return _plain_copy(value, remaining)
 
 
 def _immutable(values):
@@ -68,6 +123,7 @@ class _PreparedScoreInput:
             batch.update(values)
         self.measurement_key, self.batch_digest = observed.digest(), batch
 
+    @_with_native_current
     def current(self, measurement, event):
         if (measurement is not self.measurement or event is not self.event
                 or measurement[0].time is not self.arrays[0]
@@ -145,8 +201,8 @@ def _prepare_score_inputs(events, measurements):
                 continue
             matching._ridge_fit_inputs(measurement, sigma, fraction)
             remaining = [available - size]
-            copied_event = _plain_copy(event, remaining)
-            metadata = _plain_copy(measurement[3], remaining)
+            copied_event = _snapshot_plain(event, remaining)
+            metadata = _snapshot_plain(measurement[3], remaining)
             frozen = tuple(_immutable(array) for array in arrays)
             copied = (matching.RidgeTimes(frozen[0]), frozen[1], frozen[2], metadata)
             size += available - size - remaining[0]
@@ -196,3 +252,7 @@ def _prepared_score_tokens(measurements, events):
             return None
         tokens.append(prepared)
     return tuple(tokens)
+
+
+_CANONICAL_TOKEN_PROOF = (_prepared_score_tokens, _prepared_score_input,
+                          _PreparedScoreInput.current, _canonical_functions)
