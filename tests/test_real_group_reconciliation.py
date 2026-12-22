@@ -48,9 +48,17 @@ def test_recorded_fragments_become_one_searchable_ridge_per_harmonic(tmp_path, m
         scales = [event["quality"]["episode_frequency_scale"] for event in members]
         assert min(scales) == 1
         assert all(abs(np.log(a / b)) > 0.008 for a, b in itertools.combinations(scales, 2))
-        # Only measured samples are exported, and most of the group is kept.
+        # Samples of the group's ridges are kept as measured. Every other sample is
+        # a frame where at least two harmonics agree on one frequency.
         measured = set().union(*(samples(tracks[name]) for name in proposal["raw_event_ids"]))
-        assert all(samples(event) <= measured for event in members)
+        followed = defaultdict(list)
+        for event, scale in zip(members, scales):
+            for time, frequency, _ in samples(event) - measured:
+                followed[time].append(frequency / scale)
+        assert len(followed) == proposal["shared_curve"]["followed_frames"]
+        assert all(len(values) >= 2 and max(values) / min(values) < 1.012 for values in followed.values())
+        first = min(track["ridge"][0]["time_s"] for track in map(tracks.get, proposal["raw_event_ids"]))
+        assert first > 20 and min(followed) < 2
         for event in members:
             times = [point["time_s"] for point in event["ridge"]]
             assert event["quality"]["max_observed_gap_s"] == max(np.diff(times))
