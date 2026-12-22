@@ -772,7 +772,7 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
     ``plot_event_details`` draws one spectrogram per ridge, which can take longer
     than detection. ``plot_group_curves`` draws only the ridges of each group.
     """
-    from .advanced_discovery import discover, reconcile_group
+    from .advanced_discovery import discover, extend_group, reconcile_group
     from .intake import intake_recording
 
     settings = settings or DiscoverySettings()
@@ -811,6 +811,7 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
             reconciled = reconcile_group(members) if len(members) > 1 else None
             if reconciled is not None:
                 members, proposal["shared_curve"] = reconciled
+                members, proposal["shared_curve"]["followed_frames"] = extend_group(members, recording)
                 proposal.update(start_s=min(event["start_s"] for event in members),
                                 end_s=max(event["end_s"] for event in members),
                                 band_hz=[min(event["band_hz"][0] for event in members),
