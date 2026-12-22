@@ -4,6 +4,7 @@ Every tile sees all overlapping original flight segments and the same event
 clocks, propagation model and scoring units. Overloaded single cells may also
 partition association anchors without narrowing the physical fit intervals.
 """
+from bisect import insort
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -99,38 +100,89 @@ def _key(row):
             tuple(seed["position"]), seed["recording_start_time_s"])
 
 
+def _aircraft(row):
+    return " ".join(sorted(set((row.get("mode_seed") or row)["flight_ids"])))
+
+
+def _keep_best(rows, top_k):
+    """The ``top_k`` best of ``rows``, which are ordered best first.
+
+    Up to half of the places go to the best row of each aircraft. One aircraft
+    can fit at hundreds of grid points. It then took every place, and the right
+    aircraft was dropped before its place could be refined.
+    """
+    leaders = {}
+    for index, row in enumerate(rows):
+        leaders.setdefault(_aircraft(row), index)
+    places = set(list(leaders.values())[:top_k // 2])
+    for index in range(len(rows)):
+        if len(places) >= top_k:
+            break
+        places.add(index)
+    return [rows[index] for index in sorted(places)]
+
+
+def _score_floors(kept, top_k):
+    """The score a new row must reach to enter a full list, for each aircraft.
+
+    The entry "" is for aircraft without an entry of their own. The result is
+    None while the list has room.
+    """
+    if len(kept) < top_k:
+        return None
+    leaders, shared = {}, math.inf
+    for row in kept:
+        aircraft = _aircraft(row)
+        if aircraft not in leaders and len(leaders) < top_k // 2:
+            leaders[aircraft] = row["score"]
+        else:
+            shared = min(shared, row["score"])
+    floors = {aircraft: min(score, shared) for aircraft, score in leaders.items()}
+    # A free leader's place takes any row of an aircraft that has none yet.
+    floors[""] = min([shared, *leaders.values()]) if len(leaders) == top_k // 2 else 0.0
+    return floors
+
+
+def _floor_applies(row):
+    return (row.get("core_assessment_complete") is True
+            and row.get("score_kind") == "matched_group_support_minus_normalized_residual"
+            and math.isfinite(row["score"]))
+
+
 class _RetainedScoreFloor:
-    """A lower bound on the kth score from distinct, assessed modes only."""
+    """The lowest score worth finishing, from distinct, assessed modes only."""
 
     def __init__(self, top_k, initial=None):
         self.top_k, self.initial = top_k, initial
-        self.scores = {}
-        self.value = initial
+        self.kept, self.floors = [], None
+
+    def value(self, row):
+        aircraft = _aircraft(row)
+        return max([0.0, *(floors.get(aircraft, floors[""]) for floors in (self.initial, self.floors)
+                           if floors is not None)])
 
     def observe(self, row):
-        if (row.get("core_assessment_complete") is not True
-                or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-                or not math.isfinite(row["score"])):
+        if not _floor_applies(row):
             return
-        identity, score = identify_mode(row), row["score"]
-        if (identity not in self.scores and len(self.scores) == self.top_k
-                and score <= min(self.scores.values())):
+        score = row["score"]
+        if self.floors is not None and score <= self.floors.get(_aircraft(row), self.floors[""]):
             return
-        self.scores[identity] = max(score, self.scores.get(identity, -math.inf))
-        if len(self.scores) > self.top_k:
-            del self.scores[min(self.scores, key=self.scores.get)]
-        if len(self.scores) == self.top_k:
-            local = min(self.scores.values())
-            self.value = local if self.initial is None else max(local, self.initial)
+        identity = identify_mode(row)
+        for index, other in enumerate(self.kept):
+            if other["mode_id"] == identity:
+                if other["score"] >= score:
+                    return
+                del self.kept[index]
+                break
+        insort(self.kept, {"mode_id": identity, "score": score, "mode_seed": row["mode_seed"]},
+               key=lambda other: -other["score"])
+        self.kept = _keep_best(self.kept, self.top_k)
+        self.floors = _score_floors(self.kept, self.top_k)
 
 
 def _retained_score_floor(rows, top_k):
     # merge_candidates already returned distinct, ordered modes, at most top_k.
-    if len(rows) != top_k or any(row.get("core_assessment_complete") is not True
-            or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-            or not math.isfinite(row["score"]) for row in rows):
-        return None
-    return min(row["score"] for row in rows)
+    return _score_floors(rows, top_k) if all(map(_floor_applies, rows)) else None
 
 
 def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
@@ -142,7 +194,7 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
         key = identify_mode(row)
         if key not in unique or row["score"] > unique[key]["score"]:
             unique[key] = row
-    kept = sorted(unique.values(), key=lambda row: (-row["score"], _key(row)))[:top_k]
+    kept = _keep_best(sorted(unique.values(), key=lambda row: (-row["score"], _key(row))), top_k)
     if ledger is not None:
         if stage is None:
             raise ValueError("Retention accounting requires a stage identity")
@@ -798,7 +850,7 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
         _ridge_fit_cache.get().acoustic_limit = 0
     # Every accepted association has a nonnegative score, even before K modes
     # exist. A strict zero floor can reject only residual-incompatible trials.
-    cutoff = _RetainedScoreFloor(budget.top_k, 0.0 if score_floor is None else max(0.0, score_floor)) if screened else None
+    cutoff = _RetainedScoreFloor(budget.top_k, score_floor) if screened else None
     if screened:
         # Find competitive multi-group modes before spending fits on singletons.
         # All remaining modes still receive a score or a persisted score bound.
@@ -833,8 +885,8 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
             else:
                 settings.update(time_origin=(lo + hi) / 2, time_sweep_s=(hi - lo) / 2)
         point = lookup[candidate["point_id"]]
-        if cutoff is not None and cutoff.value is not None:
-            settings["score_floor"] = cutoff.value
+        if cutoff is not None:
+            settings["score_floor"] = cutoff.value({"flight_ids": [p["flight_id"] for p in candidate["passes"]]})
         try:
             row = score_candidate(scoring_candidate, point, track_lookup, events, measurements, **settings)
         except AcousticSupportError as error:
