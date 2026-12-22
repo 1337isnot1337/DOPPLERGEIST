@@ -1,7 +1,9 @@
 """Persistent local jobs; each analysis has its own cancellable process group."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import portalocker
+import re
 import hashlib
 import json
 import math
@@ -15,10 +17,12 @@ import threading
 import time
 import uuid
 
-from .contracts import validate_request, validate_result
+from . import event_reviews, group_merges, group_reviews, manual_lines
+from .contracts import validate_recording, validate_request, validate_result
 from .event_reviews import false_positive_ids
 from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
+from .job_summary import clean_filename, input_info
 from .manual_lines import read_manual_lines, write_manual_lines
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
@@ -26,6 +30,9 @@ PROGRESS_STALE_AFTER_S = 60.0
 # A live worker rewrites its last status at this interval, so only a dead or
 # stopped worker lets result.json age past PROGRESS_STALE_AFTER_S.
 HEARTBEAT_INTERVAL_S = 20.0
+_KEEP = object()
+_REVIEW_FILES = (event_reviews.REVIEW_FILE, group_reviews.REVIEW_FILE,
+                 group_merges.MERGE_FILE, manual_lines.MANUAL_LINE_FILE)
 
 
 def write_json(path, value):
@@ -39,11 +46,48 @@ def read_json(path):
     return json.loads(Path(path).read_text())
 
 
+def _is_job_id(value):
+    try:
+        return uuid.UUID(value).hex == value
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _saved_status(path):
+    """Return the status near the start of a saved result without parsing all of it."""
+    with Path(path).open(encoding="utf-8", errors="replace") as source:
+        match = re.search(r'^  "status": "([a-z_]+)"', source.read(500), re.MULTILINE)
+    return match and match[1]
+
+
+def _share_audio_analysis(source, target):
+    """Give a new job the source job's decoded audio, measured curves and reviews.
+
+    Samples and images are never rewritten in place, so they are hard-linked when
+    the file system allows it. An hour of audio takes about 400 MB otherwise.
+    """
+    paths = [path for name in ("intake", "discovery") for path in (source / name).rglob("*")]
+    paths += [source / name for name in _REVIEW_FILES]
+    for path in paths:
+        if not path.is_file() or path.is_symlink() or path.name.startswith("."):
+            continue
+        copy = target / path.relative_to(source)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix != ".json":
+            try:
+                os.link(path, copy)
+                continue
+            except OSError:
+                pass
+        shutil.copyfile(path, copy)
+
+
 def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTER_S):
     """Hide active-job progress percentages when the persisted status is stale."""
     path = Path(job_dir) / "result.json"
     shown = dict(read_json(path) if value is None else value)
     shown["progress_stale"] = False
+    shown.update(input_info(job_dir))
     if shown.get("status") in {"queued", "running"}:
         now = time.time()
         age = max(0.0, now - path.stat().st_mtime)
@@ -87,11 +131,8 @@ def _control_lock(directory):
 def request_local_cancel(root, job_id):
     """Request cancellation through an active manager's cooperative marker."""
     root = Path(root).resolve()
-    try:
-        if uuid.UUID(job_id).hex != job_id:
-            raise ValueError
-    except (AttributeError, ValueError):
-        raise KeyError("Unknown job") from None
+    if not _is_job_id(job_id):
+        raise KeyError("Unknown job")
     directory = root / job_id
     result_path = directory / "result.json"
     if not result_path.is_file():
@@ -142,12 +183,19 @@ class JobManager:
         self._uploads_changed = threading.Condition(self._mutex)
         self._uploads = 0
         self._serial = threading.Semaphore(1)
+        self._queue = []
         self._threads = {}
         self._processes = {}
         self._closed = False
         # Preserve terminal outputs. An interrupted process is never silently replayed.
         for path in self.root.glob("*/result.json"):
-            if read_json(path)["status"] in TERMINAL:
+            try:
+                if (not _is_job_id(path.parent.name) or _saved_status(path) in TERMINAL
+                        or read_json(path)["status"] in TERMINAL):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # One damaged job must not hide the others. The job list shows it as unreadable.
+                print(f"Skipped a job with an unreadable result: {path}: {exc}", file=sys.stderr)
                 continue
             with _control_lock(path.parent):
                 old = read_json(path)
@@ -158,11 +206,8 @@ class JobManager:
                         result(path.parent, "failed", reason_code="interrupted", message="Service stopped before completion; submit a new job to retry.", **_evidence(old))
 
     def directory(self, job_id):
-        try:
-            if uuid.UUID(job_id).hex != job_id:
-                raise ValueError
-        except (ValueError, AttributeError):
-            raise KeyError("Unknown job") from None
+        if not _is_job_id(job_id):
+            raise KeyError("Unknown job")
         path = self.root / job_id
         if not (path / "result.json").is_file():
             raise KeyError("Unknown job")
@@ -171,13 +216,16 @@ class JobManager:
     def get(self, job_id):
         return read_json(self.directory(job_id) / "result.json")
 
-    def submit(self, metadata, source, size, *, suffix=".mp3"):
+    def submit(self, metadata, source, size, *, suffix=".mp3", filename=None):
         """Copy exactly size bytes from a binary stream before launching analysis."""
+        if "audio_source_job_id" in metadata:
+            raise ValueError("audio_source_job_id is set only when a saved job is searched again")
         request = validate_request(dict(metadata, audio_path="pending"))
         request.pop("audio_path", None)
-        return self._enqueue(request, source, size, suffix=suffix)
+        return self._enqueue(request, source, size, suffix=suffix, filename=filename)
 
-    def _enqueue(self, request, source, size, *, suffix=".mp3", prepare=None):
+    def _enqueue(self, request, source, size, *, suffix=".mp3", filename=None, prepare=None, resume=False,
+                 note=None):
         """Persist one validated request, optionally preparing copied evidence first."""
         if size <= 0 or size > self.max_upload_bytes:
             raise ValueError(f"Audio size must be 1..{self.max_upload_bytes} bytes")
@@ -198,7 +246,12 @@ class JobManager:
             with audio.open("xb") as target:
                 remaining = size
                 while remaining:
-                    block = source.read(min(1024*1024, remaining))
+                    try:
+                        block = source.read(min(1024*1024, remaining))
+                    except OSError as exc:
+                        result(directory, "failed", reason_code="incomplete_upload",
+                               message=f"The upload was interrupted: {exc}")
+                        raise
                     if not block:
                         result(directory, "failed", reason_code="incomplete_upload", message="Upload ended before its declared length.")
                         raise ValueError("Incomplete upload")
@@ -212,16 +265,27 @@ class JobManager:
                 request["audio_path"] = str(audio)
                 write_json(directory / "request.json", request)
                 write_json(directory / "operator.json", self.config)
-                write_json(directory / "input.json", {"sha256": digest.hexdigest(), "bytes": size, "path": audio.name})
-                if prepare is not None:
-                    try:
-                        prepare(directory)
-                    except Exception as exc:
-                        result(directory, "failed", reason_code="invalid_configuration",
-                               message=f"Could not prepare reviewed groups: {exc}")
-                        raise
+                info = {"sha256": digest.hexdigest(), "bytes": size, "path": audio.name,
+                        "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                if clean_filename(filename):
+                    info["filename"] = clean_filename(filename)
+                if note:
+                    info["note"] = note
+                write_json(directory / "input.json", info)
+            if prepare is not None:
+                # This can copy hundreds of megabytes, so other requests must not wait for it.
+                try:
+                    prepare(directory)
+                except Exception as exc:
+                    result(directory, "failed", reason_code="invalid_configuration",
+                           message=f"Could not prepare the saved evidence: {exc}")
+                    raise
+            with self._mutex:
+                if self._closed:
+                    result(directory, "failed", reason_code="interrupted", message="Service stopped before analysis.")
+                    raise ValueError("Service is shutting down")
                 queued = result(directory, "queued", stage="queued", progress=0)
-                thread = threading.Thread(target=self._run, args=(directory,), daemon=True)
+                thread = threading.Thread(target=self._run, args=(directory, resume), daemon=True)
                 self._threads[job_id] = thread
                 thread.start()
                 self._uploads -= 1
@@ -234,9 +298,33 @@ class JobManager:
                     self._uploads -= 1
                     self._uploads_changed.notify_all()
 
+    def _wait_for_turn(self, directory):
+        """Wait for earlier jobs. Return False if this job is cancelled first.
+
+        A cancelled job must not keep its place, because the job before it can run for hours.
+        """
+        self._queue.append(directory.name)
+        try:
+            while True:
+                first = self._queue[0] == directory.name
+                if first and self._serial.acquire(timeout=0.5):
+                    return True
+                if (directory / "cancel").exists():
+                    return False
+                if not first:
+                    time.sleep(0.1)
+        finally:
+            self._queue.remove(directory.name)
+
     def _run(self, directory, resume=False):
         try:
-            with self._serial:
+            if not self._wait_for_turn(directory):
+                with self._mutex, _control_lock(directory):
+                    current = self.get(directory.name)
+                    if current["status"] not in TERMINAL:
+                        result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                return
+            try:
                 with self._mutex:
                     if self.get(directory.name)["status"] in TERMINAL:
                         return
@@ -282,6 +370,8 @@ class JobManager:
                             result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
                         else:
                             result(directory, "failed", reason_code="worker_exit", message=f"Analysis process exited ({process.returncode}); inspect worker.log.", **_evidence(current))
+            finally:
+                self._serial.release()
         except Exception as exc:
             with self._mutex, _control_lock(directory):
                 current = self.get(directory.name)
@@ -353,6 +443,61 @@ class JobManager:
             thread.start()
             return queued
 
+    def search_again(self, job_id, *, time_window=_KEEP, search=_KEEP):
+        """Search a stopped job's recording in a new job with another time or area.
+
+        Omitted arguments keep the saved values; ``time_window=None`` removes a
+        saved time that turned out to be unreliable. Measured curves do not depend on
+        either one, so the new job continues from the saved audio analysis. When
+        that cannot be verified, for example after an upgrade changed the
+        detector, the new job analyzes the preserved upload from the beginning.
+        """
+        from .automatic import _load_audio_checkpoint, _save_audio_checkpoint
+        directory = self.directory(job_id)
+        if self.get(job_id)["status"] not in TERMINAL:
+            raise ValueError("Wait for this job to finish, or stop it, before searching again")
+        try:
+            saved = read_json(directory / "request.json")
+            input_data = read_json(directory / "input.json")
+            input_path = directory / Path(str(input_data.get("path", ""))).name
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Saved job input is unreadable: {exc}") from exc
+        if not input_path.is_file():
+            raise ValueError("The preserved original upload is unavailable")
+        request = dict(saved, audio_path="pending", audio_source_job_id=job_id)
+        if time_window is None:
+            request.pop("time_window", None)
+        elif time_window is not _KEEP:
+            request["time_window"] = time_window
+        if search is not _KEEP:
+            request["search"] = search
+        request = validate_request(request)
+        request.pop("audio_path")
+        reviewed = bool(request.get("reviewed_groups"))
+        reusable = reviewed and (directory / "intake" / "recording.json").is_file()
+        if not reviewed:
+            try:
+                _load_audio_checkpoint(directory, saved, self.config)
+                reusable = True
+            except ValueError:
+                pass
+
+        def prepare(new_directory):
+            _share_audio_analysis(directory, new_directory)
+            metadata_path = new_directory / "intake" / "recording.json"
+            write_json(metadata_path, validate_recording(
+                dict(read_json(metadata_path), time_window=request.get("time_window"))))
+            if not reviewed:
+                _save_audio_checkpoint(new_directory, request, self.config)
+
+        note = None if reusable else (
+            "The saved audio analysis cannot be used by this version, so the recording is measured again. "
+            "Review marks stay with the original job.")
+        with input_path.open("rb") as source:
+            return self._enqueue(request, source, input_path.stat().st_size, suffix=input_path.suffix,
+                                 filename=input_data.get("filename"), note=note,
+                                 prepare=prepare if reusable else None, resume=reusable and not reviewed)
+
     def reanalyze(self, job_id):
         """Start a new user-assisted job excluding this job's false-positive events."""
         directory = self.directory(job_id)
@@ -366,17 +511,19 @@ class JobManager:
             raise ValueError(f"Saved review labels reference unknown events: {', '.join(unknown)}")
         try:
             request = read_json(directory / "request.json")
-            input_info = read_json(directory / "input.json")
+            input_data = read_json(directory / "input.json")
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Saved job input is unreadable: {exc}") from exc
         request.pop("audio_path", None)
+        request.pop("audio_source_job_id", None)
         request["excluded_event_ids"] = sorted(set(excluded) | set(request.get("excluded_event_ids", [])))
         request["review_source_job_id"] = job_id
-        input_path = directory / Path(str(input_info.get("path", ""))).name
+        input_path = directory / Path(str(input_data.get("path", ""))).name
         if not input_path.is_file():
             raise ValueError("The preserved original upload is unavailable")
         with input_path.open("rb") as source:
-            return self.submit(request, source, input_path.stat().st_size, suffix=input_path.suffix)
+            return self.submit(request, source, input_path.stat().st_size, suffix=input_path.suffix,
+                               filename=input_data.get("filename"))
 
     def reanalyze_groups(self, job_id):
         """Re-measure reviewed good groups and search them in a new job.
@@ -504,16 +651,17 @@ class JobManager:
             raise ValueError("None of the good groups has usable event measurements")
         try:
             request = dict(saved_request)
-            input_info = read_json(directory / "input.json")
+            input_data = read_json(directory / "input.json")
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Saved job input is unreadable: {exc}") from exc
         request.pop("audio_path", None)
+        request.pop("audio_source_job_id", None)
         request.pop("excluded_event_ids", None)
         request["reviewed_groups"] = reviewed
         request["review_source_job_id"] = job_id
         request = validate_request(dict(request, audio_path="pending"))
         request.pop("audio_path", None)
-        input_path = directory / Path(str(input_info.get("path", ""))).name
+        input_path = directory / Path(str(input_data.get("path", ""))).name
         if not input_path.is_file():
             raise ValueError("The preserved original upload is unavailable")
 
@@ -538,12 +686,15 @@ class JobManager:
 
         with input_path.open("rb") as source:
             return self._enqueue(request, source, input_path.stat().st_size,
-                                 suffix=input_path.suffix, prepare=prepare)
+                                 suffix=input_path.suffix, filename=input_data.get("filename"), prepare=prepare)
 
-    def wait(self, job_id):
+    def wait(self, job_id, on_status=None):
+        """Wait for a job to stop, reporting each saved status on the way."""
         thread = self._threads.get(job_id)
-        if thread:
-            thread.join()
+        while thread and thread.is_alive():
+            thread.join(0.5 if on_status else None)
+            if on_status:
+                on_status(self.get(job_id))
         return self.get(job_id)
 
     def close(self):

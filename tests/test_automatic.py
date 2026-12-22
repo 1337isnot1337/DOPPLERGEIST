@@ -47,7 +47,8 @@ def submit_and_wait(tmp_path, payload, *, time_window=None, config=None):
         directory = manager.directory(queued["job_id"])
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}") as response:
             shown = json.load(response)
-        display_only = {"progress_stale", "progress_age_seconds", "elapsed_seconds"}
+        display_only = {"progress_stale", "progress_age_seconds", "elapsed_seconds",
+                            "filename", "submitted_at", "note", "events_version"}
         assert {key: value for key, value in shown.items() if key not in display_only} == final
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}/artifacts/input.mp3") as response:
             assert response.read() == payload
@@ -91,7 +92,8 @@ def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path, di
     final, directory = submit_and_wait(tmp_path, payload, time_window=WINDOW, config=config)
     assert final["status"] == "inconclusive" and final["reason_code"] == "data_unavailable", final
     assert len(final["events"]) >= 1
-    assert list((directory / "discovery").glob("event-*.png"))
+    # Curve images are drawn when they are first viewed.
+    assert not list((directory / "discovery").glob("event-*.png"))
     media = json.loads((directory / "discovery/event-media.json").read_text())
     assert media["version"] == 7
     assert media["events"]

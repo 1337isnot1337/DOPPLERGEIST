@@ -36,7 +36,7 @@ def guidance(result, decision=None):
 
     if reason == "recording_time_required" and "time_window" in result.get("required_fields", []):
         add("recording_time", "The recording start time is not established.",
-            "Provide a defensible UTC window for the start of the original recording, then run the analysis again.",
+            "Add a defensible UTC window for the start of the original recording with \"Add the recording time\" or `dopplergeist search`. The curves need not be measured again.",
             ["result.json#/reason_code", "result.json#/required_fields"])
 
     if (reason == "unreconciled_discovery_group" and result.get("status") == "inconclusive"
@@ -45,7 +45,7 @@ def guidance(result, decision=None):
             and any(isinstance(value, str) and value.strip() for value in coverage["limitations"])):
         add("acoustic_preparation",
             "Detected acoustic groups could not be prepared for flight matching.",
-            "Review the saved curves and reported preparation error with the operator before repeating the analysis.",
+            "Mark the groups that follow an aircraft as Good and choose \"Analyze good groups\". This measures them again and searches with them.",
             ["result.json#/reason_code", "result.json#/events", "result.json#/coverage/limitations"])
 
     if reason in {"recording_time_required", "no_supported_events", "no_doppler_events"} and result.get("events") == []:

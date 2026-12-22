@@ -1142,14 +1142,16 @@ def _plot_event(recording, group, event, settings, path):
     first, last = geometry["start_s"], geometry["end_s"]
     window_s, display_hop = geometry["window_s"], geometry["hop_s"]
     plot_gap_s = geometry["gap_s"]
-    plot_settings = replace(settings, max_frequency_hz=8000., window_s=window_s, hop_s=display_hop)
+    low = min(points[:, 1].min() for points in group)
+    high = max(points[:, 1].max() for points in group)
+    # Some curves lie below the search band. Limits from that band would leave their image blank.
+    floor = settings.min_frequency_hz if low >= settings.min_frequency_hz else low * 0.9
+    plot_settings = replace(settings, min_frequency_hz=floor, max_frequency_hz=8000., window_s=window_s, hop_s=display_hop)
     sr = geometry["sample_rate_hz"]
     data = np.memmap(recording.samples_path, dtype="<f4", mode="r")
     spec = _spectrum(np.array(data[round(first * sr):round(last * sr)]), sr, first, plot_settings)
     if spec is None:
         raise ValueError("The event crop is shorter than one display window")
-    low = min(points[:, 1].min() for points in group)
-    high = max(points[:, 1].max() for points in group)
     limits = (max(plot_settings.min_frequency_hz, low * 0.9), high * 1.1)
     # Only visible cells can affect the image. Keep an extra frequency bin on
     # each side so pcolormesh reconstructs the same boundary-cell coordinates.

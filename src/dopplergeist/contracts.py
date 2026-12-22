@@ -196,7 +196,7 @@ def _utc(value):
 def validate_request(value):
     request = _record(value, ("schema_version", "audio_path"),
                       ("time_window", "search", "excluded_event_ids", "review_source_job_id",
-                       "reviewed_groups"))
+                       "reviewed_groups", "audio_source_job_id"))
     if type(request["schema_version"]) is not int or request["schema_version"] != 1:
         raise ValueError("Unsupported schema_version")
     _text(request["audio_path"], "audio_path")
@@ -264,6 +264,8 @@ def validate_request(value):
             raise ValueError("review_source_job_id requires excluded_event_ids or reviewed_groups")
     if reviewed is not None and source_job_id is None:
         raise ValueError("reviewed_groups requires review_source_job_id")
+    if "audio_source_job_id" in request:
+        _job_id(request["audio_source_job_id"], "audio_source_job_id")
     window = request.get("time_window")
     if window is not None:
         window = _record(window, ("start_utc", "end_utc", "source"), ("source_detail",))

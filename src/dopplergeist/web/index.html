@@ -7,8 +7,9 @@
 <section class="intro"><p class="eyebrow">ACOUSTIC GEOLOCATION</p><h1>Find the flights.<br>Test the location.</h1><p>Upload a recording to discover moving-tone acoustic proposals (possible Doppler curves), search historical flight tracks, and inspect the evidence. Each proposal carries a spectrogram crop and audio excerpts; you can mark false positives and start a separate user-assisted re-analysis without changing the original result. When the evidence cannot support a location, the result is inconclusive.</p><p class="scope">Search coverage: <strong id="supported-areas">contiguous United States (CONUS)</strong>, including smaller selected areas. Location goal: 100–500 m or better preferred; up to 1,000 m acceptable. Localization accuracy remains under evaluation.</p></section>
 <div class="layout">
 <section class="panel upload" aria-labelledby="upload-heading"><h2 id="upload-heading">New analysis</h2><form id="upload-form">
+<div id="search-again-note" class="notice" hidden><p>Change the recording time or the search area. This creates a new job from the saved upload and keeps this one. The measured curves are used again when this version supports them.</p><button id="search-again-cancel" class="secondary" type="button">Back to the result</button></div>
 <p id="data-setup" class="notice" hidden></p>
-<label class="drop" for="audio"><span class="upload-symbol" aria-hidden="true">↑</span><strong>Choose an audio recording</strong><span id="file-label">Supported formats: MP3, WAV, FLAC, M4A, and OGG. Your original file is preserved with the job.</span><input id="audio" name="audio" type="file" accept=".mp3,audio/mpeg,.wav,.flac,.m4a,.ogg" required></label>
+<label id="audio-drop" class="drop" for="audio"><span class="upload-symbol" aria-hidden="true">↑</span><strong>Choose an audio recording</strong><span id="file-label">Supported formats: MP3, WAV, FLAC, M4A, and OGG. Your original file is preserved with the job.</span><input id="audio" name="audio" type="file" accept=".mp3,audio/mpeg,.wav,.flac,.m4a,.ogg" required></label>
 <fieldset><legend>When did the recording start?</legend><p class="help">Enter UTC, including the date. A window is allowed. File creation and upload times do not establish recording time. Leave blank if unknown; analysis will request this evidence before searching.</p><label for="start">Earliest start (UTC)</label><input id="start" type="datetime-local" step="1"><label for="end">Latest start (UTC)</label><input id="end" type="datetime-local" step="1"><label for="time-source">How is this time known? <span class="muted">Optional</span></label><input id="time-source" type="text" maxlength="500" placeholder="For example, recorder clock synchronized before recording"></fieldset>
 <fieldset class="search-region">
 <legend>Search area</legend>
@@ -28,13 +29,14 @@
 <button id="reset-bounds" class="secondary" type="button">Reset to full area</button>
 <p class="help"><a href="/leaflet-license.txt">Leaflet license</a>. Map tiles &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors.</p>
 </fieldset>
-<p id="limits" class="help"></p><button id="submit" type="submit">Upload &amp; analyze <span aria-hidden="true">→</span></button><p id="upload-error" role="alert"></p>
+<p id="limits" class="help"></p><button id="submit" type="submit"><span id="submit-label">Upload &amp; analyze</span> <span aria-hidden="true">→</span></button><p id="upload-error" role="alert"></p>
 </form></section>
-<section class="panel results" aria-labelledby="results-heading"><div class="section-row results-head"><h2 id="results-heading">Analysis</h2><div class="section-actions"><button id="cancel" class="secondary" hidden>Stop job</button><button id="resume" class="secondary" hidden>Resume job</button></div></div><div id="empty"><div class="wave" aria-hidden="true">∿∿∿</div><h3>Your evidence will appear here</h3><p>Detected curves, location hypotheses, uncertainty, and downloadable artifacts stay attached to each job.</p></div><div id="job" hidden>
+<section class="panel results" aria-labelledby="results-heading"><div class="section-row results-head"><h2 id="results-heading">Analysis</h2><div class="section-actions"><button id="search-again" class="secondary" hidden>Change time or area</button><button id="cancel" class="secondary" hidden>Stop job</button><button id="resume" class="secondary" hidden>Resume job</button></div></div><p id="connection" role="alert"></p><div id="empty"><div class="wave" aria-hidden="true">∿∿∿</div><h3>Your evidence will appear here</h3><p>Detected curves, location hypotheses, uncertainty, and downloadable artifacts stay attached to each job.</p></div><div id="job" hidden>
 <div class="job-status-line"><strong id="status" role="status" aria-live="polite"></strong><span id="stage" class="muted"></span><span id="job-id" class="mono"></span></div>
+<p id="job-context" class="help"></p>
 <progress id="progress" max="1" value="0" aria-label="Analysis progress"></progress>
 <p id="message" class="message"></p>
-<p id="required" class="notice" hidden></p>
+<div id="required" class="notice" hidden></div>
 <p id="review-assist" class="notice review-assist" hidden></p>
 <div id="candidates"></div>
 <section id="overview" hidden aria-labelledby="overview-heading">
@@ -58,9 +60,9 @@
 <details id="measured-evidence" class="measured-evidence" hidden><summary id="measured-summary">Measured curve evidence</summary><div id="events"></div></details>
 <details id="diagnostics-details" class="diagnostics-details"><summary>Diagnostic images</summary><div id="diagnostics"></div></details>
 <details id="downloads"><summary>Download run artifacts</summary><ul id="artifacts"></ul></details>
-</div><p id="connection" role="alert"></p></section>
+</div></section>
 </div>
-<section id="recent-panel" class="recent" hidden><h2>Recent jobs on this browser</h2><ul id="recent"></ul></section>
+<section id="recent-panel" class="recent" hidden><h2>Recent jobs</h2><ul id="recent"></ul></section>
 <footer>Scores rank hypotheses; they are not probabilities. An inconclusive result can include alternatives without supporting a precise location.</footer>
 </main><dialog id="lightbox" class="lightbox" aria-label="Full-resolution evidence image"><button id="lightbox-close" type="button" aria-label="Close full-resolution image">×</button><img id="lightbox-image" alt=""></dialog>
 <dialog id="group-focus" class="group-focus" aria-labelledby="group-focus-title">
@@ -68,6 +70,7 @@
 <div class="group-focus-heading"><h3 id="group-focus-title">Group</h3><span id="group-focus-state" class="badge">Unreviewed</span><span id="group-focus-position" class="help"></span></div>
 <div class="group-focus-nav"><button id="group-focus-prev" class="secondary" type="button" title="Previous group" aria-label="Previous group">←</button><button id="group-focus-next" class="secondary" type="button" title="Next group" aria-label="Next group">→</button><button id="group-focus-close" class="secondary group-focus-close" type="button" aria-label="Close group focus">×</button></div>
 </div>
+<p id="group-focus-error" class="validation-error" role="alert"></p>
 <p id="group-focus-meta" class="help group-focus-meta"></p>
 <div id="group-focus-flags" class="group-flags group-focus-flags"></div>
 <div class="group-focus-frame"><div id="group-focus-y-axis" class="overview-y-axis group-focus-y-axis" aria-hidden="true"></div><div id="group-focus-scroll" class="group-focus-scroll"><div id="group-focus-canvas" class="group-focus-canvas"><div id="group-focus-image-wrap" class="overview-image-wrap group-focus-image-wrap"><div id="group-focus-image-stack" class="overview-image-stack"><img id="group-focus-image" alt="Zoomed spectrogram for the selected curve group"></div><svg id="group-focus-svg" preserveAspectRatio="none" aria-label="Zoomed measured curves and manual Doppler line"></svg></div><div id="group-focus-x-axis" class="overview-x-axis" aria-hidden="true"></div></div></div></div>

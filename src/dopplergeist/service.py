@@ -6,7 +6,9 @@ import json
 import math
 import mimetypes
 import os
+import re
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -19,6 +21,7 @@ from .group_merges import (
     read_group_merges, remove_group_merge,
 )
 from .group_reviews import apply_group_review, read_group_reviews
+from .job_summary import list_jobs
 from .jobs import JobManager, TERMINAL
 from .manual_lines import (
     read_manual_lines, remove_manual_line, set_manual_line,
@@ -31,6 +34,9 @@ _RESTRICTED_RESULT_CODES = {"restricted_location", "region_policy_unavailable"}
 _INLINE_SUFFIXES = {".png", ".svg", ".wav", ".mp3", ".flac", ".m4a", ".ogg"}
 _JSON_BODY_LIMIT = 64 * 1024
 _CROP_LOCK = threading.Lock()
+# The Windows registry can map these suffixes to types that browsers refuse to run.
+_CONTENT_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png",
+                  ".svg": "image/svg+xml", ".json": "application/json"}
 
 
 def _raw_groups(events):
@@ -196,7 +202,29 @@ class JobServer(ThreadingHTTPServer):
             raise ValueError("Bind host must be 127.0.0.1, localhost or 0.0.0.0")
         self.public_origin, self.credentials = hosted_settings()
         self.manager = manager
+        self._snapshots = {}
         super().__init__(address, Handler)
+
+    def snapshot(self, directory):
+        """Return a job's saved result and a version of its events.
+
+        The page asks once a second, but a running job is saved much less often,
+        and an hour of audio can have megabytes of events.
+        """
+        path = directory / "result.json"
+        info = path.stat()
+        key = info.st_mtime_ns, info.st_size, info.st_ino
+        saved = self._snapshots.get(directory.name)
+        if saved is None or saved[0] != key:
+            value = json.loads(path.read_text())
+            if not isinstance(value, dict):
+                raise ValueError("The saved result of this job is damaged")
+            events = json.dumps(value.get("events")).encode()
+            saved = key, value, hashlib.sha256(events).hexdigest()[:16]
+            while len(self._snapshots) >= 4:
+                self._snapshots.pop(next(iter(self._snapshots)), None)
+            self._snapshots[directory.name] = saved
+        return saved[1:]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -234,11 +262,17 @@ class Handler(BaseHTTPRequestHandler):
             allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
             origins = {"http://" + host for host in allowed}
         if len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host") not in allowed:
-            raise PermissionError("Invalid Host header")
+            raise PermissionError(f"Invalid Host header. Open this interface at {sorted(origins)[0]}")
         origin = self.headers.get("Origin")
         if (len(self.headers.get_all("Origin", [])) > 1 or (origin and origin not in origins)
-                or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+                or (self.headers.get("Sec-Fetch-Site") == "cross-site" and not self._opens_page())):
             raise PermissionError("Requests must originate from this interface")
+
+    def _opens_page(self):
+        """Allow a followed link to open the page itself, which only reads its own address."""
+        return (self.command == "GET" and urlsplit(self.path).path == "/"
+                and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") == "document")
 
     def _authenticate(self):
         if self.server.credentials is None:
@@ -255,19 +289,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self):
         if self.headers.get_content_type() != "application/json":
-            raise ValueError("Send review data as application/json")
+            raise ValueError("Send the request body as application/json")
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("Invalid Content-Length") from None
         if length <= 0 or length > _JSON_BODY_LIMIT:
-            raise ValueError(f"Review body must contain 1..{_JSON_BODY_LIMIT} bytes")
+            raise ValueError(f"The request body must contain 1..{_JSON_BODY_LIMIT} bytes")
         try:
             value = json.loads(self.rfile.read(length))
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid review JSON: {exc}") from exc
+            raise ValueError(f"Invalid JSON: {exc}") from exc
         if not isinstance(value, dict):
-            raise ValueError("Review body must be a JSON object")
+            raise ValueError("The request body must be a JSON object")
         return value
 
     def _route(self):
@@ -282,6 +316,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "max_runtime_s": manager.max_runtime_s, "max_pending": manager.max_pending,
                                 "provider_configured": bool(manager.config.get("cache_root") or manager.config.get("flight_indexes")),
                                 "online_enabled": not bool(manager.config.get("offline", True))})
+        if self.command == "GET" and parts == ["api", "jobs"]:
+            limit = (parse_qs(urlsplit(self.path).query).get("limit") or ["20"])[0]
+            if not limit.isascii() or not limit.isdigit() or not 1 <= int(limit) <= 200:
+                raise ValueError("limit must be a whole number from 1 to 200")
+            return self._reply({"jobs": list_jobs(manager.root, int(limit))})
         if self.command == "POST" and parts == ["api", "jobs"]:
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Use a Content-Length upload")
@@ -291,15 +330,21 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(metadata, dict) or "audio_path" in metadata:
                 raise ValueError("Upload metadata must be a request object without audio_path")
             size = int(self.headers.get("Content-Length", "0"))
-            suffix = Path(self.headers.get("X-Filename", "input.mp3")).suffix
+            # Browsers percent-encode the name because header values are limited to Latin-1.
+            filename = unquote(self.headers.get("X-Filename", ""))
             self.connection.settimeout(30)
-            return self._reply(manager.submit(metadata, self.rfile, size, suffix=suffix), 202)
+            return self._reply(manager.submit(metadata, self.rfile, size, filename=filename,
+                                              suffix=Path(filename).suffix or ".mp3"), 202)
         if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
             job_id = parts[2]
             if self.command == "GET" and len(parts) == 3:
                 from .jobs import status_for_display
                 directory = manager.directory(job_id)
-                return self._reply(status_for_display(directory, manager.get(job_id)))
+                value, version = self.server.snapshot(directory)
+                shown = dict(status_for_display(directory, value), events_version=version)
+                if (parse_qs(urlsplit(self.path).query).get("known_events") or [None])[0] == version:
+                    shown.pop("events", None)
+                return self._reply(shown)
             if self.command == "GET" and parts[3:] == ["reviews"]:
                 return self._reply(read_reviews(manager.directory(job_id)))
             if self.command == "GET" and parts[3:] == ["review-export"]:
@@ -445,6 +490,11 @@ class Handler(BaseHTTPRequestHandler):
                 payload["image"] = f"review-crops/{image_path.name}"
                 payload["source"] = source_label
                 return self._reply(payload)
+            if self.command == "POST" and parts[3:] == ["search"]:
+                body = self._json_body()
+                if body.keys() - {"time_window", "search"}:
+                    raise ValueError("Search body accepts only time_window and search")
+                return self._reply(manager.search_again(job_id, **body), 202)
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
                 return self._reply(manager.reanalyze(job_id), 202)
             if self.command == "POST" and parts[3:] == ["reanalyze-groups"]:
@@ -468,6 +518,8 @@ class Handler(BaseHTTPRequestHandler):
             if (self.command == "GET" and len(parts) == 6
                     and parts[3] == "events" and parts[5] == "image"):
                 from .event_audio import generate_event_image
+                if manager.get(job_id).get("reason_code") in _RESTRICTED_RESULT_CODES:
+                    raise PermissionError("Location artifacts are unavailable for this result.")
                 directory = manager.directory(job_id)
                 return self._file(generate_event_image(
                     directory, parts[4], samples_dir=_high_rate_job(directory, manager)))
@@ -518,19 +570,52 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(files("dopplergeist.web").joinpath(asset))
         raise KeyError("Unknown endpoint")
 
+    def _byte_range(self, size):
+        """Return the one byte range that was requested, or None for the whole file.
+
+        Media players need ranges to seek. Other forms of the header may be ignored.
+        """
+        match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", self.headers.get("Range", "").strip())
+        if not match or "If-Range" in self.headers or not any(match.groups()):
+            return None
+        first, last = match.groups()
+        if not first:
+            return max(0, size - int(last)), size
+        if last and int(last) < int(first):
+            return None
+        return int(first), min(size, int(last) + 1) if last else size
+
     def _file(self, path, download=False):
-        self.send_response(200)
-        self.send_header("Content-Type", mimetypes.guess_type(str(path))[0] or "application/octet-stream")
-        self.send_header("Content-Length", str(path.stat().st_size))
+        # A running job replaces its files, so measure the file that is sent.
+        with path.open("rb") as source:
+            self._send_file(source, path, download)
+
+    def _send_file(self, source, path, download):
+        size = os.fstat(source.fileno()).st_size
+        requested = self._byte_range(size)
+        start, end = requested or (0, size)
+        if requested and start >= end:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        self.send_response(206 if requested else 200)
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", _CONTENT_TYPES.get(path.suffix.lower())
+                         or mimetypes.guess_type(str(path))[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(end - start))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{path.name.replace(chr(34), "")}"')
         self.end_headers()
-        with path.open("rb") as source:
-            while block := source.read(1024*1024):
-                self.wfile.write(block)
+        source.seek(start)
+        while block := source.read(min(1024*1024, end - start)):
+            self.wfile.write(block)
+            start += len(block)
 
     def _handle(self):
         try:
@@ -538,7 +623,8 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError as exc:
             self._reply({"error": str(exc)}, 403)
         except KeyError as exc:
-            self._reply({"error": str(exc)}, 404)
+            # str() of a KeyError adds quotation marks around the message.
+            self._reply({"error": str(exc.args[0] if exc.args else "Not found")}, 404)
         except OverflowError as exc:
             self._reply({"error": str(exc)}, 429)
         except (ValueError, TimeoutError) as exc:
@@ -547,6 +633,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except OSError as exc:
             self._reply({"error": str(exc)}, 500)
+        except Exception as exc:
+            traceback.print_exc()
+            self._reply({"error": f"The service could not handle this request ({type(exc).__name__}). "
+                                  "Its log has the details."}, 500)
 
     do_GET = _handle
     do_POST = _handle
