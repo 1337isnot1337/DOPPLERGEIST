@@ -24,6 +24,7 @@ from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
 from .job_summary import clean_filename, input_info
 from .manual_lines import read_manual_lines, write_manual_lines
+from .places import aircraft_label, distinct_places
 
 TERMINAL = {"needs_input", "succeeded", "inconclusive", "failed", "cancelled"}
 PROGRESS_STALE_AFTER_S = 60.0
@@ -84,7 +85,7 @@ def _share_audio_analysis(source, target):
 
 # Added to job answers for people. They are not part of the saved result.
 DISPLAY_FIELDS = frozenset({"progress_stale", "progress_age_seconds", "elapsed_seconds",
-                            "filename", "submitted_at", "note", "events_version"})
+                            "filename", "submitted_at", "note", "events_version", "places", "aircraft"})
 
 
 def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTER_S):
@@ -93,6 +94,9 @@ def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTE
     shown = dict(read_json(path) if value is None else value)
     shown["progress_stale"] = False
     shown.update(input_info(job_dir))
+    if shown.get("candidates"):
+        shown["places"] = distinct_places(shown["candidates"], 12)
+        shown["aircraft"] = {flight: aircraft_label(flight) for item in shown["candidates"] for flight in item["flight_ids"]}
     if shown.get("status") in {"queued", "running"}:
         now = time.time()
         age = max(0.0, now - path.stat().st_mtime)
