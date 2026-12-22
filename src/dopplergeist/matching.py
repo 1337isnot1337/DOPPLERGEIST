@@ -75,6 +75,8 @@ _native_validate_ridge_events = getattr(_native_ridge_module, "valid_ridge_event
 _CANONICAL_NATIVE_EVENT_VALIDATOR = _native_validate_ridge_events
 _native_fit_irls_batch = getattr(_native_ridge_module, "fit_irls_batch", None)
 _CANONICAL_NATIVE_FIT_IRLS = _native_fit_irls
+_native_fit_diagnostics = getattr(_native_ridge_module, "fit_diagnostics", None)
+_CANONICAL_NATIVE_DIAGNOSTICS = _native_fit_diagnostics
 
 _NATIVE_RIDGE_ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
@@ -1188,6 +1190,7 @@ def profile_candidate(candidate, tracks, events, measurements, terrain, *,
 _CANONICAL_SCORE_INPUT_FUNCTIONS = (_frequency_scale, _ridge_fit_inputs,
                                    _prepare_ridge_fit_inputs, _fit_argument_key)
 _CANONICAL_FIT_RIDGE = fit_ridge
+_CANONICAL_ASSOCIATION_SCORE = association_score
 _CANONICAL_SCALAR_FITTER = _fit_ridge_uncached
 _CANONICAL_ACOUSTIC_TRIALS = _iter_acoustic_trials
 _CANONICAL_NATIVE_IRLS = _native_fit_irls

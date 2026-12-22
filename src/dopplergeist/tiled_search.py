@@ -4,6 +4,7 @@ Every tile sees all overlapping original flight segments and the same event
 clocks, propagation model and scoring units. Overloaded single cells may also
 partition association anchors without narrowing the physical fit intervals.
 """
+from bisect import insort
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -26,6 +27,8 @@ from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
 from .native_cpa import CPA_BACKEND
+from .native_screen import SCREEN_BACKEND
+from .native_trials import TRIALS_BACKEND
 from .search import (_CPA_DTYPE, _PreparedCPATrack, _ordered_cpa_rows,
                      filter_association_event, pair_candidates, score_candidate)
 
@@ -97,38 +100,89 @@ def _key(row):
             tuple(seed["position"]), seed["recording_start_time_s"])
 
 
+def _aircraft(row):
+    return " ".join(sorted(set((row.get("mode_seed") or row)["flight_ids"])))
+
+
+def _keep_best(rows, top_k):
+    """The ``top_k`` best of ``rows``, which are ordered best first.
+
+    Up to half of the places go to the best row of each aircraft. One aircraft
+    can fit at hundreds of grid points. It then took every place, and the right
+    aircraft was dropped before its place could be refined.
+    """
+    leaders = {}
+    for index, row in enumerate(rows):
+        leaders.setdefault(_aircraft(row), index)
+    places = set(list(leaders.values())[:top_k // 2])
+    for index in range(len(rows)):
+        if len(places) >= top_k:
+            break
+        places.add(index)
+    return [rows[index] for index in sorted(places)]
+
+
+def _score_floors(kept, top_k):
+    """The score a new row must reach to enter a full list, for each aircraft.
+
+    The entry "" is for aircraft without an entry of their own. The result is
+    None while the list has room.
+    """
+    if len(kept) < top_k:
+        return None
+    leaders, shared = {}, math.inf
+    for row in kept:
+        aircraft = _aircraft(row)
+        if aircraft not in leaders and len(leaders) < top_k // 2:
+            leaders[aircraft] = row["score"]
+        else:
+            shared = min(shared, row["score"])
+    floors = {aircraft: min(score, shared) for aircraft, score in leaders.items()}
+    # A free leader's place takes any row of an aircraft that has none yet.
+    floors[""] = min([shared, *leaders.values()]) if len(leaders) == top_k // 2 else 0.0
+    return floors
+
+
+def _floor_applies(row):
+    return (row.get("core_assessment_complete") is True
+            and row.get("score_kind") == "matched_group_support_minus_normalized_residual"
+            and math.isfinite(row["score"]))
+
+
 class _RetainedScoreFloor:
-    """A lower bound on the kth score from distinct, assessed modes only."""
+    """The lowest score worth finishing, from distinct, assessed modes only."""
 
     def __init__(self, top_k, initial=None):
         self.top_k, self.initial = top_k, initial
-        self.scores = {}
-        self.value = initial
+        self.kept, self.floors = [], None
+
+    def value(self, row):
+        aircraft = _aircraft(row)
+        return max([0.0, *(floors.get(aircraft, floors[""]) for floors in (self.initial, self.floors)
+                           if floors is not None)])
 
     def observe(self, row):
-        if (row.get("core_assessment_complete") is not True
-                or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-                or not math.isfinite(row["score"])):
+        if not _floor_applies(row):
             return
-        identity, score = identify_mode(row), row["score"]
-        if (identity not in self.scores and len(self.scores) == self.top_k
-                and score <= min(self.scores.values())):
+        score = row["score"]
+        if self.floors is not None and score <= self.floors.get(_aircraft(row), self.floors[""]):
             return
-        self.scores[identity] = max(score, self.scores.get(identity, -math.inf))
-        if len(self.scores) > self.top_k:
-            del self.scores[min(self.scores, key=self.scores.get)]
-        if len(self.scores) == self.top_k:
-            local = min(self.scores.values())
-            self.value = local if self.initial is None else max(local, self.initial)
+        identity = identify_mode(row)
+        for index, other in enumerate(self.kept):
+            if other["mode_id"] == identity:
+                if other["score"] >= score:
+                    return
+                del self.kept[index]
+                break
+        insort(self.kept, {"mode_id": identity, "score": score, "mode_seed": row["mode_seed"]},
+               key=lambda other: -other["score"])
+        self.kept = _keep_best(self.kept, self.top_k)
+        self.floors = _score_floors(self.kept, self.top_k)
 
 
 def _retained_score_floor(rows, top_k):
     # merge_candidates already returned distinct, ordered modes, at most top_k.
-    if len(rows) != top_k or any(row.get("core_assessment_complete") is not True
-            or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-            or not math.isfinite(row["score"]) for row in rows):
-        return None
-    return min(row["score"] for row in rows)
+    return _score_floors(rows, top_k) if all(map(_floor_applies, rows)) else None
 
 
 def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
@@ -140,12 +194,58 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
         key = identify_mode(row)
         if key not in unique or row["score"] > unique[key]["score"]:
             unique[key] = row
-    kept = sorted(unique.values(), key=lambda row: (-row["score"], _key(row)))[:top_k]
+    kept = _keep_best(sorted(unique.values(), key=lambda row: (-row["score"], _key(row))), top_k)
     if ledger is not None:
         if stage is None:
             raise ValueError("Retention accounting requires a stage identity")
         ledger.record(stage, list(unique.values()), kept, occurrences, bounds=bounds)
     return kept
+
+
+def spread_rows(rows, limit, reach_m, clock_s=None):
+    """Choose up to ``limit`` rows to refine, from different places and aircraft.
+
+    ``rows`` are ordered best first. A row within ``reach_m`` of a chosen row of
+    the same aircraft is left out, because refining that one covers its place.
+    With ``clock_s``, refinement also stays with one flyover and within that many
+    seconds of the row's start time, so rows that differ in either are kept.
+    Half of the choices (rounded down) go to aircraft that have none yet. A
+    flyover often fits a wrong aircraft over a wide area, whose rows would
+    otherwise take every place before the right aircraft is refined at all.
+    """
+    places, leaders, points = [], {}, {}
+    for index, row in enumerate(rows):
+        flights = tuple(row["flight_ids"])
+        near = points.setdefault((flights, tuple(row.get("event_indices", ()))), [])
+        if any(_covers(other, row, reach_m, clock_s) for other in near):
+            continue
+        near.append(row)
+        places.append(index)
+        leaders.setdefault(frozenset(flights), index)
+    chosen = places[:limit - limit // 2]
+    covered = {frozenset(rows[index]["flight_ids"]) for index in chosen}
+    chosen += [index for flights, index in leaders.items() if flights not in covered][:limit // 2]
+    rest = sorted(set(places) - set(chosen))
+    chosen += rest[:limit - len(chosen)]
+    return [rows[index] for index in sorted(chosen)]
+
+
+def _covers(chosen, row, reach_m, clock_s):
+    distance = _distance_m(chosen, row)
+    if distance > reach_m or clock_s is None:
+        return distance <= reach_m
+    # Two rows at one point are different flyovers or start times. Moving the
+    # receiver shifts the closest approach by at most distance / aircraft speed.
+    return (distance > 0 and abs(chosen["recording_start_time_s"] - row["recording_start_time_s"]) <= clock_s
+            and all(abs(a - b) <= clock_s + distance / 30.0 for a, b in
+                    zip(chosen.get("pass_emission_times_s", ()), row.get("pass_emission_times_s", ()))))
+
+
+def _distance_m(first, second):
+    """Distance between two nearby rows, accurate to well under 1 % within 100 km."""
+    north = math.radians(second["lat"] - first["lat"])
+    east = math.radians((second["lon"] - first["lon"] + 180) % 360 - 180)
+    return 6371008.8 * math.hypot(north, east * math.cos(math.radians((first["lat"] + second["lat"]) / 2)))
 
 
 def _grid_extent(bounds, spacing_m, crs):
@@ -750,7 +850,7 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
         _ridge_fit_cache.get().acoustic_limit = 0
     # Every accepted association has a nonnegative score, even before K modes
     # exist. A strict zero floor can reject only residual-incompatible trials.
-    cutoff = _RetainedScoreFloor(budget.top_k, 0.0 if score_floor is None else max(0.0, score_floor)) if screened else None
+    cutoff = _RetainedScoreFloor(budget.top_k, score_floor) if screened else None
     if screened:
         # Find competitive multi-group modes before spending fits on singletons.
         # All remaining modes still receive a score or a persisted score bound.
@@ -785,8 +885,8 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
             else:
                 settings.update(time_origin=(lo + hi) / 2, time_sweep_s=(hi - lo) / 2)
         point = lookup[candidate["point_id"]]
-        if cutoff is not None and cutoff.value is not None:
-            settings["score_floor"] = cutoff.value
+        if cutoff is not None:
+            settings["score_floor"] = cutoff.value({"flight_ids": [p["flight_id"] for p in candidate["passes"]]})
         try:
             row = score_candidate(scoring_candidate, point, track_lookup, events, measurements, **settings)
         except AcousticSupportError as error:
@@ -1017,6 +1117,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         runtime_identity["acoustic_backend"] = ACOUSTIC_BACKEND
     if CPA_BACKEND != "python-cpa-v1":
         runtime_identity["cpa_backend"] = CPA_BACKEND
+    if SCREEN_BACKEND != "python-screen-v1":
+        runtime_identity["screen_backend"] = SCREEN_BACKEND
+    if TRIALS_BACKEND != "python-trials-v1":
+        runtime_identity["trials_backend"] = TRIALS_BACKEND
     identity = {"indexes": [{"input_hash": i.report["input_hash"], "file_sha256": cached_sha256(i.path)} for i in indexes],
                 "terrain": terrain_signature, "additional_input_hashes": input_hashes or {},
                 "events": events, "acoustic_hashes": acoustic, "bounds": list(bounds), "time_range_s": list(time_range_s),
@@ -1308,14 +1412,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     fine_stages = 0
     fine_resumed = 0
     if ranked and budget.refine_spacing_m < budget.spacing_m:
-        chosen, seen = [], set()
-        for row in ranked:
-            approach = (tuple(row["flight_ids"]), tuple(round(t) for t in row["pass_emission_times_s"]))
-            if approach not in seen:
-                chosen.append(row)
-                seen.add(approach)
-            if len(chosen) >= budget.refine_finalists:
-                break
+        # The fine grid reaches one coarse step in every direction from its row.
+        chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
         try:
             fine = budget.refine_spacing_m
             width = math.ceil(budget.spacing_m / fine)

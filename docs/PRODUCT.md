@@ -545,6 +545,10 @@ does not establish real terrain or altitude-datum accuracy. Its result retains
 that limitation for real recordings.
 Local overrides require prebuilt indexes and retain their actual coverage.
 
+`search_budget.top_k` limits the list of candidates. Up to half of its places
+hold the best place found for each aircraft, so one aircraft that fits over a
+wide area cannot push all others out.
+
 `search_budget.max_tiles` limits the initial root-tile prefix. Recursive
 subdivision can create more work than that root limit, so use
 `search_budget.max_tile_evaluations` to cap newly scored coarse tiles in one
@@ -557,6 +561,12 @@ every real aircraft. Grid finalists undergo jointly constrained position/clock
 refinement; `refine_finalists` (default 5) limits physical sensitivity
 refinement. Unassessed retained approaches prevent an affirmative confidence
 decision.
+
+Both refinement steps choose their starting rows from different places and
+aircraft. A row is left out if a better row of the same aircraft is within one
+coarse grid step (fine grid) or `refine_radius_m` (final refinement). Half of the
+choices go to aircraft that have none yet, so a wrong aircraft that fits a wide
+area cannot take all of them.
 
 Discovery uses fixed detector settings. The settings and measured proposals are
 saved in `discovery/discovery.json`; custom discovery settings are rejected.

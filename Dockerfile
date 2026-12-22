@@ -20,7 +20,7 @@ RUN apt-get update \
 COPY --from=build /wheels /tmp/wheels
 RUN python -m pip install --no-index --find-links=/tmp/wheels dopplergeist \
     && python -m pip check \
-    && python -c "from dopplergeist import _native_ridge, _native_acoustic, _native_cpa, _native_index" \
+    && python -c "from dopplergeist import _native_ridge, _native_acoustic, _native_cpa, _native_index, _native_screen, _native_trials, _native_inputs" \
     && rm -rf /tmp/wheels
 RUN useradd --create-home --uid 10001 --user-group dopplergeist \
     && mkdir -p /data/jobs /home/dopplergeist/.cache/dopplergeist \
