@@ -14,7 +14,7 @@ import tarfile
 import numpy as np
 import pytest
 
-from dopplergeist import flight_area
+from dopplergeist import data_access, flight_area
 from dopplergeist.data_access import DataUnavailable, FlightCache
 
 DATA = Path(__file__).parent / "data" / "flight-archive-2026-05-17"
@@ -78,6 +78,34 @@ def test_area_index_has_the_same_flights_as_the_index_of_the_day(tmp_path):
         for field in ("time", "lat", "lon", "altitude", "velocity"):
             np.testing.assert_array_equal(getattr(found[name], field), getattr(track, field))
     assert len(list(folder.glob("*.tar.a?"))) == 2  # The archive stays for other areas and times.
+
+
+def test_progress_tells_how_much_of_the_archive_was_read(tmp_path):
+    cache, folder = saved_day(tmp_path)
+    size = sum(path.stat().st_size for path in folder.glob("*.tar.a?"))
+    for area in ((BOX, TIMES), None):  # An index of the whole day would also serve the area.
+        seen = []
+        cache.acquire_day(DAY, area=area, progress_callback=lambda **details: seen.append(details))
+        read = [(report["bytes_done"], report["bytes_total"]) for report in seen if report["phase"] == "decoding_archive"]
+        assert len(read) > 3 and read == sorted(read) and read[0][0] > 0
+        assert read[-1][0] == read[-1][1] and {total for _, total in read} == {read[-1][1]}
+        assert read[-1][1] == size if area is None else read[-1][1] < size
+
+
+@pytest.mark.parametrize("area", [None, (BOX, TIMES)])
+def test_an_index_of_an_equivalent_earlier_version_is_used(tmp_path, monkeypatch, area):
+    cache, folder = saved_day(tmp_path)
+    built = cache.acquire_day(DAY, area=area)
+    current, earlier = built.report["normalizer_sha256"], "e" * 64
+    old = built.path.with_name(built.path.name.replace(current[:12], earlier[:12]))
+    built.path.rename(old)
+    with sqlite3.connect(old) as db:
+        db.execute("UPDATE metadata SET value=?", (json.dumps({**built.report, "normalizer_sha256": earlier}),))
+
+    monkeypatch.setitem(data_access._EQUIVALENT_NORMALIZERS, current, (earlier,))
+    assert cache.acquire_day(DAY, area=area).path == old
+    monkeypatch.setitem(data_access._EQUIVALENT_NORMALIZERS, current, ())
+    assert cache.acquire_day(DAY, area=area).path == built.path
 
 
 def test_only_the_traces_in_reach_are_read(tmp_path):

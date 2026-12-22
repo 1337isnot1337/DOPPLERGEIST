@@ -47,6 +47,9 @@ INDEX_VERSION = 2
 # mapping keyed by the current complete source hash: any later normalizer edit
 # falls back to the ordinary conservative mismatch behavior.
 _EQUIVALENT_NORMALIZERS = {
+    # Reading the ICAO type list in load_tracks changes nothing in an index.
+    "12375543826b906e4865ffb61115ac3fa8fbacb4e8797fb090213daab6ae7867": (
+        "097df705845aac028a66b06ba16c7ce8853962dc0dcf89109e991ab0815a698d",),
     # The non-jet policy only changes the legacy CSV importer; trace decoding,
     # segment velocity and all spatial-bound geometry remain unchanged.
     "cb66d1a8184ea393c9b906e803c14ee62246625d26dad84b0ffb575b44431b4b": (
@@ -403,7 +406,7 @@ def download(url, path, *, size=None, digest=None, offline=False, session=None,
 class SplitReader(io.RawIOBase):
     """Read archive parts as one stream without copying/extracting the archive."""
     def __init__(self, paths):
-        self.paths, self.current = iter(paths), None
+        self.paths, self.current, self.bytes_read = iter(paths), None, 0
 
     def readable(self):
         return True
@@ -417,6 +420,7 @@ class SplitReader(io.RawIOBase):
                 self.current = Path(path).open("rb")
             count = self.current.readinto(buffer)
             if count:
+                self.bytes_read += count
                 return count
             self.current.close()
             self.current = None
@@ -427,23 +431,33 @@ class SplitReader(io.RawIOBase):
         super().close()
 
 
-def _archive_members(paths, max_member_bytes, spans=None):
-    """Yield every trace of an archive, or only those at the given ``(offset, size)``."""
+def _archive_members(paths, max_member_bytes, spans=None, position=None):
+    """Yield every trace of an archive, or only those at the given ``(offset, size)``.
+
+    ``position`` is an optional dictionary that receives the bytes read so far.
+    """
+    position = {} if position is None else position
     try:
         if spans is not None:
             from .flight_area import read_spans
             if any(size > max_member_bytes for _, size in spans):
                 raise DataUnavailable("Oversized trace member")
-            yield from read_spans(paths, spans)
+            done = 0
+            for raw in read_spans(paths, spans):
+                position["bytes_done"] = done = done + len(raw)
+                yield raw
             return
-        with io.BufferedReader(SplitReader(paths)) as stream:
+        parts = SplitReader(paths)
+        with io.BufferedReader(parts) as stream:
             with tarfile.open(fileobj=stream, mode="r|*") as archive:
                 for member in archive:
                     if not member.isfile() or "trace_full_" not in member.name or not member.name.endswith(".json"):
                         continue
                     if member.size > max_member_bytes:
                         raise DataUnavailable(f"Oversized trace member: {member.name}")
-                    yield archive.extractfile(member).read()
+                    raw = archive.extractfile(member).read()
+                    position["bytes_done"] = parts.bytes_read
+                    yield raw
     except (tarfile.TarError, EOFError, OSError, ValueError) as error:
         raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
 
@@ -645,9 +659,10 @@ def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 *
         workers = _index_workers()
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    paths, position = list(paths), {"bytes_done": 0}
 
     def results():
-        members = _archive_members(paths, max_member_bytes, spans)
+        members = _archive_members(paths, max_member_bytes, spans, position)
         if workers == 1:
             for raw in members:
                 yield _archive_batch(raw, class_map, max_member_bytes, segments)
@@ -664,11 +679,16 @@ def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 *
                 yield pending.popleft().result()
 
     try:
+        batches, total = 0, None
+        if progress_callback:
+            total = sum(Path(path).stat().st_size for path in paths) if spans is None else sum(size for _, size in spans)
         for batches, batch in enumerate(results(), 1):
             if progress_callback:
-                progress_callback(phase="decoding_archive", batches=batches)
+                progress_callback(phase="decoding_archive", batches=batches, bytes_total=total, **position)
             if batch is not None:
                 yield batch
+        if progress_callback:
+            progress_callback(phase="decoding_archive", batches=batches, bytes_done=total, bytes_total=total)
     except (EOFError, OSError, ValueError) as error:
         raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
 
@@ -1344,7 +1364,8 @@ class FlightCache:
                                   segments=report.get("segments", 0))
             return existing
 
-        for version in (normalizer_hash, *_EQUIVALENT_NORMALIZERS.get(normalizer_hash, ())):
+        versions = (normalizer_hash, *_EQUIVALENT_NORMALIZERS.get(normalizer_hash, ()))
+        for version in versions:
             daily = directory / f"nonjet-v{INDEX_VERSION}-{version[:12]}.sqlite"
             if daily.exists():
                 return cached(daily, version)
@@ -1357,10 +1378,12 @@ class FlightCache:
                 raise ValueError("Invalid overview index bounds or time range")
             overview_hash = sha256(flight_area.__file__)
             prefix = f"area-v{INDEX_VERSION}-{normalizer_hash[:12]}-{overview_hash[:12]}"
-            for path in sorted(directory.glob(f"{prefix}-*.sqlite")):
-                existing = cached(path, normalizer_hash, overview_hash)
-                if existing is not None:
-                    return existing
+            for version in versions:
+                for path in sorted(directory.glob(
+                        f"area-v{INDEX_VERSION}-{version[:12]}-{overview_hash[:12]}-*.sqlite")):
+                    existing = cached(path, version, overview_hash)
+                    if existing is not None:
+                        return existing
         release_path = directory / "release.json"
         if not release_path.exists():
             if self.offline:
