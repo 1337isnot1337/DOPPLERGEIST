@@ -3,6 +3,7 @@
 Only decoded audio is read. Proposals are acoustic evidence, not proof of an
 aircraft identity. No straight-pass speed/slant fit is required for acceptance.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -796,7 +797,7 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
         if high_rate.metadata["source_sha256"] != recording.metadata["source_sha256"]:
             raise ValueError("Audio source changed between intake and discovery")
         report("tracking_ridges")
-        result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=auxiliary)
+        result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=high_rate)
         report("grouping_proposals")
         tracks = {event["event_id"]: event for event in result["raw_events"]}
         tracks.update({event["event_id"]: event for event in result["verified_tracks"]})
@@ -838,13 +839,14 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
                 "harmonic_ridges": [[points.tolist() for points in group] for group in groups],
                 "scope": "automatic acoustic proposals; aircraft identity unconfirmed"}, indent=2, allow_nan=False) + "\n")
             report("writing_plots")
-            if plot_summary:
-                _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
-            _write_event_media(auxiliary, events, output, settings,
-                               plot_event_details=plot_event_details, plot_group_curves=plot_group_curves,
-                               event_audio=event_audio,
-                               group_metadata={proposal["event_id"]: proposal
-                                               for proposal in result["events"]})
+            with _bundled_plot_fonts():
+                if plot_summary:
+                    _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
+                _write_event_media(high_rate, events, output, settings,
+                                   plot_event_details=plot_event_details, plot_group_curves=plot_group_curves,
+                                   event_audio=event_audio,
+                                   group_metadata={proposal["event_id"]: proposal
+                                                   for proposal in result["events"]})
         return events
 
     if output_dir is not None:
@@ -927,6 +929,25 @@ def _event_gap_threshold(event, settings):
     if not math.isfinite(hop) or hop <= 0:
         hop = settings.hop_s
     return max(0.5, min(1.5, 2.0 * hop))
+
+
+@contextmanager
+def _bundled_plot_fonts():
+    """Look for plot fonts only among those shipped with Matplotlib.
+
+    The plots use Matplotlib's default font. Each new text style is otherwise
+    compared with every font on the computer, a second or more per job.
+    """
+    import matplotlib
+    from matplotlib import font_manager
+
+    manager, installed = font_manager.fontManager, font_manager.fontManager.ttflist
+    bundled = [font for font in installed if font.fname.startswith(matplotlib.get_data_path())]
+    manager.ttflist = bundled or installed
+    try:
+        yield
+    finally:
+        manager.ttflist = installed
 
 
 def _group_plot_name(group_id):
