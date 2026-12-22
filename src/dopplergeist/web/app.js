@@ -3584,12 +3584,12 @@ $('delete').addEventListener('click', async () => {
 api('/api/capabilities').then(value => {
   setCountryProfiles(value.countries, value.default_country);
   maxBytes = value.max_upload_bytes;
-  $('limits').textContent = `Up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB per file. Analysis budget: ${(value.max_runtime_s / 60).toFixed(0)} minutes per job.`;
+  $('limits').textContent = `Up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB per file. Time limit: ${value.max_runtime_s >= 7200 ? `${+(value.max_runtime_s / 3600).toFixed(1)} hours` : `${(value.max_runtime_s / 60).toFixed(0)} minutes`} per analysis.`;
   if (value.provider_configured === false) {
-    $('data-setup').textContent = 'Historical flight data is not configured. Restart the service with --online to download public data, or provide an offline configuration. Downloads and indexes can require tens of gigabytes or more and hours.';
+    $('data-setup').textContent = 'This service has no flight data, so it can measure curves but not search. Restart it with --online to download public flight data, or give it an offline configuration. Each day of flights takes about 5 GB of disk space, and its first search can take an hour.';
     $('data-setup').hidden = false;
   } else if (value.online_enabled) {
-    $('data-setup').textContent = 'Public flight and terrain data may be downloaded to the local cache. Archives and indexes can require tens of gigabytes or more and hours.';
+    $('data-setup').textContent = 'A search downloads public flight and terrain data. Each day of flights takes about 5 GB of disk space, and its first search can take an hour.';
     $('data-setup').hidden = false;
   }
 }).catch(error => {

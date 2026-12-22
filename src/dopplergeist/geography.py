@@ -22,6 +22,8 @@ from urllib.request import Request, urlopen
 
 from .world_profiles import WORLD_PROFILES
 
+COUNTRIES_URL = "https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/COUNTRIES.md"
+
 
 @dataclass(frozen=True)
 class SearchProfile:
@@ -86,10 +88,10 @@ def profile_for_search(search=None):
     coverage = search.get("coverage")
     if "country" in search:
         if not isinstance(country, str) or country.upper() not in _PROFILES:
-            raise ValueError("Unsupported country; use an ISO 3166-1 alpha-2 code listed in docs/COUNTRIES.md, e.g. US (CONUS) or DE (Germany)")
+            raise ValueError(f"Unsupported country; use an ISO 3166-1 alpha-2 code, e.g. US (CONUS) or DE (Germany). The codes are listed at {COUNTRIES_URL}")
         country = country.upper()
     if "coverage" in search and (not isinstance(coverage, str) or coverage not in _COVERAGE_COUNTRIES):
-        raise ValueError("Unsupported coverage; use a coverage name listed in docs/COUNTRIES.md, e.g. conus (US/CONUS) or germany (DE)")
+        raise ValueError(f"Unsupported coverage; use a coverage name, e.g. conus (US/CONUS) or germany (DE). The names are listed at {COUNTRIES_URL}")
     if country is None:
         country = _COVERAGE_COUNTRIES.get(coverage, "US")
     profile = _PROFILES[country]

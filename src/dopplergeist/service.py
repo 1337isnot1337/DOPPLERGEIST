@@ -16,6 +16,7 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .contracts import MAX_RUNTIME_S
 from .event_reviews import apply_review, read_reviews
 from .geography import public_profiles
 from .group_merges import (
@@ -682,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
     do_DELETE = _handle
 
 
-def serve(root, config=None, *, host="127.0.0.1", port=8765, max_runtime_s=3600, max_upload_bytes=100*1024*1024):
+def serve(root, config=None, *, host="127.0.0.1", port=8765, max_runtime_s=MAX_RUNTIME_S, max_upload_bytes=100*1024*1024):
     hosted_settings()
     manager = JobManager(root, config, max_runtime_s=max_runtime_s, max_upload_bytes=max_upload_bytes)
     try:

@@ -72,12 +72,12 @@ The server binds to loopback by default. For Docker bridge networking, use
 [Docker setup](DOCKER.md). The local Host/Origin checks remain enabled.
 It runs one analysis process at a time, accepts up
 to four pending jobs, limits uploads to 100 MiB by default, and limits analysis
-to one hour by default. Set `--max-upload-mb` and `--max-runtime` to change these
+to four hours by default. Set `--max-upload-mb` and `--max-runtime` to change these
 operator limits. Cancellation terminates the analysis process group, including
 decoders. No API credentials or paid service are required by the local service.
 `--online` enables public flight and terrain downloads into `~/.cache/dopplergeist`
-when a job has a defensible recording time. Archives and indexes can take tens of gigabytes or more and hours; no automatic
-disk-space limit is currently enforced. The example gives each job four hours; adjust `--max-runtime`
+when a job has a defensible recording time. Each day of flights takes about 5 GB, and its first search can take an hour; no automatic
+disk-space limit is currently enforced. Adjust `--max-runtime`
 for your system. Omit `--online` and supply `--config operator.json` to use
 preconfigured offline data. An unconfigured backend reports missing data.
 
