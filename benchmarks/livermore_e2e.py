@@ -52,11 +52,10 @@ def published_index(rows, geoid_path, path):
     frames = []
     with rasterio.open(geoid_path) as geoid:
         for row in rows:
-            if row["class"] != "jet":  # the program never searches jets
-                frame = read_kml(row["folder"] / row["track_file"])
-                # The files give heights above mean sea level. The index needs heights above the ellipsoid.
-                frame["alt_m"] += [value[0] for value in geoid.sample(zip(frame.lon, frame.lat))]
-                frames.append(frame.assign(flight_id=row["icao"], typecode=row["typecode"], altitude_basis="ellipsoidal"))
+            frame = read_kml(row["folder"] / row["track_file"])
+            # The files give heights above mean sea level. The index needs heights above the ellipsoid.
+            frame["alt_m"] += [value[0] for value in geoid.sample(zip(frame.lon, frame.lat))]
+            frames.append(frame.assign(flight_id=row["icao"], typecode=row["typecode"], altitude_basis="ellipsoidal"))
     tracks = pd.concat(frames).drop_duplicates(["flight_id", "time_s"]).sort_values(["flight_id", "time_s"])
     FlightIndex.build(path, [tracks], sources=[{"path": "raw_flight_data.zip"}],
                       coverage={"bounds": [-125, 35, -119, 40], "all_aircraft": False,
@@ -75,11 +74,19 @@ def analyze(row, out, config):
              "--start-utc", (start - timedelta(seconds=5)).isoformat(),
              "--end-utc", (start + timedelta(seconds=5)).isoformat()], stdout=subprocess.PIPE, text=True)
         try:
-            json.loads(done.stdout)
+            result = json.loads(done.stdout)
         except ValueError:
             raise SystemExit(f"{row['case']}: the program stopped without a result (exit code {done.returncode})") from None
-        saved.write_text(done.stdout)
-    return json.loads(saved.read_text())
+        if done.returncode or result.get("status") not in {"succeeded", "inconclusive"}:
+            raise SystemExit(f"{row['case']}: unfinished analysis ({result.get('status')}). Run again to retry.")
+        # A partial write must not count as a completed recording on resume.
+        draft = saved.with_suffix(".tmp")
+        draft.write_text(done.stdout)
+        draft.replace(saved)
+    result = json.loads(saved.read_text())
+    if result.get("status") not in {"succeeded", "inconclusive"}:
+        raise SystemExit(f"Unfinished analysis in {saved}. Choose a new output folder.")
+    return result
 
 
 def label(row, result):
@@ -88,7 +95,8 @@ def label(row, result):
     geod = Geod(ellps="WGS84")
     distances = [geod.inv(float(row["observer_lon"]), float(row["observer_lat"]), c["lon"], c["lat"])[2] for c in candidates]
     return {"case": row["case"], "status": result["status"], "reason": result.get("reason_code") or "", "distances": distances,
-            "right_aircraft": bool(candidates) and any(row["icao"] in flight for flight in candidates[0]["flight_ids"])}
+            "right_aircraft": bool(candidates) and any(
+                flight.split("@", 1)[0].split(":", 1)[0] == row["icao"] for flight in candidates[0]["flight_ids"])}
 
 
 def report(rows):
@@ -117,20 +125,31 @@ def main():
     args = parser.parse_args()
     data, out = args.data.resolve(), args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    rows = recordings(data)
     config = {"cache_root": str(data / "cache"), "offline": False}
+    index = out / "published.sqlite"
+    if args.flights == "published":
+        config["flight_indexes"] = [str(index)]
+    settings = out / "config.json"
+    if settings.exists() and json.loads(settings.read_text()) != config:
+        parser.error("The output folder uses different flight data. Choose a new output folder.")
+    if not settings.exists() and any(out.glob("N*.json")):
+        parser.error("Saved recordings have no configuration. Choose a new output folder.")
+
+    eligible = [row for row in recordings(data) if row["class"] in {"piston", "turbine"}]
+    rows = [row for row in eligible if args.flights == "published" or row["audio_start_utc"].startswith(DAY)]
+    if args.cases is not None:
+        requested = {name.strip() for name in args.cases.split(",")}
+        missing = requested.difference(row["case"] for row in rows)
+        if missing:
+            parser.error("Cases unavailable in this flight set: " + ", ".join(sorted(missing)))
+        rows = [row for row in rows if row["case"] in requested]
     if args.flights == "archive":
         FlightCache(data / "cache/flights").acquire_day(DAY)  # here, because an analysis has a time limit
-        rows = [row for row in rows if row["audio_start_utc"].startswith(DAY)]
-    else:
-        index = out / "published.sqlite"
-        if not index.exists():
-            published_index(rows, CachedTerrain(data / "cache/terrain").geoid_path, index)
-        config["flight_indexes"] = [str(index)]
-    rows = [row for row in rows if row["class"] != "jet"]
-    if args.cases:
-        rows = [row for row in rows if row["case"] in args.cases.split(",")]
-    (out / "config.json").write_text(json.dumps(config))
+    elif not index.exists():
+        # A subset of recordings still uses all eligible traffic in the published tracks.
+        published_index(eligible, CachedTerrain(data / "cache/terrain").geoid_path, index)
+    if not settings.exists():
+        settings.write_text(json.dumps(config))
     labels = []
     for number, row in enumerate(rows, 1):
         print(f"{number} of {len(rows)}: {row['case']}", file=sys.stderr, flush=True)

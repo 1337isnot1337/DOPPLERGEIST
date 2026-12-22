@@ -54,18 +54,18 @@ The integrated application and command-line workflow are available on `main`. Se
 
 ## Quickstart
 
-Install the [published PyPI package](https://pypi.org/project/dopplergeist/) with `pipx`. It requires Python 3.11+; Intel Macs require Python 3.11–3.13. Install **FFmpeg** separately and make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
+Install the current GitHub version with `pipx` and Git. You need Python 3.11 or newer. Intel Macs require Python 3.11–3.13. Install **FFmpeg** separately and make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
 
 DOPPLERGEIST is developed on Linux and also supports macOS. On Windows the program,
 its browser page and job control are checked in CI. A full analysis there is untested,
 so use WSL, which works like Linux.
 
 ```bash
-pipx install dopplergeist
+pipx install git+https://github.com/1337isnot1337/DOPPLERGEIST
 dopplergeist --help
 ```
 
-To install in an existing Python environment instead, use `python -m pip install dopplergeist`. The commands below work with either installation. See the [PyPI and packaging guide](docs/PYPI.md).
+The [0.1.3 release](https://github.com/1337isnot1337/DOPPLERGEIST/tree/v0.1.3) predates the `search`, `jobs` and `delete` commands. To use an existing Python environment, replace `pipx install` with `python -m pip install`. See the [packaging guide](docs/PYPI.md).
 
 ### First: check that the recording is usable
 
@@ -187,7 +187,9 @@ DOPPLERGEIST accepts MP3 recordings and can automatically detect candidate aircr
 
 ### How accurate is DOPPLERGEIST?
 
-In a constrained real-MP3 demonstration, the highest-ranked location was **476 m from an inferred reference**, not a surveyed microphone position. Independent blind accuracy on real recordings has not yet been established. See [validation and results](#validation-and-results) for both successful fits and unsuccessful evaluations.
+For [17 phone recordings near Livermore, California](benchmarks/LIVERMORE.md), the program ranked a place within **1 km** of the phone first in **12 cases**. The first suggestion was within 500 m in 9 cases and within 100 m in 3. At least one suggestion was within 1 km in 16 cases. The search used each recording, a start time known to within 5 seconds, the same 35 by 33 km area and the day’s available flight tracks.
+
+All 17 results were inconclusive. We used these recordings during development, and the search area and time were tightly constrained. Accuracy elsewhere remains unknown. See [validation and results](#validation-and-results) for other tests, including unsuccessful ones.
 
 ### Can I upload an audio file in a browser?
 
@@ -203,6 +205,7 @@ DOPPLERGEIST has been exercised on synthetic fixtures, real aircraft recordings,
 
 | Experiment | Observed result | How to interpret it |
 | --- | --- | --- |
+| **17 phone recordings from May 17, 2026** | The top suggestion identified the right aircraft in **14 of 17** cases and a place within 1 km of the phone in **12**. | Run it yourself with one command. The recordings were used during development, and no place was accepted as confirmed. [Benchmark and limits](benchmarks/LIVERMORE.md). |
 | **Historical Livermore MP3, prior all-aircraft policy** | Selected and searched 466 nearby aircraft and returned 105 ranked locations; the first was **476 m from an inferred reference**. | Fully automatic event selection, but a constrained region and approximate 10-second clock window; the reference is not surveyed truth and the result was inconclusive. [Details](docs/LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking). |
 | **Configured two-flyover real-audio replay** | Leading location **43.86 m from a public reference**. | Used source-informed events and geographic bounds; the reference is not surveyed, and the model did not accept a location. [Clean replay](docs/verification/CLEAN_REPLAY.md). |
 | **40 real smartphone aircraft recordings** | Automatic discovery produced candidate acoustic groups in **36 of 40** files. | These are acoustic proposals, not verified aircraft detections or geolocation successes. [Discovery results](docs/AUDIO_DISCOVERY.md). |
@@ -278,7 +281,7 @@ Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @he
 <details>
 <summary>Citation and sources</summary>
 
-If you use or write about DOPPLERGEIST, please credit Cinna Davis and cite [the official project](https://itsdavis.com/DOPPLERGEIST/). For a specific experiment, please cite the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and record the version or Git commit used. [Software citation file](CITATION.cff).
+If you use or write about DOPPLERGEIST, please credit OpenAI Codex, Cinna Davis and Claude and cite [the official project](https://itsdavis.com/DOPPLERGEIST/). For a specific experiment, please cite the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and record the version or Git commit used. [Software citation file](CITATION.cff).
 
 Please also cite [itsdavis.com](https://itsdavis.com/). If author profiles would help readers, you’re welcome to link to Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X (Twitter)](https://x.com/1337isnot1337).
 

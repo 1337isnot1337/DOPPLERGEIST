@@ -30,6 +30,12 @@ A separate replay supplied one track, a time interval and a frequency band. Its 
 
 The experiments range from guided replays to automatic discovery. Independent blind accuracy on real recordings remains an open measurement.
 
+### Phone recordings, one day of traffic
+
+In 12 of 17 Livermore recordings, the first suggestion was within 1 km of the phone. The search used the flight archive for May 17, 2026, a start time known to within 5 seconds and the same 35 by 33 km area in every case. We used the recordings during development. Every result remained inconclusive.
+
+[Benchmark, commands and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md)
+
 ### Two flyovers, one recorder
 
 **43.86 m**
@@ -116,7 +122,7 @@ Color encodes fit score, not location probability.
 
 Citation and sources
 
-If you use or write about DOPPLERGEIST, please credit Cinna Davis and cite [these field notes](https://itsdavis.com/DOPPLERGEIST/examples.html). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and include the version or commit used.
+If you use or write about DOPPLERGEIST, please credit OpenAI Codex, Cinna Davis and Claude and cite [these field notes](https://itsdavis.com/DOPPLERGEIST/examples.html). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and include the version or commit used.
 
 [Software citation file](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/CITATION.cff)
 

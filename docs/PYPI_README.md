@@ -8,7 +8,7 @@ It searches propeller aircraft only and leaves out jets. You need to know when t
 
 ![Automatic MP3 flyover analysis and ranked aircraft search](https://raw.githubusercontent.com/1337isnot1337/DOPPLERGEIST/main/docs/assets/livermore-automatic-mp3.png)
 
-The illustrated real-recording experiment ranked a location 476 m from an *inferred* reference within a constrained search. The reference was not surveyed ground truth; independent blind geolocation accuracy has not been established. [Read the experiment](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/LIVERMORE_DEMO.md).
+In a development test near Livermore, California, the first suggestion was within 1 km of the phone in 12 of 17 cases. Every result remained inconclusive. The search used a start time known to within 5 seconds and a 35 by 33 km area. [Benchmark and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md). The picture shows an older experiment, described [here](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/LIVERMORE_DEMO.md).
 
 ## Install
 
@@ -70,7 +70,7 @@ dopplergeist analyze recording.mp3 --jobs cli-jobs \
 
 ## Citation and sources
 
-If you use or write about DOPPLERGEIST, please credit Cinna Davis and cite the [source repository](https://github.com/1337isnot1337/DOPPLERGEIST) and [itsdavis.com](https://itsdavis.com/). Include the [package version you used](https://pypi.org/project/dopplergeist/#history). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html).
+If you use or write about DOPPLERGEIST, please credit OpenAI Codex, Cinna Davis and Claude and cite the [source repository](https://github.com/1337isnot1337/DOPPLERGEIST) and [itsdavis.com](https://itsdavis.com/). Include the [package version you used](https://pypi.org/project/dopplergeist/#history). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html).
 
 If author profiles would help readers, you’re welcome to link to Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X (Twitter)](https://x.com/1337isnot1337).
 

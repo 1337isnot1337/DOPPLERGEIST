@@ -3,32 +3,39 @@
 `livermore_e2e.py` runs the whole program on public recordings of real aircraft. For each recording it reports how far the first
 listed place is from the place where the phone was.
 
-The recordings are 40 smartphone recordings of aircraft near Livermore, California, from May 2026, published by Praveen Pathak
+Praveen Pathak published 40 smartphone recordings from Livermore, California, in the May 2026 dataset
 ([Zenodo, version 2](https://doi.org/10.5281/zenodo.24075029), CC BY 4.0).
 
 ## Run it
 
-Install DOPPLERGEIST and ffmpeg first, as the [README](../README.md) describes. Then, from the root of the repository:
+Install FFmpeg and activate a Python environment as in the [packaging guide](../docs/PYPI.md). From the repository root, run
 
 ```bash
+python -m pip install -e .
 python benchmarks/livermore_e2e.py results/livermore
 ```
 
 The first run downloads everything it needs into `data/livermore` and checks the recordings against the checksums of the Zenodo record.
 `--data` names another folder. If a run is interrupted, the same command continues it. `table.md` in the output folder holds the table
-and the counts.
+and the counts. Use a separate output folder for each code revision and flight dataset. For a short run, add
+`--cases N86LP_R01`. The command rejects cases outside the selected dataset. It counts only completed analyses,
+including those the program labels inconclusive.
+
+On the short run with the archived traffic at `1043024`, the first suggestion for `N86LP_R01` was 921 m from
+the reported phone position. Suggestion 12 was 50 m away. The program had too few independent events to
+confirm a location. That distinction is why the tables report the first suggestion and the closest one separately.
 
 | | Real traffic | Published tracks |
 |---|---|---|
 | Option | none, this is the default | `--flights published` |
-| Recordings | the 17 of 17 May 2026 | 36 |
-| Aircraft in the search | all piston and turbine aircraft that ADSB.lol recorded that day | only those in the dataset |
+| Recordings | 17 from May 17, 2026 | 36 |
+| Aircraft in the search | eligible propeller aircraft in the ADSB.lol archive for that day | eligible aircraft in the published dataset |
 | Disk space | about 6 GB | about 0.6 GB |
 | Time | about 35 minutes for the downloads and the flight index, once, then 16 minutes | about 30 minutes |
 
 The times are from a laptop with 12 cores that also did other work.
 
-The real traffic is the test that counts. Between 45 and 80 other aircraft were close enough to be confused with the right one. With the
+The day’s traffic archive poses the harder identification problem. Between 45 and 80 other aircraft were close enough to be confused with the right one. With the
 published tracks there are 0 to 6. They cover the other days without another 3 GB download for each day.
 
 ## What the program gets
@@ -44,9 +51,12 @@ It does not get the place, the aircraft, or the time or frequency of the flyover
 
 All three versions are from December 2026. The first is the state before the search kept going when one group of curves could not be used.
 The numbers were measured with an earlier form of this script and a flight index cut to the region. For the newest version, this script gave
-the same first place in all 17 recordings with real traffic.
+the same first place in all 17 recordings with real traffic. The 36 published-track cases also reproduced the newest
+column’s counts at [1043024](https://github.com/1337isnot1337/DOPPLERGEIST/commit/1043024f487ff1e7a866eb8e62da0177be95acb9).
+OpenAI Codex recalculated the distances from the saved candidate coordinates and checked the aircraft identifiers
+against the recording metadata. Claude developed the benchmark for Cinna Davis.
 
-Counts for the 17 recordings of 17 May 2026 with real traffic:
+The 17 recordings from May 17, 2026 used the day’s archived traffic.
 
 | | First version (2938778) | Middle version (71b886e) | Newest (e61260e) |
 |---|---|---|---|
@@ -61,7 +71,7 @@ Counts for the 17 recordings of 17 May 2026 with real traffic:
 | Any listed place within 1000 m | 1 | 9 | 16 |
 | Accepted by the program | 0 | 0 | 0 |
 
-Counts for the 36 recordings with the published tracks:
+The second comparison uses only the publisher’s tracks for 36 eligible recordings. It includes the same 17 cases.
 
 | | First version (2938778) | Middle version (71b886e) | Newest (e61260e) |
 |---|---|---|---|
@@ -113,4 +123,4 @@ These numbers show whether a change helps. They do not show how accurate the pro
 
 `livermore-aircraft.csv` gives the ICAO address, type and class of each aircraft. They come from the
 [tar1090 aircraft database](https://github.com/wiedehopf/tar1090-db). The flight data are from the public
-[ADSB.lol archive on GitHub](https://github.com/adsblol/globe_history_2026) (ODbL). The script downloads them only from there.
+[ADSB.lol archive on GitHub](https://github.com/adsblol/globe_history_2026) (ODbL). The flight archive comes from that source.
