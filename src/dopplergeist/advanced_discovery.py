@@ -884,28 +884,29 @@ def joint_pass_evidence(events):
     start = min((a[0, 0] for a in paths))
     end = max((a[-1, 0] for a in paths))
     span = end - start
-    arrays = [((a[:, 0] - start) / span, a[:, 1]) for a in paths]
+    arrays = []
+    for a, e in zip(paths, events):
+        resolution = e['quality'].get('frequency_resolution_hz', 2.0)
+        arrays.append(((a[:, 0] - start) / span, a[:, 1], resolution, max(resolution, 0.005 * np.median(a[:, 1]))))
 
-    def residual(p, details=False):
-        values = []
-        stats = []
-        for (t, f), e in zip(arrays, events):
-            z = t - p[0]
-            shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
-            scale = np.dot(shape, f) / np.dot(shape, shape)
-            delta = scale * shape - f
-            resolution = e['quality'].get('frequency_resolution_hz', 2.0)
-            sigma = max(resolution, 0.005 * np.median(f))
-            values.extend((delta / sigma).tolist())
-            stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
-        return stats if details else np.asarray(values)
+    def fitted(p, t, f):
+        z = t - p[0]
+        shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
+        scale = np.dot(shape, f) / np.dot(shape, shape)
+        return scale, scale * shape - f
+
+    def residual(p):
+        return np.concatenate([fitted(p, t, f)[1] / sigma for t, f, _, sigma in arrays])
     best = None
     for center in [0.2, 0.5, 0.8]:
         fit = optimize.least_squares(residual, [center, 0.25, 0.2], bounds=([-0.5, 0.02, 0.01], [1.5, 3.0, 0.8]), loss='soft_l1', max_nfev=100)
         score = float(np.mean(np.minimum(residual(fit.x) ** 2, 25.0)))
         if best is None or score < best[0]:
             best = (score, fit.x)
-    stats = residual(best[1], True)
+    stats = []
+    for (t, f, resolution, _), e in zip(arrays, events):
+        scale, delta = fitted(best[1], t, f)
+        stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
     valid = all((s['residual_q90_hz'] <= max(2.0, 2 * s['resolution_hz'], 0.01 * s['scale_hz']) and s['residual_q90_hz'] <= max(2.0, s['resolution_hz'], 0.15 * s['excursion_hz']) for s in stats))
     return dict(compatible=bool(valid), center_s=float(start + best[1][0] * span), width_s=float(best[1][1] * span), fractional_shift=float(best[1][2]), track_residuals=stats)
 
