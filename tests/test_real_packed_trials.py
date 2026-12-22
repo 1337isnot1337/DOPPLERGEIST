@@ -32,7 +32,7 @@ def tile_score(floor=None):
     rows, counts = _score(points, tracks, events, measurements, SearchBudget(),
                           dict(WORKLOAD["scoring"], c=343.0), {"association": "subsets", "max_events": 2,
                            "_aircraft_type_classes": {"P28A": "piston"}},
-                          [first, first + 3600], score_floor=floor)
+                          [first, first + 3600], score_floor=None if floor is None else {"": floor})
     return json.dumps([rows, counts], sort_keys=True, default=lambda value: value.item()), rows, counts
 
 
