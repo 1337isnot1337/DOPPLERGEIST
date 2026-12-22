@@ -238,6 +238,30 @@ def dp_front(recording, variant):
     if source_limit <= 20.0:
         return events, diagnostics
     dense, broad = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')), 'broad' in variant
+
+    def levels(data, n, step, window):
+        """Frequencies, level in dB, and level above the low and high band backgrounds."""
+        # The low band and its peak search end below low_top. The broad high band
+        # has its own background and, in dense variants, reads only 0.5 s windows.
+        top, low_top = min(8200.0, source_limit), 1.01 * 1600.0 + 4 / window
+        high_band = broad and not (dense and window != 0.5)
+        if dense and broad and window != 0.5:
+            top = min(top, low_top + 16 / window)
+        if 'reassigned' in variant:
+            f, _, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+            keep = (f >= 10) & (f <= top)
+            f, p = f[keep], p[keep]
+        else:
+            f, _, p = band_power(data, recording.metadata['sample_rate_hz'], n, step, 10, top)
+        if len(f) < 2:
+            return f, p, p, p
+        db = 10 * np.log10(np.maximum(p, 1e-30))
+        low_rows = int(np.searchsorted(f, low_top)) if broad else len(f)
+        local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
+        high_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest') if high_band else db[:0]
+        return f, db, local, high_local
+
+    carried = {}
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
         profiles = [(0.5, 0.125), (2.0, 0.5)]
         if dense and not broad:
@@ -247,23 +271,22 @@ def dp_front(recording, variant):
             step = round(hop * recording.metadata['sample_rate_hz'])
             if len(data) < n:
                 continue
-            # The low band and its peak search end below low_top. The broad high band
-            # has its own background and, in dense variants, reads only 0.5 s windows.
-            top, low_top = min(8200.0, source_limit), 1.01 * 1600.0 + 4 / window
-            if dense and broad and window != 0.5:
-                top = min(top, low_top + 16 / window)
-            if 'reassigned' in variant:
-                f, t, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
-                keep = (f >= 10) & (f <= top)
-                f, p = f[keep], p[keep]
+            # Chunks overlap by half: carry over the frames that are already measured.
+            overlap = round(60.0 * recording.metadata['sample_rate_hz']) // step
+            f, *images = carried.get(window, (None,))
+            earlier = [image[:, overlap:] for image in images]
+            fresh = data[earlier[0].shape[1] * step:] if earlier else data
+            if len(fresh) >= n:
+                f, *images = levels(fresh, n, step, window)
+                if len(f) < 2:
+                    continue
+                if earlier:
+                    images = [np.hstack(pair) for pair in zip(earlier, images)]
             else:
-                f, t, p = band_power(data, recording.metadata['sample_rate_hz'], n, step, 10, top)
-            if len(f) < 2:
-                continue
-            db = 10 * np.log10(np.maximum(p, 1e-30))
-            t = t + start
-            low_rows = int(np.searchsorted(f, low_top)) if broad else len(f)
-            local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
+                images = earlier
+            carried[window] = f, *images
+            db, local, high_local = images
+            t = np.arange(n / 2, len(data) - n / 2 + 1, step) / float(recording.metadata['sample_rate_hz']) + start
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
                 high = min(high, source_limit)
                 if high <= low:
@@ -274,7 +297,7 @@ def dp_front(recording, variant):
                 bins_per_octave = 576 if dense and band == 1 else 144
                 band_local = local
                 if broad and band == 1:
-                    band_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest')
+                    band_local = high_local
                 centres, image = log_image(f[:len(band_local)], band_local, low, high, bins_per_octave=bins_per_octave)
                 accepted = 0
                 rejected = {}
