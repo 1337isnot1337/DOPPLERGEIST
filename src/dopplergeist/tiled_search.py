@@ -26,6 +26,8 @@ from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
 from .native_cpa import CPA_BACKEND
+from .native_screen import SCREEN_BACKEND
+from .native_trials import TRIALS_BACKEND
 from .search import (_CPA_DTYPE, _PreparedCPATrack, _ordered_cpa_rows,
                      filter_association_event, pair_candidates, score_candidate)
 
@@ -1017,6 +1019,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         runtime_identity["acoustic_backend"] = ACOUSTIC_BACKEND
     if CPA_BACKEND != "python-cpa-v1":
         runtime_identity["cpa_backend"] = CPA_BACKEND
+    if SCREEN_BACKEND != "python-screen-v1":
+        runtime_identity["screen_backend"] = SCREEN_BACKEND
+    if TRIALS_BACKEND != "python-trials-v1":
+        runtime_identity["trials_backend"] = TRIALS_BACKEND
     identity = {"indexes": [{"input_hash": i.report["input_hash"], "file_sha256": cached_sha256(i.path)} for i in indexes],
                 "terrain": terrain_signature, "additional_input_hashes": input_hashes or {},
                 "events": events, "acoustic_hashes": acoustic, "bounds": list(bounds), "time_range_s": list(time_range_s),
