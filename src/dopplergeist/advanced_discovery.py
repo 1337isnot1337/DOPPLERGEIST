@@ -1498,6 +1498,16 @@ def shared_curve(events):
     return dict(pieces=kept, time_s=grid[known], log_curve=curve[known])
 
 
+def _sample_quality(points):
+    """Quality fields that describe the samples of a combined ridge."""
+    t, f, w = np.asarray(points, dtype=float).T
+    ends = max(3, len(f) // 6)
+    return dict(support_fraction=len(t) / (np.ptp(t) / 0.5 + 1), independent_visible_windows=len(t),
+                max_observed_gap_s=float(np.max(np.diff(t))),
+                frequency_drop_hz=float(np.median(f[:ends]) - np.median(f[-ends:])),
+                median_verified_snr_db=float(np.median(w)))
+
+
 def reconcile_group(events):
     """Replace one group's overlapping fragments by one measured ridge per harmonic.
 
@@ -1530,9 +1540,7 @@ def reconcile_group(events):
             event_id += f'-level-{len(ridges) + 1}'
         combined[event_id] = sorted(e['event_id'] for e in sources)
         quality = {k: v for k, v in source['quality'].items() if k not in _TRACK_DIAGNOSTICS}
-        quality.update(level=level, support_fraction=len(points) / (np.ptp(points[:, 0]) / 0.5 + 1),
-                       independent_visible_windows=len(points),
-                       median_verified_snr_db=float(np.median(points[:, 2])))
+        quality.update(level=level, **_sample_quality(points))
         ridges.append(dict(source, event_id=event_id, quality=quality,
             start_s=max(min(e['start_s'] for e in sources), float(points[0, 0] - 0.25)),
             end_s=min(max(e['end_s'] for e in sources), float(points[-1, 0] + 0.25)),

@@ -51,6 +51,10 @@ def test_recorded_fragments_become_one_searchable_ridge_per_harmonic(tmp_path, m
         # Only measured samples are exported, and most of the group is kept.
         measured = set().union(*(samples(tracks[name]) for name in proposal["raw_event_ids"]))
         assert all(samples(event) <= measured for event in members)
+        for event in members:
+            times = [point["time_s"] for point in event["ridge"]]
+            assert event["quality"]["max_observed_gap_s"] == max(np.diff(times))
+            assert event["quality"]["independent_visible_windows"] == len(times)
         report = proposal["shared_curve"]
         assert report["kept_samples"] >= report["group_samples"] / 2
         used = {name for names in report["combined_ridges"].values() for name in names}
