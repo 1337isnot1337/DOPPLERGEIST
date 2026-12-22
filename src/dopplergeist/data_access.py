@@ -21,7 +21,7 @@ import sqlite3
 import sys
 import tarfile
 import time
-from threading import Lock
+from threading import Lock, Thread
 
 import numpy as np
 import pandas as pd
@@ -594,6 +594,25 @@ def _index_workers():
     return max(1, available - 1)
 
 
+def _exit_with_owner(initializer, initargs):
+    """Start a pool worker that ends when the process that owns the pool ends.
+
+    Waiting workers hold both ends of the pool's queue, so a killed owner never
+    closes it for them. Watch the parent's process ID, which changes on Linux
+    and macOS, and Python's handle on the owner, which also works on Windows.
+    """
+    owner, parent_pid = multiprocessing.parent_process(), os.getppid()
+
+    def watch():
+        while os.getppid() == parent_pid and owner.is_alive():
+            time.sleep(1)
+        os._exit(1)
+
+    Thread(target=watch, name="pool-owner-watch", daemon=True).start()
+    if initializer is not None:
+        initializer(*initargs)
+
+
 @contextmanager
 def _index_pool(workers, initializer=None, initargs=()):
     # The parent writes SQLite. Each spawned worker must not start its own
@@ -603,7 +622,7 @@ def _index_pool(workers, initializer=None, initargs=()):
     os.environ.update({name: "1" for name in names})
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
-                                 initializer=initializer, initargs=initargs) as pool:
+                                 initializer=_exit_with_owner, initargs=(initializer, initargs)) as pool:
             yield pool
     finally:
         for name, value in saved.items():
