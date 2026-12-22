@@ -69,3 +69,14 @@ def test_recorded_fragments_become_one_searchable_ridge_per_harmonic(tmp_path, m
         assert used | set(report["unused_ridges"]) == set(proposal["raw_event_ids"])
     saved = json.loads((tmp_path / "discovery/discovery.json").read_text())
     assert [event["event_id"] for event in saved["events"]] == [event["event_id"] for event in events]
+
+
+def test_measured_pause_does_not_remove_one_side_of_a_ridge():
+    # The fundamental of this group pauses from 2122 to 2126 s in the reference recording.
+    data = Path(__file__).parent / "data/real-search-workloads.json"
+    group = [event for event in json.loads(data.read_text())["events"]
+             if event["harmonic_group_id"] == "harmonics-0011"]
+    ridges, _ = advanced_discovery.reconcile_group(group)
+    fundamental = next(event for event in ridges if event["event_id"] == "event-0011")
+    assert fundamental["ridge"][-1]["time_s"] > 2126
+    assert fundamental["ridge"][0]["time_s"] < 2122
