@@ -1390,6 +1390,15 @@ _CURVE_TOLERANCE = (0.006, 0.015)
 _CURVE_SAME_LEVEL = 0.008
 _CURVE_MIN_KEPT = 0.5
 _CURVE_MIN_SAMPLES = 5
+# Following a curve past its last ridge: 1 s spectra every half second.
+_FOLLOW_MAX_S = 60.0
+_FOLLOW_GAP_S = 5.0
+_FOLLOW_SEARCH = 0.010
+_FOLLOW_AGREEMENT = 0.005
+_FOLLOW_MAX_RATE = 0.02
+_FOLLOW_SNR_DB = 8.0
+_FOLLOW_SHARE = 0.3
+_FOLLOW_VISIBLE = 0.3
 # Diagnostics of one tracked ridge that no longer describe a combined ridge.
 _TRACK_DIAGNOSTICS = ('support_fraction', 'fragment_count', 'max_observed_gap_s', 'frequency_drop_hz',
                       'harmonic_count', 'fractional_excursion', 'variation_ratio', 'moving_fraction',
@@ -1501,6 +1510,16 @@ def shared_curve(events):
     return dict(pieces=kept, time_s=grid[known], log_curve=curve[known])
 
 
+def _sample_quality(points):
+    """Quality fields that describe the samples of a combined ridge."""
+    t, f, w = np.asarray(points, dtype=float).T
+    ends = max(3, len(f) // 6)
+    return dict(support_fraction=len(t) / (np.ptp(t) / 0.5 + 1), independent_visible_windows=len(t),
+                max_observed_gap_s=float(np.max(np.diff(t))),
+                frequency_drop_hz=float(np.median(f[:ends]) - np.median(f[-ends:])),
+                median_verified_snr_db=float(np.median(w)))
+
+
 def reconcile_group(events):
     """Replace one group's overlapping fragments by one measured ridge per harmonic.
 
@@ -1533,9 +1552,7 @@ def reconcile_group(events):
             event_id += f'-level-{len(ridges) + 1}'
         combined[event_id] = sorted(e['event_id'] for e in sources)
         quality = {k: v for k, v in source['quality'].items() if k not in _TRACK_DIAGNOSTICS}
-        quality.update(level=level, support_fraction=len(points) / (np.ptp(points[:, 0]) / 0.5 + 1),
-                       independent_visible_windows=len(points),
-                       median_verified_snr_db=float(np.median(points[:, 2])))
+        quality.update(level=level, **_sample_quality(points))
         ridges.append(dict(source, event_id=event_id, quality=quality,
             start_s=max(min(e['start_s'] for e in sources), float(points[0, 0] - 0.25)),
             end_s=min(max(e['end_s'] for e in sources), float(points[-1, 0] + 0.25)),
@@ -1553,3 +1570,126 @@ def reconcile_group(events):
         kept_samples=sum(len(p['points']) for p in model['pieces']),
         group_samples=sum(len(e['ridge']) for e in events),
         scope='Shared acoustic shape only; source identity and physical motion unverified')
+
+
+class _HalfSecondSpectra:
+    """Power spectra in dB of one second around 0.25 + 0.5 n seconds, on demand."""
+
+    def __init__(self, recording):
+        self.samples = np.memmap(recording.samples_path, dtype='<f4', mode='r')
+        self.rate = recording.metadata['sample_rate_hz']
+        self.window = np.hanning(self.rate + 1)[:-1].astype(np.float32)
+        self.ceiling_hz = 0.95 * min(self.rate / 2, getattr(recording, 'source_nyquist_hz', None) or np.inf)
+        self.columns = {}
+
+    def column(self, index):
+        """Spectrum of frame ``index`` with 1 Hz bins, or None outside the recording."""
+        if index not in self.columns:
+            first = round((0.25 + 0.5 * index) * self.rate) - self.rate // 2
+            inside = first >= 0 and first + self.rate <= len(self.samples)
+            self.columns[index] = 10 * np.log10(np.maximum(np.abs(rfft(
+                self.samples[first:first + self.rate] * self.window)) ** 2, 1e-30)) if inside else None
+        return self.columns[index]
+
+    def peak(self, index, frequency_hz):
+        """Strongest local peak near a frequency as ``(frequency, dB above its surroundings)``."""
+        column = self.column(index)
+        if column is None or not 20 <= frequency_hz * (1 + _FOLLOW_SEARCH) < self.ceiling_hz:
+            return None
+        radius = max(1.0, _FOLLOW_SEARCH * frequency_hz)
+        first, last = int(np.ceil(frequency_hz - radius)), int(frequency_hz + radius)
+        k = first + int(np.argmax(column[first:last + 1]))
+        if column[k] < column[k - 1] or column[k] < column[k + 1]:
+            return None
+        spread = int(max(12, 0.05 * frequency_hz))
+        around = np.concatenate([column[max(0, k - spread):k - 2], column[k + 3:k + spread + 1]])
+        before, here, after = column[k - 1:k + 2]
+        bend = before - 2 * here + after
+        offset = float(np.clip(0.5 * (before - after) / bend, -0.5, 0.5)) if bend < 0 else 0.0
+        return k + offset, float(here - np.median(around))
+
+
+def _measure_shift(spectra, frame, levels, shift):
+    """Common frequency shift of the harmonics in one frame, and their peaks."""
+    found = {}
+    for name, level in levels.items():
+        peak = spectra.peak(frame, float(np.exp(level + shift)))
+        if peak is not None and peak[1] >= _FOLLOW_SNR_DB:
+            found[name] = peak
+    if not found:
+        return None, {}
+    shifts = {name: float(np.log(peak[0])) - levels[name] for name, peak in found.items()}
+    centre, _ = _common_level(np.array(list(shifts.values())), _FOLLOW_AGREEMENT)
+    return centre, {name: peak for name, peak in found.items()
+                    if abs(shifts[name] - centre) <= max(_FOLLOW_AGREEMENT, 0.5 / peak[0])}
+
+
+def _follow(spectra, levels, times, curve, direction):
+    """Continue a shared curve past one end while its harmonics still agree.
+
+    ``levels`` maps a ridge to its log-frequency level. Returns
+    ``{frame: {ridge: (frequency, dB)}}`` for the added frames.
+    """
+    ends = np.argsort(-direction * times)[:10]
+    recent = [(float(times[k]), float(curve[k])) for k in ends]
+    # Only harmonics visible at the end of the measured curve can be followed.
+    visible = [name for time, shift in recent
+               for name in _measure_shift(spectra, round((time - 0.25) / 0.5), levels, shift)[1]]
+    levels = {name: level for name, level in levels.items()
+              if visible.count(name) >= _FOLLOW_VISIBLE * len(recent)}
+    if len(levels) < 2:
+        return {}
+    needed = max(2, int(np.ceil(_FOLLOW_SHARE * len(levels))))
+    last = frame = round((recent[0][0] - 0.25) / 0.5)
+    added = {}
+    while (abs(frame - last) * 0.5 < _FOLLOW_GAP_S and len(added) * 0.5 < _FOLLOW_MAX_S):
+        frame += direction
+        if spectra.column(frame) is None:
+            break
+        t, shifts = np.array(recent[:10]).T
+        rate = float(np.clip(np.polyfit(t, shifts, 1)[0], -_FOLLOW_MAX_RATE, _FOLLOW_MAX_RATE)) if len(t) > 3 else 0.0
+        time = 0.25 + 0.5 * frame
+        shift, found = _measure_shift(spectra, frame, levels,
+                                      float(np.median(shifts) + rate * (time - np.median(t))))
+        if len(found) >= needed:
+            recent.insert(0, (time, shift))
+            added[frame] = found
+            last = frame
+    return added
+
+
+def extend_group(ridges, recording):
+    """Follow a combined group's harmonics past the ends of its measured curve.
+
+    Weak tones are often too faint for a ridge of their own but still visible at
+    the frequencies the other harmonics predict. A frame is added only when at
+    least two harmonics, and three in ten of those visible at the end of the
+    curve, have a measured peak at the same frequency shift. Returns the ridges
+    and the number of added frames.
+    """
+    if len(ridges) < 2 or any('episode_frequency_scale' not in e['quality'] for e in ridges):
+        return ridges, 0
+    levels = {k: float(np.log(e['quality']['episode_frequency_scale'])) for k, e in enumerate(ridges)}
+    samples = defaultdict(list)
+    for k, event in enumerate(ridges):
+        for time, frequency, _ in ridge(event):
+            samples[round((time - 0.25) / 0.5)].append(np.log(frequency) - levels[k])
+    frames = np.array(sorted(samples))
+    curve = median_filter(np.array([np.median(samples[k]) for k in frames]), size=3, mode='nearest')
+    spectra = _HalfSecondSpectra(recording)
+    added = {}
+    for direction in (-1, 1):
+        added.update(_follow(spectra, levels, 0.25 + 0.5 * frames, curve, direction))
+    if not added:
+        return ridges, 0
+    extended = []
+    for k, event in enumerate(ridges):
+        points = [dict(time_s=0.25 + 0.5 * frame, frequency_hz=float(found[k][0]), weight=float(found[k][1]))
+                  for frame, found in added.items() if k in found]
+        path = sorted(event['ridge'] + points, key=lambda p: p['time_s'])
+        frequencies = [p['frequency_hz'] for p in path]
+        quality = dict(event['quality'], **_sample_quality([[p['time_s'], p['frequency_hz'], p['weight']] for p in path]))
+        extended.append(dict(event, ridge=path, quality=quality,
+            start_s=min(event['start_s'], path[0]['time_s'] - 0.25), end_s=max(event['end_s'], path[-1]['time_s'] + 0.25),
+            band_hz=[min(event['band_hz'][0], *frequencies), max(event['band_hz'][1], *frequencies)]))
+    return extended, len(added)
