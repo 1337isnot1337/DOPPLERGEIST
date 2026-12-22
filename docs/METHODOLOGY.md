@@ -45,6 +45,14 @@ initial filtering the code calculates segment-wise minima of a densely sampled
 trajectory; full scoring evaluates a cubic Hermite trajectory directly. Imported
 flight gaps are split and no extrapolation is permitted.
 
+Reported positions are off by several metres. A curve through every one of them
+would turn that into false speed: 10 m between samples a second apart is 15 m/s in
+mid-interval. The flight index therefore estimates positions and velocities of a
+segment together, assuming random acceleration and independent sample errors, and
+gives little weight to samples that disagree with the rest. If more than 5% of a
+segment's samples (and more than three) end up over 100 m from the estimate, the
+reported samples are used unchanged.
+
 ## Reproduction choices and limits
 
 - An equal-area CONUS grid (EPSG:5070) replaces the video's unspecified grid CRS.

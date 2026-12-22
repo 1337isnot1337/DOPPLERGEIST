@@ -659,9 +659,8 @@ def _flight_segments(flight, rows, max_gap_s, namespace):
         if len(chunk) < 3:
             continue
         name = flight + (f"@{namespace}" if namespace else "") + (f":{index}" if groups.max() else "")
-        velocity, _ = _segment_velocity(chunk)
-        track = Track(name, chunk.time_s.to_numpy(), chunk.lat.to_numpy(), chunk.lon.to_numpy(),
-                      chunk.alt_m.to_numpy(), "", velocity)
+        lat, lon, altitude, velocity, _ = _segment_motion(chunk)
+        track = Track(name, chunk.time_s.to_numpy(), lat, lon, altitude, "", velocity)
         payload = gzip.compress(chunk.to_json(orient="records", double_precision=15).encode(), compresslevel=6, mtime=0)
         segments.append((name, float(chunk.time_s.iloc[0]), float(chunk.time_s.iloc[-1]),
                          payload, hashlib.sha256(payload).hexdigest(), _continuous_bounds(track)))
