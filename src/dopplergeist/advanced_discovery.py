@@ -302,9 +302,10 @@ def dp_front(recording, variant):
                 accepted = 0
                 rejected = {}
                 last_score = None
+                image = np.asfortranarray(image)  # One frame after another, as the path search reads it.
+                sequences = _CurvedSequences(image.T, hop, bins_per_octave) if variant.startswith('ridge_dp_accel') else None
                 for iteration in range(32):
-                    solver = best_sequence_curved if variant.startswith('ridge_dp_accel') else best_sequence
-                    score, path = solver(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
+                    score, path = sequences.best() if sequences else best_sequence(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
                     last_score = score
                     if score < 25.0:
                         break
@@ -312,6 +313,8 @@ def dp_front(recording, variant):
                     z = image[rows, cols].copy()
                     for off in range(-2, 3):
                         image[np.clip(rows + off, 0, len(centres) - 1), cols] = -4.0
+                    if sequences:
+                        sequences.changed(cols, rows - 2, rows + 2)
                     strong = np.flatnonzero(z > 1.0)
                     if len(strong) < 6:
                         rejected['few_observations'] = rejected.get('few_observations', 0) + 1
@@ -374,6 +377,7 @@ def dp_front(recording, variant):
                         eid = f'dp-{chunk}-{window}-{band}-{iteration}-{len(events)}'
                         events.append(dict(event_id=eid, start_s=max(0.0, float(tt[0] - window / 2)), end_s=min(recording.metadata['duration_s'], float(tt[-1] + window / 2)), band_hz=[float(max(0.01, ff.min() - 2 / window)), float(ff.max() + 2 / window)], ridge=[dict(time_s=float(x), frequency_hz=float(y), weight=float(z)) for x, y, z in a], quality=dict(sequence_score=score, mean_foreground=float(np.mean(ww)), median_local_snr_db=float(np.median(snrs)), moving_vs_flat_db=float(np.mean(flat)), frequency_resolution_hz=1 / window, window_s=window, hop_s=hop, fractional_excursion=excursion, variation_ratio=variation, moving_fraction=moving, support_fraction=support)))
                         accepted += 1
+                sequences = None  # Free the states before the next band needs its own.
                 diagnostics.append(dict(chunk_start_s=start, window_s=window, band_hz=[low, high], accepted_tracks=accepted, rejections=rejected, last_sequence_score=last_score, iteration_limit=32, budget_reached=iteration == 31 and last_score >= 25.0))
     return (events, diagnostics)
 
@@ -565,6 +569,130 @@ def best_sequence_curved(image, hop, bins_per_octave=144, bias=1.5):
         v += change
         t -= 1
     return (float(score), np.asarray(path[::-1], dtype=int))
+
+@njit(cache=True, fastmath={'nnan', 'nsz'})
+def _update_curved_states(image, maximum_velocity, bias, state, peak, changed_from, changed_to):
+    """Bring every ``_curved_forward`` state up to date after image cells changed.
+
+    Frame ``t`` changed in rows ``changed_from[t]:changed_to[t]``. A state depends
+    on the image cell and three states of the frame before, so only rows in reach
+    of a change are recomputed, with the same double precision subtractions. The
+    two flags allow vector maxima; they never reorder or fuse the arithmetic.
+    """
+    nt, nf = image.shape
+    nv = 2 * maximum_velocity + 1
+    before_start = np.zeros((nv, nf), np.float32)
+    fresh = np.empty(nf, np.float32)
+    first_changed, last_changed = nf, 0
+    for t in range(nt):
+        low, high = changed_from[t], changed_to[t]
+        if first_changed < last_changed:
+            low = min(low, max(0, first_changed - maximum_velocity))
+            high = max(high, min(nf, last_changed + maximum_velocity))
+        first_changed, last_changed = nf, 0
+        if low >= high:
+            continue
+        previous = state[t - 1] if t else before_start
+        for v in range(nv):
+            velocity = v - maximum_velocity
+            first = max(low, velocity)
+            last = min(high, nf + velocity)
+            count = last - first
+            if count <= 0:
+                continue
+            penalty = 0.03 * abs(velocity)
+            kept = previous[v, first - velocity:last - velocity]
+            slower = previous[v - 1 if v else 1, first - velocity:last - velocity]
+            faster = previous[v + 1 if v + 1 < nv else nv - 2, first - velocity:last - velocity]
+            cells = image[t, first:last]
+            stored = state[t, v, first:last]
+            for i in range(count):
+                turned = max(slower[i], faster[i]) - 0.8 - penalty
+                straight = kept[i] - 0.0 - penalty
+                fresh[i] = cells[i] - bias + max(max(turned, straight), 0.0)
+            start, stop = 0, count
+            while start < stop and fresh[start] == stored[start]:
+                start += 1
+            if start == stop:
+                continue
+            while fresh[stop - 1] == stored[stop - 1]:
+                stop -= 1
+            for i in range(start, stop):
+                stored[i] = fresh[i]
+            first_changed = min(first_changed, first + start)
+            last_changed = max(last_changed, first + stop)
+        if first_changed < last_changed:
+            top = np.float32(-np.inf)
+            for v in range(nv):
+                for value in state[t, v]:
+                    top = max(top, value)
+            peak[t] = top
+
+
+@njit(cache=True)
+def _trace_curved_states(state, maximum_velocity, peak):
+    """Follow the best path back, reading each transition from the stored states."""
+    nt, nv, nf = state.shape
+    t = 0
+    for candidate in range(1, nt):
+        if peak[candidate] > peak[t]:
+            t = candidate
+    score = peak[t]
+    j, v = 0, 0
+    while state[t, v, j] != score:
+        v += 1
+        if v == nv:
+            j, v = j + 1, 0
+    path = np.empty((t + 1, 2), np.int64)
+    length = 0
+    while True:
+        path[length] = t, j
+        length += 1
+        velocity = v - maximum_velocity
+        k = j - velocity
+        if t == 0 or k < 0 or k >= nf:
+            break
+        penalty = 0.03 * abs(velocity)
+        best, choice = 0.0, 127
+        for change in (-1, 0, 1):
+            if 0 <= v + change < nv:
+                value = state[t - 1, v + change, k] - 0.8 * abs(change) - penalty
+                if value > best:
+                    best, choice = value, change
+        if choice == 127:
+            break
+        t, j, v = t - 1, k, v + choice
+    return score, path[:length][::-1].copy()
+
+
+class _CurvedSequences:
+    """``best_sequence_curved`` for one image whose best path is erased and searched again.
+
+    The states of the previous search are kept (about 60 MB for a 120 s chunk), so
+    each further search recomputes only what the erased cells could influence.
+    ``frames`` is read again on every search; report its changes with ``changed``.
+    """
+
+    def __init__(self, frames, hop, bins_per_octave=144, bias=1.5):
+        rate = 0.05 if bins_per_octave > 144 else 0.3
+        self.frames, self.bias = frames, bias
+        self.velocity = max(2, int(np.ceil(rate * hop * bins_per_octave / np.log(2.0))))
+        nt, self.nf = frames.shape
+        self._state = np.full((nt, 2 * self.velocity + 1, self.nf), -np.inf, np.float32)
+        self._peak = np.full(nt, -np.inf, np.float32)
+        self._from, self._to = np.zeros(nt, np.int64), np.full(nt, self.nf, np.int64)
+
+    def best(self):
+        _update_curved_states(self.frames, self.velocity, self.bias, self._state, self._peak, self._from, self._to)
+        self._from[:], self._to[:] = self.nf, 0
+        score, path = _trace_curved_states(self._state, self.velocity, self._peak)
+        return float(score), path
+
+    def changed(self, frames, first_rows, last_rows):
+        """Record that ``first_rows..last_rows`` (inclusive) changed in each listed frame."""
+        self._from[frames] = np.maximum(first_rows, 0)
+        self._to[frames] = np.minimum(last_rows + 1, self.nf)
+
 
 class _VerificationSpectra:
     """The same independent windows, read on demand with four bounded blocks."""
