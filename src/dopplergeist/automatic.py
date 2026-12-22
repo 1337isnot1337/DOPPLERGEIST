@@ -1014,6 +1014,7 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
     # cache. Profile's internal refinements share its scope; other calls do not.
     refine_candidate = _cache_ridge_fits(refine_candidate)
     profile_candidate = _cache_ridge_fits(profile_candidate)
+    from .tiled_search import spread_rows
     raw = list(search.get("ranked", []))
     refined, refinement_failures = [], []
     window = state["recording"]["time_window"]
@@ -1052,18 +1053,15 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
 
     retained_keys = {mode_key(row) for row in raw}
     refined_keys = set()
-    seen, track_sets = set(), {}
+    track_sets = {}
     best_refined_score = -math.inf
-    finalist_limit = max(0, int(config.get("refine_finalists", 5)))
-    finalist_total = min(finalist_limit, len({mode_key(row) for row in raw}))
-    for row in raw:
+    # Refinement moves a finalist by up to its radius, so closer rows of the same
+    # aircraft would end at the same place.
+    finalists = spread_rows(raw, max(0, int(config.get("refine_finalists", 5))),
+                            config.get("refine_radius_m", 500.0))
+    finalist_total = len(finalists)
+    for finalist_index, row in enumerate(finalists, 1):
         key = mode_key(row)
-        if key in seen:
-            continue
-        seen.add(key)
-        if len(seen) > config.get("refine_finalists", 5):
-            break
-        finalist_index = len(seen)
 
         def report_finalist_progress(fraction, **fields):
             if finalist_total <= 0:

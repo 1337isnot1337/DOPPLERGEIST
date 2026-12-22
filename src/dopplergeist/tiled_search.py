@@ -150,6 +150,39 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
     return kept
 
 
+def spread_rows(rows, limit, reach_m):
+    """Choose up to ``limit`` rows to refine, from different places and aircraft.
+
+    ``rows`` are ordered best first. A row within ``reach_m`` of a chosen row of
+    the same aircraft is left out, because refining that one covers its place.
+    Half of the choices (rounded down) go to aircraft that have none yet. A
+    flyover often fits a wrong aircraft over a wide area, whose rows would
+    otherwise take every place before the right aircraft is refined at all.
+    """
+    places, leaders, points = [], {}, {}
+    for index, row in enumerate(rows):
+        flights = tuple(row["flight_ids"])
+        near = points.setdefault((flights, tuple(row.get("event_indices", ()))), [])
+        if any(_distance_m(row, other) <= reach_m for other in near):
+            continue
+        near.append(row)
+        places.append(index)
+        leaders.setdefault(frozenset(flights), index)
+    chosen = places[:limit - limit // 2]
+    covered = {frozenset(rows[index]["flight_ids"]) for index in chosen}
+    chosen += [index for flights, index in leaders.items() if flights not in covered][:limit // 2]
+    rest = sorted(set(places) - set(chosen))
+    chosen += rest[:limit - len(chosen)]
+    return [rows[index] for index in sorted(chosen)]
+
+
+def _distance_m(first, second):
+    """Distance between two nearby rows, accurate to well under 1 % within 100 km."""
+    north = math.radians(second["lat"] - first["lat"])
+    east = math.radians((second["lon"] - first["lon"] + 180) % 360 - 180)
+    return 6371008.8 * math.hypot(north, east * math.cos(math.radians((first["lat"] + second["lat"]) / 2)))
+
+
 def _grid_extent(bounds, spacing_m, crs):
     forward = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     left, bottom, right, top = forward.transform_bounds(*bounds, densify_pts=101)
@@ -1314,14 +1347,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     fine_stages = 0
     fine_resumed = 0
     if ranked and budget.refine_spacing_m < budget.spacing_m:
-        chosen, seen = [], set()
-        for row in ranked:
-            approach = (tuple(row["flight_ids"]), tuple(round(t) for t in row["pass_emission_times_s"]))
-            if approach not in seen:
-                chosen.append(row)
-                seen.add(approach)
-            if len(chosen) >= budget.refine_finalists:
-                break
+        # The fine grid reaches one coarse step in every direction from its row.
+        chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
         try:
             fine = budget.refine_spacing_m
             width = math.ceil(budget.spacing_m / fine)
