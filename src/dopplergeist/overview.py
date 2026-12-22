@@ -6,8 +6,8 @@ detected curve groups directly on top of it. Time runs left to right over
 ``0 .. duration_s``. Frequency runs bottom to top on a base-10 logarithmic
 axis: the bottom row is ``f_min`` and the top row is ``f_max``.
 
-The audio file is read through :class:`numpy.memmap` in fixed 120 s slices, so
-peak memory does not grow with recording length. Each slice is measured with
+The audio file is read in fixed 120 s slices, so peak memory does not grow with
+recording length. Each slice is measured with
 :func:`dopplergeist.discovery._spectrum`, which removes the stationary
 per-frequency background, normalizes each frame by its robust (median/MAD)
 noise scale and clips the contrast to ``[-4, 12]``. Contrast is rendered
@@ -124,7 +124,8 @@ def _save_png(path, display):
     palette = (colormaps["magma"](np.linspace(0.0, 1.0, 256))[:, :3] * 255.0 + 0.5).astype(np.uint8)
     image = Image.fromarray(np.flipud(indices), mode="P")
     image.putpalette(palette.reshape(-1).tolist())
-    image.save(path, format="PNG", optimize=True)
+    # Level 6 takes a third of the time of ``optimize`` and adds about 3% to the file.
+    image.save(path, format="PNG", compress_level=6)
 
 
 def _atomic_output(path, writer):
@@ -192,12 +193,12 @@ def write_overview(samples_path, sample_rate_hz, duration_s, output_dir, *, widt
     display = np.zeros((height, width), dtype=np.float32)
     touched = np.zeros(width, dtype=bool)
     row_starts = None
-    samples = np.memmap(source, dtype="<f4", mode="r", shape=(available_samples,))
-    try:
+    with source.open("rb") as samples:
         start = 0
         while start + window_samples <= expected_samples:
             stop = min(start + chunk_samples, expected_samples)
-            chunk = np.array(samples[start:stop], dtype=np.float32, copy=True)
+            samples.seek(start * 4)
+            chunk = np.fromfile(samples, dtype="<f4", count=stop - start)
             finite = np.isfinite(chunk)
             if not finite.all():
                 raise ValueError(f"Non-finite sample at recording index {start + int(np.flatnonzero(~finite)[0])}")
@@ -220,8 +221,6 @@ def write_overview(samples_path, sample_rate_hz, duration_s, output_dir, *, widt
             if stop >= expected_samples:
                 break
             start += step_samples
-    finally:
-        del samples
 
     if row_starts is None:
         raise ValueError("Recording did not yield a single spectrogram frame")
