@@ -558,6 +558,12 @@ refinement; `refine_finalists` (default 5) limits physical sensitivity
 refinement. Unassessed retained approaches prevent an affirmative confidence
 decision.
 
+Both refinement steps choose their starting rows from different places and
+aircraft. A row is left out if a better row of the same aircraft is within one
+coarse grid step (fine grid) or `refine_radius_m` (final refinement). Half of the
+choices go to aircraft that have none yet, so a wrong aircraft that fits a wide
+area cannot take all of them.
+
 Discovery uses fixed detector settings. The settings and measured proposals are
 saved in `discovery/discovery.json`; custom discovery settings are rejected.
 
