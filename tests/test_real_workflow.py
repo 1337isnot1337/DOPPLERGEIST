@@ -4,6 +4,7 @@ The recording and its license are described in
 tests/fixtures/real_lowrate_piston.LICENSE.txt. These checks cover software
 behavior. They say nothing about detection or location accuracy.
 """
+from dataclasses import replace
 import gzip
 from http.client import HTTPConnection
 import io
@@ -14,10 +15,12 @@ import subprocess
 import sys
 import threading
 
+from matplotlib.image import imread
+import numpy as np
 import pytest
 
 from dopplergeist.cli import operator_config
-from dopplergeist.discovery import DiscoverySettings, _write_event_media
+from dopplergeist.discovery import DiscoverySettings, _plot_event, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
 from dopplergeist.event_reviews import apply_review, read_reviews
 from dopplergeist.job_summary import clean_filename, describe_job, list_jobs, result_lines
@@ -99,6 +102,19 @@ def test_viewed_image_matches_the_one_discovery_writes(service, tmp_path):
                                plot_event_details=True, event_audio=False)
     requested = generate_event_image(directory, event["event_id"])
     assert requested.read_bytes() == (tmp_path / media["events"][event["event_id"]]["image"]).read_bytes()
+
+
+def test_curve_below_the_search_band_has_a_visible_image(service, tmp_path):
+    server, job = service
+    directory = server.manager.directory(job["job_id"])
+    event = job["events"][0]
+    points = np.array([[point["time_s"], point["frequency_hz"]] for point in event["ridge"]])
+    settings = replace(DiscoverySettings(), min_frequency_hz=points[:, 1].max() + 20)
+    _plot_event(_load_high_rate(directory / "discovery"), [points], event, settings, tmp_path / "low.png")
+    image = imread(tmp_path / "low.png")
+    height, width, _ = image.shape
+    middle = image[height // 3:height // 2, width // 3:width // 2, :3]
+    assert len(np.unique(middle.reshape(-1, 3), axis=0)) > 20
 
 
 def test_image_setting_must_be_a_boolean(tmp_path):
