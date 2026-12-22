@@ -100,9 +100,10 @@ dopplergeist analyze path/to/recording.mp3 \
   --online --max-runtime 21600
 ```
 
-To check progress after the job ID is printed:
+The command shows its progress and ends with a short summary. Scripts get the complete result as JSON. To list saved jobs, or to follow one from another terminal:
 
 ```bash
+dopplergeist jobs --jobs jobs
 dopplergeist job JOB_ID --jobs jobs --watch
 ```
 

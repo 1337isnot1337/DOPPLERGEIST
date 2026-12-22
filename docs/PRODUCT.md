@@ -83,6 +83,7 @@ dopplergeist analyze recording.mp3 --jobs jobs --online --max-runtime 14400 \
   --time-source 'Your evidence for this recording time'
 dopplergeist search JOB_ID --jobs jobs --start-utc "$RECORDING_START_UTC_MIN" \
   --end-utc "$RECORDING_START_UTC_MAX" --time-source 'Your evidence for this recording time'
+dopplergeist jobs --jobs jobs
 dopplergeist job JOB_ID --jobs jobs
 dopplergeist job JOB_ID --jobs jobs --watch --interval 10
 dopplergeist cancel JOB_ID
@@ -113,7 +114,7 @@ sea and border areas of neighboring countries; use independently justified
 `--bounds` for a regional search.
 
 `analyze` prints the job ID and a monitor command to standard error as soon as
-the upload is queued. Search progress is based on completed grid work and is
+the upload is queued, then shows its progress there. Search progress is based on completed grid work and is
 persisted after a 2.5 percentage-point increase or at least every 15 seconds
 when another tile completes. A single long-running tile cannot report partial
 work it has not completed. The CLI and upload UI hide the percentage when an
@@ -129,7 +130,9 @@ pending leaves or evidence that the search is converging. Remotely staged work
 appears after it is imported. Pressing Ctrl-C stops the watcher without
 cancelling the analysis.
 
-Direct `analyze` and `resume --jobs` print the terminal result as JSON and exit
+Direct `analyze`, `search` and `resume --jobs` print a short summary in a terminal
+and the complete result as JSON when the output goes to a pipe or a file. Use
+`--json` to get JSON in a terminal too. `job` and `jobs` work the same way. They exit
 with status 1 for a failed job or 130 for cancellation. They exit 0 for
 `succeeded`, `needs_input`, or `inconclusive`: a zero exit status means the
 command completed, not that a location was established. Automation must inspect
@@ -322,11 +325,15 @@ available for saved jobs and API clients: it starts a new job with
 ## HTTP surface
 
 - `GET /api/capabilities`: declared coverage, upload/work limits, and whether a flight provider and online acquisition are configured.
+- `GET /api/jobs?limit=20`: the newest saved jobs (1 to 200) as
+  `{"jobs": [...]}`, each with its file name, submission time, status, duration,
+  recording time and area. Events and candidates are left out.
 - `POST /api/jobs`: raw audio bytes with `Content-Type: application/octet-stream`,
-  `Content-Length`, optional `X-Filename`, and `X-Dopplergeist-Request` containing
+  `Content-Length`, optional `X-Filename` (percent-encoded; saved as the job's display name), and `X-Dopplergeist-Request` containing
   the shared request JSON **without** `audio_path`. The server saves the upload
   and sets that path. Returns HTTP 202 and a shared queued `JobResult`.
-- `GET /api/jobs/{id}`: the current shared `JobResult`.
+- `GET /api/jobs/{id}`: the current shared `JobResult`, with the saved `filename` and
+  `submitted_at` added for display.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
 - `POST /api/jobs/{id}/search`: search a stopped job's recording again in a new job.
   JSON body with optional `time_window` and `search`, in the same form as the
@@ -338,6 +345,7 @@ available for saved jobs and API clients: it starts a new job with
 - `GET /api/jobs/{id}/artifacts/{path}`: download one artifact. Private operator
   configuration is excluded. Paths cannot escape the job directory. PNG, SVG,
   WAV, MP3, FLAC, M4A and OGG artifacts are served inline; other files download.
+  Single byte ranges are supported, so audio players can seek.
 - `POST /api/jobs/{id}/events/{event_id}/audio`: generate that event’s raw and
   band-limited WAVs from `discovery/intake_high`. Optional JSON body
   `{"overwrite": false}`. Returns `{"audio": {...}}`; updates the media index.
