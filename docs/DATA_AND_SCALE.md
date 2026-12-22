@@ -16,6 +16,20 @@ later uploads reuse the derived index without opening/downloading the archive.
 Both older single `.tar` assets and newer split `.tar.aa`/`.tar.ab` assets are read
 through the same streaming archive reader. Existing indexes are filtered before search. Type metadata is discovered in the index's parent cache directories, or can be supplied with `filters.aircraft_type_database`. Tracks with unknown or conflicting type metadata are excluded; without usable classification the search may have no eligible aircraft.
 
+With `flight_index_scope` set to `overview`, the archive reader uses half-hour
+position samples to select aircraft. It reads the entire trace of each
+selected aircraft and applies the same type and track checks as the daily
+index. The selection covers the audible border as well as the search area.
+It adds 90 seconds and a travel allowance at 250 m/s for gaps between
+samples. These allowances cannot guarantee that an aircraft appears in the
+samples. The index records its box, time interval and selection code version.
+It can serve a narrower search, but it cannot establish complete coverage.
+
+If samples are missing, unreadable or more than a minute apart, the reader
+uses the daily index. It does the same when no trace matches or when the
+selection would read more than a third of the aircraft. A daily search never
+substitutes an overview index for the full set of confirmed non-jets.
+
 New daily archive indexes prepare traces and compute flight-segment geometry in
 separate processes, using the available CPU cores minus one for the SQLite writer
 (and at least one worker). Queued work is bounded and results are written in

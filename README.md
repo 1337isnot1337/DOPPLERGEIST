@@ -128,6 +128,8 @@ The default country profile is `US` (contiguous United States). Other profiles i
 
 **Data requirements:** ADSB.lol publishes one archive per UTC day, usually by the next morning, starting in March 2023. The six 2026 days we checked were 2.4 to 3.7 GB each, and the search index of a day needs about 2 GB more. A recording near midnight UTC needs two days. Later searches of the same day reuse the data. The application does not limit its disk use.
 
+For a quicker first look at one region, set `"flight_index_scope": "overview"` in the [operator configuration](docs/PRODUCT.md). You still download the full archive. The smaller index can miss flights, so those searches stay inconclusive. The default daily index remains available for a full search.
+
 ### Option C: discover acoustic events without flight data
 
 ```bash

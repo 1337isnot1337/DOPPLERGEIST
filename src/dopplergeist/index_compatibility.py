@@ -3,6 +3,11 @@
 # Listed source revisions have been checked against recorded observations;
 # unlisted edits disable the prepared-track fast path.
 PREPARED_DATA_ACCESS_EQUIVALENCE = {
+    # Overview selection changes which traces reach the decoder. Daily indices
+    # from this revision contain the same normalized segments and prepared bytes.
+    "fa9928c44bd54dc6c3608d5ecfd90364a777bc95dbb9dc0b0cb58164ebce8a01": (
+        "e626b8d277144e642d2683a45ec201e98ea468e484a4a7700e855c745cca9f34",
+    ),
     # Native staging compression preserves normalized rows, segment payloads,
     # bounds and prepared bytes; the arbitrary-order builder is unchanged.
     "97950190d64494f018dec77665fe216b9784ae56381f022eaf4335dbac630263": (

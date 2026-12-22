@@ -14,6 +14,11 @@ does not relicense them, and contains no blanket license for third-party data.
   daily release `v2026.09.08-planes-readsb-staging-0`. The archive is distributed
   under ODbL; derived Parquet files retain that provenance. The upstream release
   metadata and ingestion reports are included.
+- The [17 May 2026 ADSB.lol release](https://github.com/adsblol/globe_history_2026/releases/tag/v2026.05.17-planes-readsb-staging-0)
+  supplies the archive reader tests in `tests/data/flight-archive-2026-05-17`.
+  This ODbL excerpt retains ten confirmed non-jet traces around the test
+  window and 593 positions from overview 35. Only the retained records and
+  their step offsets are stored. The type lookup excerpt comes from tar1090-db.
 - **Aircraft types:** [tar1090-db](https://github.com/wiedehopf/tar1090-db),
   `db/icao_aircraft_types.js`. The downloaded dictionary and normalized CSV are kept.
   [readsb format documentation](https://github.com/wiedehopf/readsb/blob/dev/README-json.md)

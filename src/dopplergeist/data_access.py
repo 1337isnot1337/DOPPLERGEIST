@@ -427,8 +427,15 @@ class SplitReader(io.RawIOBase):
         super().close()
 
 
-def _archive_members(paths, max_member_bytes):
+def _archive_members(paths, max_member_bytes, spans=None):
+    """Yield every trace of an archive, or only those at the given ``(offset, size)``."""
     try:
+        if spans is not None:
+            from .flight_area import read_spans
+            if any(size > max_member_bytes for _, size in spans):
+                raise DataUnavailable("Oversized trace member")
+            yield from read_spans(paths, spans)
+            return
         with io.BufferedReader(SplitReader(paths)) as stream:
             with tarfile.open(fileobj=stream, mode="r|*") as archive:
                 for member in archive:
@@ -632,7 +639,7 @@ def _index_pool(workers, initializer=None, initargs=()):
 
 
 def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 * 1024,
-                    progress_callback=None, segments=None):
+                    progress_callback=None, segments=None, spans=None):
     """Prepare confirmed non-jet archive rows with bounded parallelism."""
     if workers is None:
         workers = _index_workers()
@@ -640,7 +647,7 @@ def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 *
         raise ValueError("workers must be a positive integer")
 
     def results():
-        members = _archive_members(paths, max_member_bytes)
+        members = _archive_members(paths, max_member_bytes, spans)
         if workers == 1:
             for raw in members:
                 yield _archive_batch(raw, class_map, max_member_bytes, segments)
@@ -1103,15 +1110,18 @@ class FlightIndex:
 
     @classmethod
     def build_archive(cls, path, archives, *, class_map, max_gap_s=30.0, max_flight_samples=250000,
-                      progress_callback=None, **kwargs):
+                      progress_callback=None, spans=None, **kwargs):
         """Index a native daily archive, which holds each aircraft's day in one member.
+
+        ``spans`` limits the index to the traces at these places in the archive.
 
         Workers finish an aircraft's index rows as soon as they have decoded it,
         so no normalized sample is written to disk, read back or parsed again.
         An archive that repeats an aircraft uses the ordinary staged build.
         """
         def frames(segments=None):
-            return archive_staging(archives, class_map, progress_callback=progress_callback, segments=segments)
+            return archive_staging(archives, class_map, progress_callback=progress_callback, segments=segments,
+                                   spans=spans)
 
         kwargs.update(class_map=class_map, max_gap_s=max_gap_s, max_flight_samples=max_flight_samples,
                       prepared=True, progress_callback=progress_callback)
@@ -1247,11 +1257,16 @@ class FlightIndex:
                     samples += len(track.time)
                     yield track
 
-    def coverage_for(self, bounds, time_range):
+    def contains_scope(self, bounds, time_range):
+        """A cached search can contain this window without having seen every aircraft."""
         source = self.report["coverage"]
         box, times = source["bounds"], source["time_range_s"]
-        complete = (box[0] <= bounds[0] <= bounds[2] <= box[2] and box[1] <= bounds[1] <= bounds[3] <= box[3]
-                    and times[0] <= time_range[0] <= time_range[1] <= times[1]
+        return (box[0] <= bounds[0] <= bounds[2] <= box[2] and box[1] <= bounds[1] <= bounds[3] <= box[3]
+                and times[0] <= time_range[0] <= time_range[1] <= times[1])
+
+    def coverage_for(self, bounds, time_range):
+        source = self.report["coverage"]
+        complete = (self.contains_scope(bounds, time_range) and "overview_sha256" not in source
                     and (source.get("all_aircraft", False) or source.get("aircraft_policy") == "confirmed_nonjet"))
         return {"requested_bounds": list(bounds), "requested_time_range_s": list(time_range),
                 "source": source, "scope_complete": bool(complete), "receiver_completeness_known": False,
@@ -1282,7 +1297,8 @@ class FlightCache:
                     raise DataUnavailable(f"Could not read the list of public flight archives for {day}: {error}") from error
         raise DataUnavailable(f"No public flight archive was found for {day}. A day's archive appears on the following day.")
 
-    def acquire_day(self, day, *, provider=None, prepare_scope=None, progress_callback=None):
+    def acquire_day(self, day, *, provider=None, prepare_scope=None, area=None, progress_callback=None):
+        """Prefer a daily index. With area=(bounds, times), allow a partial overview index."""
         from . import tracks as normalizer
         day = date.fromisoformat(day)
         # Some days have only the second archive. Prefer the one that is already saved.
@@ -1299,35 +1315,52 @@ class FlightCache:
         directory = self.root / day.isoformat() / provider
         directory.mkdir(parents=True, exist_ok=True)
         normalizer_hash = sha256(normalizer.__file__)
+        start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
         index = directory / f"nonjet-v{INDEX_VERSION}-{normalizer_hash[:12]}.sqlite"
-        if index.exists():
-            existing = FlightIndex(index)
-            if (existing.report.get("coverage", {}).get("aircraft_policy") != "confirmed_nonjet"
-                    or existing.report.get("jets_excluded") is not True):
-                raise DataUnavailable("Cached flight index does not establish confirmed non-jet scope")
+
+        def cached(path, expected_hash, overview=None):
+            existing = FlightIndex(path)
+            report = existing.report
+            source = report.get("coverage", {})
+            if (not isinstance(source, dict) or report.get("index_version") != INDEX_VERSION
+                    or report.get("normalizer_sha256") != expected_hash
+                    or source.get("aircraft_policy") != "confirmed_nonjet"
+                    or report.get("jets_excluded") is not True or source.get("all_aircraft") is not False
+                    or source.get("release_tag") != tag or source.get("overview_sha256") != overview):
+                raise DataUnavailable("Cached flight index metadata mismatch")
+            try:
+                if overview is None:
+                    if not existing.coverage_for((-180, -90, 180, 90), (start, start + 86400))["scope_complete"]:
+                        raise DataUnavailable("Daily flight index has incomplete coverage")
+                else:
+                    if not start <= source["time_range_s"][0] <= source["time_range_s"][1] <= start + 86400:
+                        raise DataUnavailable("Overview index has the wrong date")
+                    if not existing.contains_scope(bounds, times):
+                        return None
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                raise DataUnavailable("Invalid cached flight coverage") from error
             if progress_callback:
-                progress_callback(phase="cached_flight_index", rows=existing.report.get("rows", 0),
-                                  segments=existing.report.get("segments", 0))
+                progress_callback(phase="cached_flight_index", rows=report.get("rows", 0),
+                                  segments=report.get("segments", 0))
             return existing
-        for old_hash in _EQUIVALENT_NORMALIZERS.get(normalizer_hash, ()):
-            old_index = directory / f"nonjet-v{INDEX_VERSION}-{old_hash[:12]}.sqlite"
-            if old_index.exists():
-                existing = FlightIndex(old_index)
-                start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
-                try:
-                    full_day = existing.coverage_for((-180, -90, 180, 90), (start, start + 86400))["scope_complete"]
-                except (KeyError, TypeError, ValueError):
-                    full_day = False
-                if (existing.report.get("index_version") != INDEX_VERSION or
-                        existing.report.get("normalizer_sha256") != old_hash or
-                        existing.report.get("coverage", {}).get("aircraft_policy") != "confirmed_nonjet" or
-                        existing.report.get("jets_excluded") is not True or
-                        existing.report.get("coverage", {}).get("release_tag") != tag or not full_day):
-                    raise DataUnavailable("Compatible flight index metadata mismatch")
-                if progress_callback:
-                    progress_callback(phase="cached_flight_index", rows=existing.report.get("rows", 0),
-                                      segments=existing.report.get("segments", 0))
-                return existing
+
+        for version in (normalizer_hash, *_EQUIVALENT_NORMALIZERS.get(normalizer_hash, ())):
+            daily = directory / f"nonjet-v{INDEX_VERSION}-{version[:12]}.sqlite"
+            if daily.exists():
+                return cached(daily, version)
+        if area is not None:
+            from . import flight_area
+            bounds = list(area[0])
+            times = [max(area[1][0], start), min(area[1][1], start + 86400)]
+            if (len(bounds) != 4 or not np.isfinite(bounds + times).all() or times[1] < times[0]
+                    or not -180 <= bounds[0] <= bounds[2] <= 180 or not -90 <= bounds[1] <= bounds[3] <= 90):
+                raise ValueError("Invalid overview index bounds or time range")
+            overview_hash = sha256(flight_area.__file__)
+            prefix = f"area-v{INDEX_VERSION}-{normalizer_hash[:12]}-{overview_hash[:12]}"
+            for path in sorted(directory.glob(f"{prefix}-*.sqlite")):
+                existing = cached(path, normalizer_hash, overview_hash)
+                if existing is not None:
+                    return existing
         release_path = directory / "release.json"
         if not release_path.exists():
             if self.offline:
@@ -1352,7 +1385,6 @@ class FlightCache:
                                     digest=digest.split(":", 1)[1] if digest else None, offline=self.offline,
                                     session=self.session, progress_callback=progress_callback,
                                     progress_label=f"Historical flight archive {number}/{len(assets)}"))
-        start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
         coverage = {"bounds": [-180, -90, 180, 90], "time_range_s": [start, start + 86400],
                     "all_aircraft": False, "aircraft_policy": "confirmed_nonjet", "provider": "ADSB.lol", "release_tag": tag,
                     "release_sha256": sha256(release_path), "license": "ODbL", "missing_receiver_data_possible": True}
@@ -1371,9 +1403,17 @@ class FlightCache:
             description = value.get("desc", "") if isinstance(value, dict) else (value[2] if len(value) > 2 else "")
             # ICAO T also covers helicopter turboshafts; keep the family label broad.
             class_map[code] = {"J": "jet", "T": "turbine", "P": "piston"}.get(description[-1:], "unclassified")
-        return FlightIndex.build_archive(index, [s["path"] for s in sources], sources=sources + [type_source],
+        archives, spans = [s["path"] for s in sources], None
+        if area is not None:
+            if progress_callback:
+                progress_callback(phase="selecting_aircraft_in_reach")
+            spans = flight_area.traces_in_reach(archives, start, bounds, times)
+        if spans is not None:
+            coverage.update(bounds=bounds, time_range_s=times, overview_sha256=overview_hash)
+            index = directory / f"{prefix}-{content_hash([bounds, times])[:12]}.sqlite"
+        return FlightIndex.build_archive(index, archives, sources=sources + [type_source],
                                          coverage=coverage, class_map=class_map, prepare_scope=prepare_scope,
-                                         progress_callback=progress_callback)
+                                         progress_callback=progress_callback, spans=spans)
 
 
 class CachedTerrain:
@@ -1546,16 +1586,19 @@ class AcquiredInputs:
 
 def acquire_inputs(request, recording, *, cache_root, index_paths=None, offline=False,
                    terrain_options=None, max_sound_range_m=20000.0, earliest_emission_s=None,
-                   latest_emission_s=None, progress_callback=None):
+                   latest_emission_s=None, progress_callback=None, flight_index_scope="daily"):
     """Contract adapter for orchestration; no hand-prepared Parquet is required.
 
     `index_paths` is an operator-owned explicit offline override, not a user
     search input. Its source scope remains visible. The default obtains complete
-    daily all-type archives once and reuses their disk indexes on later jobs.
+    daily archives and indexes all confirmed non-jets. The opt-in overview
+    mode may miss aircraft and cannot establish complete coverage.
     The optional progress callback reports acquisition activity, not coverage.
     """
     from .contracts import utc_timestamp, validate_request, validate_recording
-    from .geography import profile_for_search
+    from .geography import audible_bounds, profile_for_search
+    if flight_index_scope not in ("daily", "overview"):
+        raise ValueError("flight_index_scope must be daily or overview")
     request, recording = validate_request(request), validate_recording(recording)
     window = request.get("time_window") or recording.get("time_window")
     if window is None:
@@ -1586,8 +1629,10 @@ def acquire_inputs(request, recording, *, cache_root, index_paths=None, offline=
         first, last = (datetime.fromtimestamp(t, timezone.utc).date() for t in times)
         indexes = []
         day = first
+        area = (audible_bounds(bounds, max_sound_range_m), times) if flight_index_scope == "overview" else None
         while day <= last:
             indexes.append(cache.acquire_day(day.isoformat(), prepare_scope=(bounds, times),
+                                             area=area,
                                              progress_callback=progress_callback))
             day += timedelta(days=1)
     options = dict(terrain_options or {})

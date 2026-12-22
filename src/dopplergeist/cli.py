@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 
 OPERATOR_SETTINGS = {
-    "cache_root", "discovery", "filters", "flight_indexes", "max_acquisition_days", "max_distance_m", "offline",
+    "cache_root", "discovery", "filters", "flight_index_scope", "flight_indexes", "max_acquisition_days", "max_distance_m", "offline",
     "plot_event_details", "refine_finalists", "refine_radius_m", "resume_legacy_first_batch", "search_budget",
     "search_workers", "sound_speed_mps", "spectral_comparison", "terrain"}
 
@@ -30,6 +30,8 @@ def operator_config(path, online, saved=None):
     config = json.loads(Path(path).read_text()) if path else dict(saved or {})
     if not isinstance(config, dict):
         raise ValueError("Operator configuration must be a JSON object")
+    if config.get("flight_index_scope", "daily") not in ("daily", "overview"):
+        raise ValueError("flight_index_scope must be daily or overview")
     if path:
         for name in config.keys() - OPERATOR_SETTINGS:
             similar = get_close_matches(name, OPERATOR_SETTINGS, 1)

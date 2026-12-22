@@ -356,7 +356,7 @@ _DISCOVERY_PHASES = {
 # Acquisition spans 0.35-0.55: downloads with known byte totals move within
 # 0.35-0.45; later index-building phases have no row totals and use fixed steps.
 _ACQUISITION_PHASES = {
-    "decoding_archive": 0.45, "cached_flight_index": 0.45, "creating_flight_index": 0.46,
+    "selecting_aircraft_in_reach": 0.45, "decoding_archive": 0.45, "cached_flight_index": 0.45, "creating_flight_index": 0.46,
     "staging_samples": 0.47, "creating_sample_lookup": 0.49, "building_segments": 0.50,
     "preparing_tracks": 0.52, "compacting_flight_index": 0.53, "flight_index_ready": 0.54,
 }
@@ -780,6 +780,7 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     else:
         bundle = acquire_inputs(request, recording.metadata, cache_root=config.get("cache_root", output / "cache"),
                                 index_paths=config.get("flight_indexes"), offline=config.get("offline", True),
+                                flight_index_scope=config.get("flight_index_scope", "daily"),
                                 terrain_options=ground, max_sound_range_m=max_distance,
                                 earliest_emission_s=earliest, latest_emission_s=latest,
                                 progress_callback=acquisition_progress)
@@ -992,6 +993,8 @@ def _coverage(request, search, config, *, review_failures=()):
         details.append("Candidate retention is bounded; exhaustive alternative-location assessment is not established.")
     missing = [str(item) for item in search.get("tile_failures", [])]
     if not search.get("data_scope_complete"):
+        if any("overview_sha256" in item.get("source", {}) for item in search.get("data_coverage", ())):
+            limitations.append("The quick index uses sampled positions and can miss flights. Use the daily index to check all available tracks.")
         missing.append("historical_flight_scope_or_audible_border_region")
         limitations.append("The flight data do not cover everything around this time and area, so the right aircraft can be missing.")
         details.append("Flight inputs do not establish complete coverage of the required emission-time interval and audible border region.")
