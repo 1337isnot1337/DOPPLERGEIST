@@ -105,3 +105,29 @@ spectral outputs stay in ignored `data/`, `results/` and release assets.
 Automatic upload/discovery and independent national real-audio acceptance remain
 outside these manually configured replays. This verification does not close
 issue #13.
+
+## Replay on the current version, 2026-12-22
+
+The real two-flyover case ran again on `2f1413a`. No recording time is supplied. The flight
+file covers all of 2026-09-08 UTC and has 952 aircraft in the area the search reads. Known jets
+were removed when the file was made.
+
+| | Frozen case, November | `2f1413a`, December |
+| --- | --- | --- |
+| Distance from the [listed platform](https://app.osprey-watch.org/nest/3916) | 43.86 m | 63.51 m |
+| Best point | 40.876932, -73.524982 | 40.877149, -73.524912 |
+| Aircraft | PC12 `a1dfeb`, B350 `ace391` | the same |
+| Flight pairs left after the filters | 1 | 1 |
+| Recording start, UTC | 20:17:29.66 | 20:17:29.31 |
+| Aircraft left out | none by type | 268 of unknown type |
+
+The listed position has four decimal places and is not surveyed, so the 20 m between the two
+runs does not show which one is closer to the microphone.
+
+The published `type-database.csv` marks propeller aircraft as `Other/unknown`. The current
+version searches only aircraft known to have a propeller, so with that file it stops with
+`No usable flight trajectories`. This run used the same configuration with a table of
+`Jet`, `Turboprop` and `Piston` made from the ICAO type descriptions.
+
+[`scripts/render_two_flyovers.py`](../../scripts/render_two_flyovers.py) draws the README figure
+from the frozen case.

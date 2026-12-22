@@ -93,10 +93,16 @@ def country_code(value):
 
 
 def complete_job_id(args, parser):
-    """Replace the first characters of a job ID with the ID of the saved job."""
-    if len(args.job_id)==32:
-        return
+    """Replace the first characters of a job ID with the ID of the saved job.
+
+    A complete ID must belong to a saved job, unless a running service manages it.
+    """
     root=Path(args.jobs or "jobs")
+    if len(args.job_id)==32:
+        local=args.jobs is not None and (args.command=="cancel" or not getattr(args,"server_url",None))
+        if local and not (root/args.job_id/"result.json").is_file():
+            parser.error(f"No job {args.job_id} in {root.resolve()}. List the saved jobs with: dopplergeist jobs --jobs {root}")
+        return
     matches=sorted(path.parent.name for path in root.glob(f"{args.job_id}*/result.json"))
     if len(matches)!=1:
         parser.error(f"{len(matches) or 'No'} jobs in {root} start with {args.job_id}. Use the full 32-character job ID.")
@@ -616,8 +622,6 @@ def run_command():
         from .job_summary import describe_job, job_table
         from .jobs import JobManager
         directory=Path(args.jobs)/args.job_id
-        if not (directory/"result.json").is_file():
-            parser.error(f"No job {args.job_id} in {Path(args.jobs).resolve()}")
         if not args.yes:
             print("\n".join(job_table([describe_job(directory)])))
             try:
