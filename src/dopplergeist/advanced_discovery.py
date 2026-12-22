@@ -1412,13 +1412,19 @@ def _curve_pieces(event, index):
     step = np.abs(np.diff(lf))
     # A steep pass has large steps too, but its neighbouring steps are similar.
     cuts = np.flatnonzero(step > np.maximum(0.02, 3 * median_filter(step, size=7, mode='nearest'))) + 1
+    # The tone goes on falling during a pause, so a step across one may be larger.
+    pause = np.diff(a[:, 0])
+    rate = median_filter(step / pause, size=7, mode='nearest')
+    paused = {int(k) for k in cuts if step[k - 1] <= 3 * rate[k - 1] * pause[k - 1]}
     resolution = event['quality'].get('frequency_resolution_hz', 2.0)
-    pieces = []
+    pieces, last = [], None
     for rows in np.split(np.arange(len(a)), cuts):
         if len(rows) >= 3:
             sigma = max(0.0015, 0.15 * resolution / float(np.median(a[rows, 1])))
             pieces.append(dict(event=index, points=a[rows], log_f=lf[rows], sigma=sigma,
+                               after_pause=int(rows[0]) in paused and last == rows[0] - 1,
                                tolerance=float(np.clip(3 * sigma, *_CURVE_TOLERANCE))))
+            last = rows[-1]
     return pieces
 
 
@@ -1469,6 +1475,10 @@ def shared_curve(events):
                                          max(pieces[i]['tolerance'], pieces[j]['tolerance']))
             if count >= max(4, 0.6 * both.sum()):
                 links.append((-count, i, j, level))
+        # Nothing overlaps across a pause of all harmonics. There a ridge that was
+        # tracked over it is the last resort, because it stays on one harmonic.
+        if i and pieces[i]['after_pause'] and pieces[i - 1]['event'] == pieces[i]['event']:
+            links.append((0, i - 1, i, 0.0))
     # Connect the pieces through their longest agreements first.
     owner = np.arange(len(pieces))
     level = np.zeros(len(pieces))
