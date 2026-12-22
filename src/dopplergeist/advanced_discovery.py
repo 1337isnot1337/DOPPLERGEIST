@@ -274,10 +274,10 @@ def dp_front(recording, variant, progress=None):
             step = round(hop * recording.metadata['sample_rate_hz'])
             if len(data) < n:
                 continue
-            # Chunks overlap by half: carry over the frames that are already measured.
-            overlap = round(60.0 * recording.metadata['sample_rate_hz']) // step
-            f, *images = carried.get(window, (None,))
-            earlier = [image[:, overlap:] for image in images]
+            # Neighbouring chunks overlap: carry over the frames that are already measured.
+            before, f, *images = carried.get(window, (start, None))
+            passed = round((start - before) * recording.metadata['sample_rate_hz'])
+            earlier = [image[:, passed // step:] for image in images] if passed % step == 0 else []
             fresh = data[earlier[0].shape[1] * step:] if earlier else data
             if len(fresh) >= n:
                 f, *images = levels(fresh, n, step, window)
@@ -287,7 +287,7 @@ def dp_front(recording, variant, progress=None):
                     images = [np.hstack(pair) for pair in zip(earlier, images)]
             else:
                 images = earlier
-            carried[window] = f, *images
+            carried[window] = start, f, *images
             db, local, high_local = images
             t = np.arange(n / 2, len(data) - n / 2 + 1, step) / float(recording.metadata['sample_rate_hz']) + start
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
