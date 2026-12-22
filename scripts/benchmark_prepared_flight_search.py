@@ -91,6 +91,7 @@ def worker(args):
     import dopplergeist
     import pandas as pd
     from dopplergeist import geometry, matching, tiled_search
+    from dopplergeist.aircraft_types import load_classes
     from dopplergeist.data_access import FlightIndex
     from dopplergeist.finite_search import RetentionLedger
     from dopplergeist.geometry import AcousticSupportError, Track
@@ -127,6 +128,8 @@ def worker(args):
             raise ValueError("The index is missing a recorded trajectory")
     events, measurements = matching.prepare_events(fixture["events"])
     points = pd.DataFrame([fixture["point"]])
+    # Without the type list every aircraft counts as unknown and none is scored.
+    filters = {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]}
     load_seconds = time.perf_counter() - loaded_at
     args.output.mkdir(parents=True, exist_ok=False)
     ledger = RetentionLedger(args.output / "retention.sqlite", "recorded-point-benchmark",
@@ -250,7 +253,7 @@ def worker(args):
         partition = ({"anchor_window": fixture["anchor_window_s"]}
                      if "anchor_window_s" in fixture else {})
         ranked, counts = tiled_search._score(
-            points, tracks, events, measurements, budget, fixture["scoring"], {},
+            points, tracks, events, measurements, budget, fixture["scoring"], filters,
             start_window=fixture["recording_start_window_s"], ledger=ledger, stage=stage, **partition)
         if args.include_track_query:
             execution_stages["cpa_association_scoring_and_retention"] = {
