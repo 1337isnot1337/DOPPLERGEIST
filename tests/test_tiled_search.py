@@ -103,6 +103,7 @@ def test_tiled_equals_untiled_boundary_and_locked_timing(tmp_path):
     settings = {"mode": "ridge", "time_origin": origin, "time_sweep_s": 0}
     all_points = pd.concat([tile_points(cells, 1000, bounds, terrain, "EPSG:5070") for _, cells in grid_tiles(bounds, 1000, 2)], ignore_index=True)
     all_points["point_id"] = np.arange(len(all_points))
+    tracks = list(index.query(bounds, times))  # The index estimates smooth motion.
     expected, _ = _score(all_points, tracks, events, measurements, budget, settings, {})
     result = search_national([index], terrain, events, measurements, time_range_s=times, output_dir=tmp_path / "run",
                              bounds=bounds, budget=budget, scoring=settings)

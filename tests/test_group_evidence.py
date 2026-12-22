@@ -216,7 +216,7 @@ def test_discover_events_enriches_advanced_events_and_passes_proposal_metadata(t
         "physical_source_multiplicity": "unresolved",
     }
 
-    def fake_discover(recording, output, variant, aux_recording=None):
+    def fake_discover(recording, output, variant, progress=None, aux_recording=None):
         (output / "baseline-tracks").mkdir(parents=True)
         (output / "baseline-tracks" / "discovery.json").write_text(
             json.dumps({"chunks": [], "fragment_links": []}))
