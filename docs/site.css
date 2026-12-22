@@ -82,6 +82,10 @@ nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--s
 .plot img { width: 100%; height: clamp(195px, 17vw, 290px); object-fit: fill; }
 .ridge, .playhead { position: absolute; inset: 0; pointer-events: none; }
 .ridge { color: #a4e5da; width: 100%; height: 100%; }
+.two-passes .plot img { height: clamp(120px, 11.5vw, 190px); }
+.two-passes .ridge { stroke-dasharray: 9 7; }
+.two-passes .frequency-ticks span { white-space: nowrap; }
+.two-passes .plot-grid { grid-template-columns: 44px 1fr; }
 .playhead { width: 1px; background: #fff3cd; }
 .time-ticks { grid-column: 2; position: relative; height: 18px; margin-top: 5px; font-size: 10px; }
 .time-ticks span { position: absolute; transform: translateX(-50%); }
@@ -90,6 +94,8 @@ nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--s
 .time-ticks span:nth-child(3) { left: 46.93%; }
 .time-ticks span:nth-child(4) { left: 70.40%; }
 .time-ticks span:nth-child(5) { left: 93.86%; }
+.time-ticks.ends { display: flex; justify-content: space-between; }
+.time-ticks.ends span { position: static; transform: none; }
 .transport { padding-block: 12px; border-block: 1px solid var(--rim); }
 .transport audio { display: block; width: 100%; }
 .transport audio:not([controls]) { display: none; }
@@ -114,8 +120,10 @@ nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--s
 .margin-note h3 { font: 400 clamp(52px, 5vw, 86px)/1 var(--display); }
 .margin-note h3 small { font-size: .58em; }
 .margin-note p { font-size: .94rem; margin: 12px 0 6px; }
+.margin-note p + p { color: var(--muted); font-size: .875rem; }
 .method-preview { padding-block: clamp(64px, 7vw, 118px); }
 .method-preview .text-link { margin-top: 12px; }
+.method-preview + .method-preview { border-top: 1px solid var(--rule); }
 .method-preview > div > p { max-width: 40ch; }
 .setup-band { background: #232a26; color: var(--paper); padding-block: clamp(50px, 6.5vw, 100px); }
 .setup-band h2 em { color: #ffc398; }
@@ -242,6 +250,7 @@ body:has(.figure-viewer[open]) { overflow: hidden; }
   .case-heading { margin-bottom: 20px; }
   .margin-note { display: grid; grid-template-columns: auto 1fr; column-gap: 20px; align-items: baseline; }
   .margin-note p { margin: 0; }
+  .margin-note p + p { grid-column: 2; margin-top: 10px; }
   .margin-note .text-link { grid-column: 2; justify-self: start; }
   .page-heading { padding-block: 42px 24px; }
   .pair, .reading-note { grid-template-columns: 1fr; gap: 16px; }

@@ -6,11 +6,55 @@ A passing plane leaves a pitch curve in a recording. DOPPLERGEIST compares that 
 
 [Explore the field notes →](https://itsdavis.com/DOPPLERGEIST/examples.html)[Run locally](https://itsdavis.com/DOPPLERGEIST/#run)
 
+Oyster Bay, New YorkSEP 8, 2026 / FROM 20:17:29 UTC
+
+Pilatus PC-12 Show predicted pitch
+
+190 Hz75
+
+![Spectrogram of the first plane. One bright band falls from about 170 to 85 hertz over three minutes.](https://itsdavis.com/DOPPLERGEIST/site-media/oyster-bay-pass-1.webp)
+
+35:0137:59
+
+King Air 350
+
+185 Hz95
+
+![Spectrogram of the second plane. One bright band falls from about 173 to 103 hertz over 83 seconds.](https://itsdavis.com/DOPPLERGEIST/site-media/oyster-bay-pass-2.webp)
+
+50:4152:04
+
+Bright bands are the recorded sound. Dashed lines are the pitch predicted from each plane’s flight track. Audio: [colsto on YouTube](https://www.youtube.com/watch?v=4CxVxuMVkMc).
+
+## Two planes. *One pier.*
+
+[This hour of audio](https://www.youtube.com/watch?v=4CxVxuMVkMc) was posted as “Unknown location - raw audio.” DOPPLERGEIST compared two flyovers in it with a full day of flights around Long Island: 952 aircraft, after known jets were removed. It was not told when the recording was made. Only one pair of planes fit.
+
+[Read the experiment ↗](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/verification/CLEAN_REPLAY.md#replay-on-the-current-version-2026-12-22)
+
+Where the two passes agree↗
+
+[![Aerial map of Oyster Bay with the flight paths of a King Air 350 and a Pilatus PC-12. A star marks the best point at the end of a pier. An inset shows the listed camera position 44 meters away.](https://itsdavis.com/DOPPLERGEIST/site-media/oyster-bay-map.webp)](https://itsdavis.com/DOPPLERGEIST/site-media/oyster-bay-map.webp)
+
+Star: best point. Circle: listed camera position. Dashed box: search area. Flight tracks from ADSB.lol, imagery from USGS / USDA NAIP.
+
+### 44 m
+
+From the best point to the listed position of an [osprey-nest camera](https://app.osprey-watch.org/nest/3916). The match also gave the recording’s start time, 20:17:29 UTC.
+
+This was a guided search. We marked both passes by hand, took rough speed and distance limits from [Colsto’s video](https://www.youtube.com/watch?v=UytYrhYLOKI) and searched a 10 by 10 km box. The camera position is not surveyed. The current version picks the same planes and lands 64 m away.
+
+## One recording. *466 aircraft.*
+
+Play this one yourself. The software scanned a smartphone recording from Livermore, California, searched 466 nearby aircraft and put its first place 476 m from the inferred recording site.
+
+In a later test on 17 Livermore recordings, the first place was within 1 km of the phone in 12. Those searches knew the start time to within seconds and covered a small area. All of them ended as inconclusive.
+
+[Inside the Livermore experiment ↗](https://itsdavis.com/DOPPLERGEIST/examples.html#livermore)
+
 Livermore, CaliforniaN784MB / R04
 
-Frequency (Hz)
-
-Show measured ridge
+Frequency (Hz) Show measured ridge
 
 400300200100
 
@@ -24,27 +68,9 @@ Playback is unavailable. [Open the MP3](https://itsdavis.com/DOPPLERGEIST/site-m
 
 Recorded by [Praveen Pathak](https://doi.org/10.5281/zenodo.23424278) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Audio and figure credits](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-r04-source.txt).
 
-## One recording. *466 aircraft.*
-
-In Livermore, California, the software scanned a smartphone recording from start to finish. It picked out moving tones, searched the nearby air traffic and returned 105 possible microphone locations.
-
-[Inside the Livermore experiment ↗](https://itsdavis.com/DOPPLERGEIST/examples.html#livermore)
-
-Automatic MP3 search↗
-
-[![Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-automatic-mp3.webp)](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-automatic-mp3.png)
-
-Recorded audio and ranked candidates. The run remained inconclusive.
-
-### 476 m
-
-Distance from the first-ranked point to the inferred recording site. The search used a city-sized area and a roughly ten-second clock window. The site was unsurveyed and the result remained inconclusive.
-
-[Read the experiment ↗](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking)
-
 ## What makes the *pitch fall?*
 
-Listen as the plane passes. The engine can hold a steady tone while its pitch at the microphone falls. Move the microphone in the model to see how distance changes the shape of that fall.
+The engine can hold a steady tone while its pitch at the microphone falls. Move the microphone in the model to see how distance changes the shape of that fall.
 
 [Explore the method ↗](https://itsdavis.com/DOPPLERGEIST/how-it-works.html)
 

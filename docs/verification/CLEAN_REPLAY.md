@@ -131,4 +131,4 @@ made from the ICAO type descriptions. `--types data/source/icao_aircraft_types.j
 same with the list in the checkpoint. A second run with it gave the same point and start time.
 
 [`scripts/render_two_flyovers.py`](../../scripts/render_two_flyovers.py) draws the README figure
-from the frozen case.
+from the frozen case. With `--site` it also draws the home page images.

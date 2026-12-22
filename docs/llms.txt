@@ -3,6 +3,7 @@
 > Source-available Python software for comparing aircraft Doppler signatures in recordings with historical ADS-B flight paths. DOPPLERGEIST runs locally and reports inconclusive searches when the available evidence does not support a location.
 
 - [Canonical project website](https://itsdavis.com/DOPPLERGEIST/)
+- [Two flyovers in Oyster Bay, settings and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/verification/CLEAN_REPLAY.md)
 - [Livermore benchmark and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md)
 - [Source code and license](https://github.com/1337isnot1337/DOPPLERGEIST)
 - [Python package](https://pypi.org/project/dopplergeist/)

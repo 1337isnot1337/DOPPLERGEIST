@@ -32,9 +32,11 @@ The experiments range from guided replays to automatic discovery. Independent bl
 
 ### Phone recordings, one day of traffic
 
-In 12 of 17 Livermore recordings, the first suggestion was within 1 km of the phone. The search used the flight archive for May 17, 2026, a start time known to within 5 seconds and the same 35 by 33 km area in every case. We used the recordings during development. Every result remained inconclusive.
+**12 of 17**
 
-[Benchmark, commands and limits](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md)
+In 12 of 17 public recordings from Livermore, the first listed place was within 1 km of the phone. The start time was known to within 5 seconds and the search area was 35 by 33 km. The recordings were used during development, and every result remained inconclusive.
+
+[See the benchmark ↗](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/benchmarks/LIVERMORE.md)
 
 ### Two flyovers, one recorder
 

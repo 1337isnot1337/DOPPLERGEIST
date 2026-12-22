@@ -9,21 +9,21 @@
     <title>DOPPLERGEIST — Aircraft Doppler Audio Geolocation</title>
     <meta
       name="description"
-      content="Hear a real Livermore flyover, follow its Doppler curve and explore how DOPPLERGEIST ranks recording locations using historical flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
     />
     <meta name="robots" content="index,follow,max-image-preview:large" />
     <link rel="canonical" href="https://itsdavis.com/DOPPLERGEIST/" />
     <link rel="alternate" type="text/markdown" href="index.md" />
     <link rel="preload" href="site-fonts/InstrumentSerif-Regular.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="site.css?v=8" />
-    <script src="site.js?v=6" defer></script>
+    <link rel="stylesheet" href="site.css?v=9" />
+    <script src="site.js?v=7" defer></script>
     <link rel="icon" href="site-media/mark.svg" type="image/svg+xml" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="DOPPLERGEIST" />
     <meta property="og:title" content="DOPPLERGEIST — Aircraft Doppler Audio Geolocation" />
     <meta
       property="og:description"
-      content="Hear a real Livermore flyover, follow its Doppler curve and explore how DOPPLERGEIST ranks recording locations using historical flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
     />
   <meta property="og:image" content="https://itsdavis.com/DOPPLERGEIST/site-media/dopplergeist-preview-v1.jpg">
   <meta property="og:image:type" content="image/jpeg">
@@ -37,7 +37,7 @@
     <meta name="twitter:title" content="DOPPLERGEIST — Aircraft Doppler Audio Geolocation" />
     <meta
       name="twitter:description"
-      content="Hear a real Livermore flyover, follow its Doppler curve and explore how DOPPLERGEIST ranks recording locations using historical flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
     />
     <script type="application/ld+json">
 {
@@ -54,13 +54,13 @@
       "@id": "https://itsdavis.com/DOPPLERGEIST/#page",
       "url": "https://itsdavis.com/DOPPLERGEIST/",
       "name": "DOPPLERGEIST — Aircraft Doppler Audio Geolocation",
-      "description": "Hear a real Livermore flyover, follow its Doppler curve and explore how DOPPLERGEIST ranks recording locations using historical flight tracks.",
+      "description": "In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks.",
       "isPartOf": {
         "@id": "https://itsdavis.com/DOPPLERGEIST/#website"
       },
       "primaryImageOfPage": {
         "@type": "ImageObject",
-        "contentUrl": "https://itsdavis.com/DOPPLERGEIST/site-media/livermore-share.jpg"
+        "contentUrl": "https://itsdavis.com/DOPPLERGEIST/assets/two-flyovers-oyster-bay.webp"
       },
       "mainEntity": {
         "@id": "https://itsdavis.com/DOPPLERGEIST/#application"
@@ -139,6 +139,127 @@
             ><a href="#run">Run locally</a>
           </div>
         </div>
+        <figure class="recording two-passes" aria-labelledby="oyster-title">
+          <div class="record-head">
+            <span id="oyster-title"><i aria-hidden="true"></i>Oyster Bay, New York</span
+            ><span class="mono">SEP 8, 2026 / FROM 20:17:29 UTC</span>
+          </div>
+          <div class="spectral-readout">
+            <div class="plot-key">
+              <span>Pilatus PC-12</span><label class="ridge-toggle" hidden
+                ><input type="checkbox" data-ridge checked /> Show predicted pitch</label
+              >
+            </div>
+            <div class="plot-grid">
+              <div class="frequency-ticks" aria-hidden="true"><span>190 Hz</span><span>75</span></div>
+              <div class="plot">
+                <img
+                  src="site-media/oyster-bay-pass-1.webp"
+                  width="1600"
+                  height="440"
+                  fetchpriority="high"
+                  alt="Spectrogram of the first plane. One bright band falls from about 170 to 85 hertz over three minutes."
+                />
+                <svg aria-hidden="true" class="ridge" viewBox="0 0 1000 300" preserveAspectRatio="none">
+                  <polyline points="0.0,51.8 11.2,55.3 22.5,58.7 33.7,62.3 44.9,66.1 56.2,70.1 67.4,74.3 78.7,78.8 89.9,83.6 101.1,88.4 112.4,93.5 123.6,98.8 134.8,104.5 146.1,110.3 157.3,116.5 168.5,122.9 179.8,129.4 191.0,136.0 202.2,142.7 213.5,149.4 224.7,156.1 236.0,162.8 247.2,169.4 258.4,175.9 269.7,182.1 280.9,188.1 292.1,193.8 303.4,199.2 314.6,204.5 325.8,209.4 337.1,214.1 348.3,218.5 359.6,222.6 370.8,226.5 382.0,230.2 393.3,233.5 404.5,236.5 415.7,239.3 427.0,242.0 438.2,244.5 449.4,246.8 460.7,248.9 471.9,251.0 483.1,252.9 494.4,254.7 505.6,256.4 516.9,258.0 528.1,259.4 539.3,260.7 550.6,261.9 561.8,263.0 573.0,264.1 584.3,265.1 595.5,266.1 606.7,267.0 618.0,267.9 629.2,268.7 640.4,269.4 651.7,270.2 662.9,270.9 674.2,271.5 685.4,272.1 696.6,272.7 707.9,273.2 719.1,273.7 730.3,274.2 741.6,274.6 752.8,275.0 764.0,275.4 775.3,275.8 786.5,276.1 797.8,276.5 809.0,276.8 820.2,277.1 831.5,277.5 842.7,277.8 853.9,278.1 865.2,278.3 876.4,278.6 887.6,278.9 898.9,279.1 910.1,279.3 921.3,279.6 932.6,279.8 943.8,280.0 955.1,280.2 966.3,280.4 977.5,280.6 988.8,280.8 1000.0,281.0" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke" />
+                </svg>
+              </div>
+              <div class="time-ticks ends" aria-hidden="true"><span>35:01</span><span>37:59</span></div>
+            </div>
+            <div class="plot-key">
+              <span>King Air 350</span>
+            </div>
+            <div class="plot-grid">
+              <div class="frequency-ticks" aria-hidden="true"><span>185 Hz</span><span>95</span></div>
+              <div class="plot">
+                <img
+                  src="site-media/oyster-bay-pass-2.webp"
+                  width="1600"
+                  height="440"
+                  fetchpriority="high"
+                  alt="Spectrogram of the second plane. One bright band falls from about 173 to 103 hertz over 83 seconds."
+                />
+                <svg aria-hidden="true" class="ridge" viewBox="0 0 1000 300" preserveAspectRatio="none">
+                  <polyline points="0.0,38.5 11.2,39.9 22.5,41.3 33.7,42.9 44.9,44.5 56.2,46.3 67.4,48.4 78.7,50.8 89.9,53.4 101.1,56.1 112.4,59.1 123.6,62.2 134.8,65.6 146.1,69.1 157.3,72.9 168.5,76.8 179.8,80.9 191.0,85.3 202.2,89.8 213.5,94.4 224.7,99.3 236.0,104.3 247.2,109.5 258.4,115.0 269.7,120.6 280.9,126.1 292.1,131.6 303.4,137.1 314.6,142.5 325.8,147.7 337.1,152.6 348.3,157.6 359.6,162.4 370.8,167.0 382.0,171.5 393.3,175.9 404.5,180.1 415.7,184.1 427.0,187.8 438.2,191.4 449.4,194.8 460.7,198.0 471.9,201.2 483.1,204.3 494.4,207.2 505.6,210.2 516.9,213.0 528.1,215.7 539.3,218.3 550.6,220.8 561.8,223.2 573.0,225.6 584.3,227.9 595.5,230.1 606.7,232.2 618.0,234.2 629.2,236.3 640.4,238.2 651.7,240.1 662.9,242.0 674.2,243.7 685.4,245.4 696.6,247.1 707.9,248.8 719.1,250.3 730.3,251.8 741.6,253.3 752.8,254.7 764.0,256.1 775.3,257.3 786.5,258.5 797.8,259.7 809.0,260.8 820.2,262.0 831.5,263.1 842.7,264.2 853.9,265.2 865.2,266.1 876.4,267.0 887.6,267.8 898.9,268.6 910.1,269.4 921.3,270.2 932.6,270.9 943.8,271.7 955.1,272.3 966.3,273.0 977.5,273.6 988.8,274.1 1000.0,274.7" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke" />
+                </svg>
+              </div>
+              <div class="time-ticks ends" aria-hidden="true"><span>50:41</span><span>52:04</span></div>
+            </div>
+          </div>
+          <figcaption>
+            Bright bands are the recorded sound. Dashed lines are the pitch predicted from each plane’s flight track.
+            Audio: <a href="https://www.youtube.com/watch?v=4CxVxuMVkMc">colsto on YouTube</a>.
+          </figcaption>
+        </figure>
+      </section>
+      <section id="oyster-bay" class="case-band">
+        <div class="wrap">
+          <div class="case-heading">
+            <h2>Two planes.<br /><em>One pier.</em></h2>
+            <div>
+              <p>
+                <a href="https://www.youtube.com/watch?v=4CxVxuMVkMc">This hour of audio</a> was posted as “Unknown
+                location - raw audio.” DOPPLERGEIST compared two flyovers in it with a full
+                day of flights around Long Island: 952 aircraft, after known jets were removed. It was not told when the
+                recording was made. Only one pair of planes fit.
+              </p>
+              <a class="text-link" href="https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/verification/CLEAN_REPLAY.md#replay-on-the-current-version-2026-12-22"
+                >Read the experiment <span aria-hidden="true">↗</span></a
+              >
+            </div>
+          </div>
+          <div class="case-spread">
+            <figure class="evidence-figure">
+              <div class="figure-heading"><span>Where the two passes agree</span><span aria-hidden="true">↗</span></div>
+              <a
+                aria-label="View full-size image: Map of Oyster Bay with both flight paths and the best point beside the listed camera position"
+                class="figure-link"
+                href="site-media/oyster-bay-map.webp"
+                ><img
+                  alt="Aerial map of Oyster Bay with the flight paths of a King Air 350 and a Pilatus PC-12. A star marks the best point at the end of a pier. An inset shows the listed camera position 44 meters away."
+                  height="1266"
+                  loading="lazy"
+                  sizes="(max-width: 700px) calc(100vw - 40px), (max-width: 900px) 62vw, min(1010px, 66vw)"
+                  src="site-media/oyster-bay-map.webp"
+                  srcset="site-media/oyster-bay-map-960.webp 960w, site-media/oyster-bay-map.webp 1820w"
+                  width="1820"
+              /></a>
+              <figcaption>
+                Star: best point. Circle: listed camera position. Dashed box: search area. Flight tracks from ADSB.lol,
+                imagery from USGS / USDA NAIP.
+              </figcaption>
+            </figure>
+            <div class="margin-note">
+              <h3>44 <small>m</small></h3>
+              <p>
+                From the best point to the listed position of an
+                <a href="https://app.osprey-watch.org/nest/3916">osprey-nest camera</a>. The match also gave the
+                recording’s start time, 20:17:29 UTC.
+              </p>
+              <p>
+                This was a guided search. We marked both passes by hand, took rough speed and distance limits from
+                <a href="https://www.youtube.com/watch?v=UytYrhYLOKI">Colsto’s video</a> and searched a 10 by 10 km box.
+                The camera position is not surveyed. The current version picks the same planes and lands 64 m away.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="livermore" class="wrap method-preview split">
+        <div>
+          <h2>One recording.<br /><em>466 aircraft.</em></h2>
+          <p>
+            Play this one yourself. The software scanned a smartphone recording from Livermore, California, searched 466
+            nearby aircraft and put its first place 476 m from the inferred recording site.
+          </p>
+          <p>
+            In a later test on 17 Livermore recordings, the first place was within 1 km of the phone in 12. Those searches
+            knew the start time to within seconds and covered a small area. All of them ended as inconclusive.
+          </p>
+          <a class="text-link" href="examples.html#livermore"
+            >Inside the Livermore experiment <span aria-hidden="true">↗</span></a
+          >
+        </div>
         <figure class="recording" aria-labelledby="recording-title">
           <div class="record-head">
             <span id="recording-title"><i aria-hidden="true"></i>Livermore, California</span
@@ -158,7 +279,7 @@
                   src="site-media/livermore-spectrum.webp"
                   width="1600"
                   height="550"
-                  fetchpriority="high"
+                  loading="lazy"
                   alt="An 85-second spectrogram of the Livermore recording. Bright bands descend together as the aircraft passes the microphone."
                 />
                 <svg aria-hidden="true" class="ridge" viewBox="0 0 1000 300" preserveAspectRatio="none" hidden>
@@ -207,61 +328,11 @@
           </figcaption>
         </figure>
       </section>
-      <section id="livermore" class="case-band">
-        <div class="wrap">
-          <div class="case-heading">
-            <h2>One recording.<br /><em>466 aircraft.</em></h2>
-            <div>
-              <p>
-                In Livermore, California, the software scanned a smartphone recording from start to finish. It picked
-                out moving tones, searched the nearby air traffic and returned 105 possible microphone locations.
-              </p>
-              <a class="text-link" href="examples.html#livermore"
-                >Inside the Livermore experiment <span aria-hidden="true">↗</span></a
-              >
-            </div>
-          </div>
-          <div class="case-spread">
-            <figure class="evidence-figure">
-              <div class="figure-heading"><span>Automatic MP3 search</span><span aria-hidden="true">↗</span></div>
-              <a
-                aria-label="View full-size image: Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map"
-                class="figure-link"
-                href="site-media/livermore-automatic-mp3.png"
-                ><img
-                  alt="Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map"
-                  fetchpriority="high"
-                  height="1278"
-                  sizes="(max-width: 700px) calc(100vw - 62px), (max-width: 900px) calc(100vw - 98px), min(1166px, calc(100vw - 146px))"
-                  src="site-media/livermore-automatic-mp3.webp"
-                  srcset="
-                    site-media/livermore-automatic-mp3-960.webp  960w,
-                    site-media/livermore-automatic-mp3.webp     2610w
-                  "
-                  width="2610"
-              /></a>
-              <figcaption>Recorded audio and ranked candidates. The run remained inconclusive.</figcaption>
-            </figure>
-            <div class="margin-note">
-              <h3>476 <small>m</small></h3>
-              <p>
-                Distance from the first-ranked point to the inferred recording site. The search used a city-sized area
-                and a roughly ten-second clock window. The site was unsurveyed and the result remained inconclusive.
-              </p>
-              <a
-                class="text-link"
-                href="https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking"
-                >Read the experiment <span aria-hidden="true">↗</span></a
-              >
-            </div>
-          </div>
-        </div>
-      </section>
       <section class="wrap method-preview split" id="doppler">
         <div>
           <h2>What makes the<br /><em>pitch fall?</em></h2>
           <p>
-            Listen as the plane passes. The engine can hold a steady tone while its pitch at the microphone falls. Move
+            The engine can hold a steady tone while its pitch at the microphone falls. Move
             the microphone in the model to see how distance changes the shape of that fall.
           </p>
           <a class="text-link" href="how-it-works.html">Explore the method <span aria-hidden="true">↗</span></a>
