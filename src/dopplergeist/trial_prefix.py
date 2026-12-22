@@ -31,7 +31,8 @@ def cache_stats():
 def _canonical():
     # Import inside the call so direct imports of the helper introduce no
     # search/matching initialization cycle. Originals live in their providers.
-    from . import acoustic_screen, batch_ridge, geometry, matching, native_acoustic, native_screen, search
+    from . import (acoustic_screen, batch_ridge, geometry, matching, native_acoustic, native_clock_grid,
+                   native_screen, search)
 
     current = (matching.fit_ridge, matching._fit_ridge_uncached,
                matching._iter_acoustic_trials, matching._source_fit,
@@ -48,6 +49,7 @@ def _canonical():
               acoustic_screen._frequency_scale, acoustic_screen._loss_lower_bounds_numpy,
               native_screen.try_loss_lower_bounds, native_screen._native,
               getattr(native_screen._native, "loss_lower_bounds", None))
+    grid = (native_clock_grid.canonical_backend, native_clock_grid.try_unique_receive_grid)
     track = tuple(getattr(geometry.Track, name) for name in _TRACK_METHODS)
     track += (geometry._try_native_acoustic, geometry._packed_kinematics)
     ceiling = (search._association_event_ceiling, search._association_event_ceiling_uncached,
@@ -55,6 +57,7 @@ def _canonical():
     groups = ((current, getattr(matching, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (batch, getattr(batch_ridge, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (screen, acoustic_screen._CANONICAL_SCREEN_FUNCTIONS),
+              (grid, native_clock_grid._CANONICAL_FUNCTIONS),
               (track, geometry._CANONICAL_ACOUSTIC_FUNCTIONS),
               (ceiling, search._CANONICAL_CEILING_FUNCTIONS))
     return (all(len(now) == len(original) and all(a is b for a, b in zip(now, original))
@@ -67,6 +70,10 @@ def _canonical():
             and batch_ridge._ridge_fit_inputs is matching._CANONICAL_SCORE_INPUT_FUNCTIONS[1]
             and batch_ridge._fit_argument_key is matching._CANONICAL_SCORE_INPUT_FUNCTIONS[3]
             and batch_ridge._fit_ridge_uncached is matching._CANONICAL_SCALAR_FITTER
+            and matching._receive_grid is matching._CANONICAL_RECEIVE_GRID
+            and native_clock_grid._native is native_clock_grid._CANONICAL_NATIVE[0]
+            and getattr(native_clock_grid._native, "unique_receive_grid", None)
+                is native_clock_grid._CANONICAL_NATIVE[1]
             and matching._native_validate_ridge_events is matching._CANONICAL_NATIVE_EVENT_VALIDATOR
             and search._native_validate_ridge_events is matching._CANONICAL_NATIVE_EVENT_VALIDATOR
             and getattr(matching._native_ridge_module, "valid_ridge_events", None)
