@@ -465,6 +465,12 @@ class Handler(BaseHTTPRequestHandler):
                 entry = generate_event_audio(directory, parts[4],
                                              overwrite=overwrite, samples_dir=samples_dir)
                 return self._reply({"audio": entry})
+            if (self.command == "GET" and len(parts) == 6
+                    and parts[3] == "events" and parts[5] == "image"):
+                from .event_audio import generate_event_image
+                directory = manager.directory(job_id)
+                return self._file(generate_event_image(
+                    directory, parts[4], samples_dir=_high_rate_job(directory, manager)))
             if self.command == "GET" and parts[3:] == ["guidance"]:
                 from .guidance import explain_job
                 return self._reply(explain_job(manager.directory(job_id)))

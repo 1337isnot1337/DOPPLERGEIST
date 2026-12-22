@@ -143,6 +143,9 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         return finish("failed", "invalid_configuration", f"Invalid operator discovery settings: {exc}")
     if discovery_settings != DiscoverySettings():
         return finish("failed", "invalid_configuration", "Custom discovery settings are not supported.")
+    plot_event_details = config.get("plot_event_details", False)
+    if type(plot_event_details) is not bool:
+        return finish("failed", "invalid_configuration", "plot_event_details must be true or false.")
     spectral_options = config.get("spectral_comparison")
     spectral_keys = {"time_sweep_s", "time_step_s", "frequency_step_hz", "expansion_s",
                      "window_s", "hop_s", "max_window_s", "max_modes", "max_event_clock_trials",
@@ -202,7 +205,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
 
         events = [validate_event(event) for event in discover_events(
             recording, output_dir=output / "discovery", settings=discovery_settings,
-            plot_event_details=True, event_audio=False,
+            plot_event_details=plot_event_details, plot_group_curves=True, event_audio=False,
             progress_callback=_throttled(report_discovery_progress))]
         high_metadata_path = output / "discovery" / "intake_high" / "recording.json"
         high_samples_path = output / "discovery" / "intake_high" / "recording.f32"

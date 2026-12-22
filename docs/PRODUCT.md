@@ -153,7 +153,8 @@ An inconclusive result may retain candidate hypotheses for inspection.
 
 Automatic jobs write one media record per discovered ridge in `discovery/`:
 
-- `{event_id}.png`: a spectrogram crop with the measured ridge overlaid;
+- `{event_id}.png`: a spectrogram crop with the measured ridge overlaid, drawn
+  the first time it is viewed;
 - `{event_id}.csv`: the measured ridge points;
 - `event-media.json`: an index of the generated media and any per-event render
   errors, including one compounded group-curve image per harmonic group;
@@ -161,6 +162,12 @@ Automatic jobs write one media record per discovered ridge in `discovery/`:
   its time/frequency axes; curves are overlaid by the browser as SVG;
 - `{event_id}-audio.wav` and `{event_id}-band.wav`: bounded listening excerpts,
   generated **on demand** from the preserved high-rate recording.
+
+Drawing one crop per ridge used to take longer than detection. The browser now
+requests `GET /api/jobs/{id}/events/{event_id}/image`, which draws the crop from
+`discovery/intake_high`, saves it and returns the same file afterwards. To save
+every crop during the analysis instead, pass `analyze --plot-event-details` or set
+`"plot_event_details": true` in the operator configuration.
 
 New analyses no longer write every per-event WAV during discovery. The browser
 shows **Generate audio excerpts** on each event that has none; the clip is

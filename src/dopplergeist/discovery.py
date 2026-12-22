@@ -765,8 +765,12 @@ def _export_group_frequency_scales(events):
 
 
 def discover_events(recording, *, output_dir=None, settings=None, plot_summary=True, plot_event_details=False,
-                    event_audio=False, progress_callback=None):
-    """Discover acoustic proposals; ``progress_callback(phase=..., **counts)`` reports activity only."""
+                    plot_group_curves=False, event_audio=False, progress_callback=None):
+    """Discover acoustic proposals; ``progress_callback(phase=..., **counts)`` reports activity only.
+
+    ``plot_event_details`` draws one spectrogram per ridge, which can take longer
+    than detection. ``plot_group_curves`` draws only the ridges of each group.
+    """
     from .advanced_discovery import discover
     from .intake import intake_recording
 
@@ -828,7 +832,8 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
             if plot_summary:
                 _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
             _write_event_media(auxiliary, events, output, settings,
-                               plot_event_details=plot_event_details, event_audio=event_audio,
+                               plot_event_details=plot_event_details, plot_group_curves=plot_group_curves,
+                               event_audio=event_audio,
                                group_metadata={proposal["event_id"]: proposal
                                                for proposal in result["events"]})
         return events
@@ -980,7 +985,7 @@ def _plot_group_curves(recording, group_id, events, path, settings):
 
 
 def _write_event_media(recording, events, output, settings, *, plot_event_details, event_audio,
-                       group_metadata=None):
+                       plot_group_curves=False, group_metadata=None):
     """Write per-event plot, ridge and audio evidence without failing discovery.
 
     ``group_metadata`` maps a group ID to its advanced proposal. When supplied,
@@ -1034,7 +1039,7 @@ def _write_event_media(recording, events, output, settings, *, plot_event_detail
         entry = {"ridges": len(group),
                  "quality": _group_quality_evidence(group, settings)}
         entry.update(_group_proposal_metadata(group_metadata, group_id))
-        if plot_event_details:
+        if plot_event_details or plot_group_curves:
             try:
                 path = output / _group_plot_name(group_id)
                 entry["plot"] = _plot_group_curves(recording, group_id, group, path, settings)
@@ -1130,7 +1135,9 @@ def _event_plot_geometry(recording, event, settings):
 
 
 def _plot_event(recording, group, event, settings, path):
-    from matplotlib import pyplot as plt
+    # The service also draws this from request threads, where pyplot's global
+    # state and its default window backend are unsafe.
+    from matplotlib.figure import Figure
     geometry = _event_plot_geometry(recording, event, settings)
     first, last = geometry["start_s"], geometry["end_s"]
     window_s, display_hop = geometry["window_s"], geometry["hop_s"]
@@ -1150,7 +1157,8 @@ def _plot_event(recording, group, event, settings, path):
     lower = max(0, np.searchsorted(spec.frequency, limits[0]) - 1)
     upper = min(len(spec.frequency), np.searchsorted(spec.frequency, limits[1], side="right") + 1)
     visible = slice(lower, upper)
-    fig, ax = plt.subplots(figsize=(14, 5), layout="constrained")
+    fig = Figure(figsize=(14, 5), layout="constrained")
+    ax = fig.subplots()
     ax.pcolormesh(spec.time, spec.frequency[visible], spec.contrast[visible], shading="auto", cmap="magma", vmin=0, vmax=6,
                   rasterized=True)
     measured_label_used = False
@@ -1169,8 +1177,7 @@ def _plot_event(recording, group, event, settings, path):
     ax.set(xlim=(first, last), ylim=limits,
            xlabel="Recording-relative time (s)", ylabel="Frequency (Hz)",
            title=f"{event['event_id']}: measured ridges; acoustic proposal, identity unconfirmed")
-    fig.savefig(path, dpi=170)
-    plt.close(fig)
+    fig.savefig(path, dpi=170, format="png")
     return {**geometry, "columns": int(len(spec.time)),
             "fit": ({"method": "polynomial", "degree": fit[2], "display_only": True}
                     if fit is not None else None)}

@@ -226,9 +226,9 @@ assessment is available.
 
 `artifacts` maps names to paths relative to that job's output directory, without
 absolute paths or `..` traversal. Suggested names are `report`, `provenance`, and
-event-specific plots/arrays. Automatic discovery writes per-event spectrogram
-crops, ridge CSVs and `discovery/event-media.json`; raw and band-limited audio
-excerpts are generated on demand from `discovery/intake_high`. The artifact-list
+event-specific plots/arrays. Automatic discovery writes ridge CSVs and
+`discovery/event-media.json`; per-event spectrogram crops and raw and band-limited
+audio excerpts are generated on demand from `discovery/intake_high`. The artifact-list
 response includes `mtime_ns` for cache-busted media URLs. The index carries a
 media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
