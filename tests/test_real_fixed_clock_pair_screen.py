@@ -31,15 +31,17 @@ def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path)
     parameters = {"mode": "robust_ridge", "time_origin": clock, "time_sweep_s": 0}
     filters = {"association": "subsets", "offset_tolerance_s": 5, "time_tolerance_s": 5}
     original = matching.association_candidates
+    associations = {}
 
     def run(name, disable_screen):
-        if disable_screen:
-            def unfiltered(*args, **kwargs):
+        def observed(*args, **kwargs):
+            if disable_screen:
                 kwargs.pop("pair_screen", None)
-                return original(*args, **kwargs)
-            monkeypatch.setattr(matching, "association_candidates", unfiltered)
-        else:
-            monkeypatch.setattr(matching, "association_candidates", original)
+            candidates, counts = original(*args, **kwargs)
+            associations[name] = list(candidates)
+            return candidates, counts
+
+        monkeypatch.setattr(matching, "association_candidates", observed)
         ledger = RetentionLedger(tmp_path / f"{name}.sqlite", "real-fixed-clock-pair-screen",
                                  "matched_group_support_minus_normalized_residual")
         return tiled_search._score(points, tracks, events, measurements, tiled_search.SearchBudget(),
@@ -48,10 +50,19 @@ def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path)
     baseline, baseline_counts = run("baseline", True)
     screened, counts = run("screened", False)
     evidence = counts["fixed_clock_event_pair_screen"]
-    assert baseline == screened
-    assert baseline_counts["candidates"] == 575
-    assert counts["candidates"] == 95
-    assert evidence["checked"] == 10 and evidence["rejected"] == 3
+    assert baseline and baseline == screened
+
+    def pairs(candidate):
+        return {(event, row["flight_id"]) for event, row in zip(candidate["event_indices"], candidate["passes"])}
+
+    # The screen looks at every event and flight once, and removes the associations
+    # with a rejected pair and no others.
+    rejected = {(row["event_index"], row["flight_id"]) for row in evidence["rejections"]}
+    assert rejected and evidence["rejected"] == len(evidence["rejections"]) == len(rejected)
+    assert evidence["checked"] == len(set().union(*map(pairs, associations["baseline"])))
+    assert associations["screened"] == [row for row in associations["baseline"] if not pairs(row) & rejected]
+    assert counts["candidates"] == len(associations["screened"]) < len(associations["baseline"])
+    assert baseline_counts["candidates"] == len(associations["baseline"])
     assert not evidence["unknown"] and not evidence["budget_exhausted"]
     assert all(row["support_fraction"] == 1.0 and row["reason"] == "association_residual_limit"
                and -row["event_score_hz"] > row["residual_limit_hz"]
@@ -65,4 +76,4 @@ def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path)
     receipt = support / "support/coarse-real-fixed-clock-event-pair-screen.json"
     persisted = json.loads(receipt.read_text())
     assert persisted["rejections"] == evidence["rejections"]
-    assert summary["fixed_clock_event_pairs_rejected"] == 3
+    assert summary["fixed_clock_event_pairs_rejected"] == len(rejected)
