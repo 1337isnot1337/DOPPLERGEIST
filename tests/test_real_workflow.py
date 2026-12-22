@@ -10,20 +10,25 @@ import gzip
 from http.client import HTTPConnection
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import threading
+import time
 
 from matplotlib.image import imread
 import numpy as np
 import pytest
 
+from dopplergeist import automatic
 from dopplergeist.cli import operator_config, requested_time_window
 from dopplergeist.discovery import DiscoverySettings, _plot_event, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
 from dopplergeist.event_reviews import apply_review, read_reviews
+from dopplergeist.group_reviews import apply_group_review
+from dopplergeist.intake import intake_recording
 from dopplergeist.job_summary import clean_filename, describe_job, list_jobs, result_lines
 from dopplergeist.jobs import JobManager, show_interruption
 from dopplergeist.service import JobServer
@@ -336,6 +341,82 @@ def test_job_of_a_killed_process_is_shown_as_failed(service, tmp_path):
                               "--jobs", str(tmp_path), "--watch"], capture_output=True, text=True, timeout=60)
     assert watched.returncode == 1 and json.loads(watched.stdout)["reason_code"] == "interrupted"
     assert saved(directory, "result.json") == running
+
+
+def test_rejected_curve_does_not_return_as_its_duplicate(service, tmp_path, monkeypatch):
+    server, first = service
+    shown = first["events"][0]
+    # Overlapping windows can measure one ridge twice. Only the better record is shown.
+    hidden = dict(shown, event_id="second-record", quality={})
+    monkeypatch.setattr("dopplergeist.discovery.discover_events", lambda *args, **kwargs: [shown, hidden])
+    audio = server.manager.directory(first["job_id"]) / "input.wav"
+    (tmp_path / "out/discovery").mkdir(parents=True)
+    (tmp_path / "out/discovery/discovery.json").write_text(json.dumps({"source_sha256": first["recording"]["source_sha256"]}))
+    result = automatic.analyze({"schema_version": 1, "audio_path": str(audio), "excluded_event_ids": [shown["event_id"]]},
+                               tmp_path / "out")
+    assert result["events"] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX process groups")
+def test_processes_of_a_killed_worker_are_stopped(tmp_path, monkeypatch):
+    start = subprocess.Popen
+    child = tmp_path / "child"
+    monkeypatch.setattr("dopplergeist.jobs.subprocess.Popen", lambda command, **kwargs: start(
+        ["sh", "-c", f"sleep 300 & echo $! > '{child}'; kill -KILL $$"], **kwargs))
+    manager = JobManager(tmp_path / "jobs")
+    try:
+        assert analyze(manager)["reason_code"] == "worker_exit"
+        deadline = time.monotonic() + 10
+        with pytest.raises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                os.kill(int(child.read_text()), 0)
+                time.sleep(0.1)
+    finally:
+        manager.close()
+
+
+def test_job_without_a_worker_does_not_stay_running(service, tmp_path):
+    server, first = service
+    manager = JobManager(tmp_path)
+    directory = manager.root / first["job_id"]
+    try:
+        shutil.copytree(server.manager.directory(first["job_id"]), directory)
+        (directory / "result.json").write_text(json.dumps(
+            {"schema_version": 1, "job_id": first["job_id"], "status": "running", "stage": "discovery", "progress": 0.3}))
+        assert manager.get(first["job_id"])["reason_code"] == "worker_exit"
+        assert saved(directory, "result.json")["status"] == "failed"
+        assert manager.wait(manager.resume(first["job_id"])["job_id"])["status"] == "needs_input"
+    finally:
+        manager.close()
+
+
+def test_reviewed_job_can_be_resumed(service, tmp_path):
+    server, first = service
+    manager = JobManager(tmp_path, {"search_workers": 1})
+    try:
+        directory = manager.root / first["job_id"]
+        shutil.copytree(server.manager.directory(first["job_id"]), directory)
+        group = first["events"][0].get("harmonic_group_id") or first["events"][0]["event_id"]
+        apply_group_review(directory, {group}, group, "good", False)
+        reviewed = manager.wait(manager.reanalyze_groups(first["job_id"])["job_id"])
+        timed = manager.wait(manager.search_again(reviewed["job_id"], time_window=WINDOW)["job_id"])
+        assert timed["status"] == "inconclusive"
+        again = manager.wait(manager.resume(timed["job_id"])["job_id"])
+        assert (again["reason_code"], again["events"]) == (timed["reason_code"], timed["events"])
+        assert saved(manager.directory(timed["job_id"]), "provenance.json")["resumed_from"] == "reviewed_groups"
+    finally:
+        manager.close()
+
+
+def test_audio_is_read_on_a_disk_without_hard_links(service, tmp_path, monkeypatch):
+    server, first = service
+    def refuse(*args, **kwargs):
+        raise PermissionError("Operation not permitted")
+    monkeypatch.setattr(os, "link", refuse)
+    source = server.manager.directory(first["job_id"])
+    recording = intake_recording(source / "input.wav", tmp_path / "intake")
+    assert recording.samples_path.read_bytes() == (source / "intake/recording.f32").read_bytes()
+    assert sorted(path.name for path in (tmp_path / "intake").iterdir()) == ["intake.json", "recording.f32", "recording.json"]
 
 
 @pytest.mark.parametrize(("start", "end", "message"), [

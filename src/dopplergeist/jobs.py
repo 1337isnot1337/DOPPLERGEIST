@@ -1,6 +1,6 @@
 """Persistent local jobs; each analysis has its own cancellable process group."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import portalocker
 import re
@@ -243,13 +243,17 @@ class JobManager:
                 # One damaged job must not hide the others. The job list shows it as unreadable.
                 print(f"Skipped a job with an unreadable result: {path}: {exc}", file=sys.stderr)
                 continue
-            with _control_lock(path.parent):
-                old = read_json(path)
-                if old["status"] not in TERMINAL:
-                    if (path.parent / "cancel").exists():
-                        result(path.parent, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(old))
-                    else:
-                        result(path.parent, "failed", reason_code="interrupted", message="Service stopped before completion; submit a new job to retry.", **_evidence(old))
+            try:
+                with _control_lock(path.parent):
+                    old = read_json(path)
+                    if old["status"] not in TERMINAL:
+                        if (path.parent / "cancel").exists():
+                            result(path.parent, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(old))
+                        else:
+                            result(path.parent, "failed", reason_code="interrupted", message="Service stopped before completion; resume the job, or search its recording again.", **_evidence(old))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # A full disk or a read-only job must not stop the service either.
+                print(f"Could not update an interrupted job: {path}: {exc}", file=sys.stderr)
 
     def directory(self, job_id):
         if not _is_job_id(job_id):
@@ -260,7 +264,27 @@ class JobManager:
         return path
 
     def get(self, job_id):
-        return read_json(self.directory(job_id) / "result.json")
+        value = read_json(self.directory(job_id) / "result.json")
+        return value if value["status"] in TERMINAL else self.recover(job_id) or value
+
+    def recover(self, job_id):
+        """Return the result of a job that ended without saving it, or None while it is active.
+
+        The last status cannot be written while the disk is full, for example.
+        """
+        with self._mutex:
+            if self._closed or job_id in self._threads or job_id in self._processes:
+                return None
+            directory = self.directory(job_id)
+            current = read_json(directory / "result.json")
+            if current["status"] in TERMINAL:
+                return current
+            fields = dict(reason_code="worker_exit", message="The analysis stopped and could not save its last status. "
+                          "Check the free disk space and the permissions of the jobs folder.", **_evidence(current))
+            try:
+                return result(directory, "failed", **fields)
+            except OSError:
+                return dict(schema_version=1, job_id=job_id, status="failed", **fields)
 
     def submit(self, metadata, source, size, *, suffix=".mp3", filename=None):
         """Copy exactly size bytes from a binary stream before launching analysis."""
@@ -367,13 +391,13 @@ class JobManager:
         try:
             if not self._wait_for_turn(directory):
                 with self._mutex, _control_lock(directory):
-                    current = self.get(directory.name)
+                    current = read_json(directory / "result.json")
                     if current["status"] not in TERMINAL:
                         result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
                 return
             try:
                 with self._mutex:
-                    if self.get(directory.name)["status"] in TERMINAL:
+                    if read_json(directory / "result.json")["status"] in TERMINAL:
                         return
                     env = dict(os.environ)
                     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
@@ -396,22 +420,26 @@ class JobManager:
                         if (directory / "cancel").exists():
                             with self._mutex:
                                 self._stop(process)
-                                current = self.get(directory.name)
+                                current = read_json(directory / "result.json")
                                 if current["status"] not in TERMINAL:
                                     result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
                             break
                         if time.monotonic() >= deadline:
                             self._stop(process)
                             with self._mutex, _control_lock(directory):
-                                current = self.get(directory.name)
+                                current = read_json(directory / "result.json")
                                 if current["status"] not in TERMINAL:
                                     if (directory / "cancel").exists():
                                         result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
                                     else:
                                         result(directory, "inconclusive", reason_code="work_limit", message="Analysis exceeded the configured wall-time budget. Resume the job to continue with a new budget; partial artifacts are preserved.", **_evidence(current))
                             break
+                if os.name != "nt":
+                    # A killed worker cannot stop its own search processes.
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
                 with self._mutex, _control_lock(directory):
-                    current = self.get(directory.name)
+                    current = read_json(directory / "result.json")
                     if current["status"] not in TERMINAL:
                         if (directory / "cancel").exists():
                             result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
@@ -421,7 +449,7 @@ class JobManager:
                 self._serial.release()
         except Exception as exc:
             with self._mutex, _control_lock(directory):
-                current = self.get(directory.name)
+                current = read_json(directory / "result.json")
                 if current["status"] not in TERMINAL:
                     if (directory / "cancel").exists():
                         result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
@@ -477,11 +505,13 @@ class JobManager:
                 raise ValueError("The previous worker is still stopping; try again")
             if sum(thread.is_alive() for thread in self._threads.values()) >= self.max_pending:
                 raise OverflowError("Job queue is full; try again after a job finishes")
-            from .checkpoint_resume import upgrade_legacy_job
-            upgrade_legacy_job(directory)
-            from .automatic import _load_audio_checkpoint
-            _load_audio_checkpoint(directory, _request_with_saved_audio(directory, read_json(directory / "request.json")),
-                                   read_json(directory / "operator.json"))
+            request = _request_with_saved_audio(directory, read_json(directory / "request.json"))
+            # Reviewed groups are measured again in seconds, so they need no audio checkpoint.
+            if not request.get("reviewed_groups"):
+                from .checkpoint_resume import upgrade_legacy_job
+                upgrade_legacy_job(directory)
+                from .automatic import _load_audio_checkpoint
+                _load_audio_checkpoint(directory, request, read_json(directory / "operator.json"))
             write_json(directory / f"result-before-resume-{uuid.uuid4().hex}.json", current)
             (directory / "cancel").unlink(missing_ok=True)
             saved_audio = {key: current[key] for key in ("recording", "events") if key in current}
@@ -768,7 +798,8 @@ class _Heartbeat:
     terminal result is written and dies with the worker process.
     """
 
-    def __init__(self, directory, lock, latest, interval_s):
+    def __init__(self, directory, lock, latest, interval_s, parent_pid=None):
+        self.parent_pid = parent_pid
         self.directory, self.lock, self.latest, self.interval_s = Path(directory), lock, latest, interval_s
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="progress-heartbeat", daemon=True)
@@ -797,6 +828,9 @@ class _Heartbeat:
 
     def _run(self):
         while not self._stop.wait(min(5.0, self.interval_s)):
+            if self.parent_pid is not None and os.name != "nt" and os.getppid() != self.parent_pid:
+                # Only Linux ends a worker with its service. Elsewhere it must notice this itself.
+                os.killpg(os.getpgrp(), signal.SIGTERM)
             self.beat()
 
 
@@ -829,7 +863,7 @@ def execute(directory, parent_pid=None, resume=False):
             latest.update(value=value, time=time.monotonic())
             return value
 
-    heartbeat = _Heartbeat(directory, lock, latest, HEARTBEAT_INTERVAL_S)
+    heartbeat = _Heartbeat(directory, lock, latest, HEARTBEAT_INTERVAL_S, parent_pid)
     try:
         try:
             progress("intake", 0.02, message="Starting analysis.")

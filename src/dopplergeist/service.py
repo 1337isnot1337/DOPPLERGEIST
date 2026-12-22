@@ -341,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
                 from .jobs import status_for_display
                 directory = manager.directory(job_id)
                 value, version = self.server.snapshot(directory)
+                if value.get("status") in {"queued", "running"}:
+                    value = manager.recover(job_id) or value
                 shown = dict(status_for_display(directory, value), events_version=version)
                 if (parse_qs(urlsplit(self.path).query).get("known_events") or [None])[0] == version:
                     shown.pop("events", None)

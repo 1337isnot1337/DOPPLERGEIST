@@ -218,7 +218,14 @@ def intake_recording(source, output_dir, *, time_window=None, sample_rate_hz=400
                 resampling=f"ffmpeg swresample, filter_size {resample_filter_size}, cutoff 0.95; timestamps start at decoded sample zero",
                 usable_frequency_hz=[0.0, .45 * min(sample_rate_hz, int(audio["sample_rate"]))])
         # Exclusive creation also prevents accidental replacement on concurrent intake.
-        os.link(temporary, samples_path)
+        try:
+            os.link(temporary, samples_path)
+        except FileExistsError:
+            raise
+        except OSError:
+            # Some file systems, such as exFAT, have no hard links.
+            samples_path.open("xb").close()
+            os.replace(temporary, samples_path)
         with metadata_path.open("x") as target:
             target.write(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
         with (output / "intake.json").open("x") as target:
