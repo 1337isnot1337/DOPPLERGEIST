@@ -545,6 +545,10 @@ does not establish real terrain or altitude-datum accuracy. Its result retains
 that limitation for real recordings.
 Local overrides require prebuilt indexes and retain their actual coverage.
 
+`search_budget.top_k` limits the list of candidates. Up to half of its places
+hold the best place found for each aircraft, so one aircraft that fits over a
+wide area cannot push all others out.
+
 `search_budget.max_tiles` limits the initial root-tile prefix. Recursive
 subdivision can create more work than that root limit, so use
 `search_budget.max_tile_evaluations` to cap newly scored coarse tiles in one
