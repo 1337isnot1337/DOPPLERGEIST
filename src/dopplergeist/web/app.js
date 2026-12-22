@@ -299,6 +299,8 @@ const STAGES = [
   ['search', 'Location search'], ['refinement', 'Refinement'], ['decision', 'Decision'],
 ];
 
+const countLabel = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
 function formatDuration(seconds) {
   const total = Math.max(0, Math.floor(seconds));
   const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
@@ -444,13 +446,90 @@ function hypothesisMapPanel(candidates, jobId) {
   return panel;
 }
 
+// While this is set, the upload form edits the time and area of a saved job.
+let searchAgainJob = null;
+
+async function startSearchAgain(id) {
+  let saved = {};
+  try { saved = await api(artifactUrl(id, 'request.json')); }
+  catch (_) { /* The form still works without the saved values. */ }
+  if (id !== activeJob) return;
+  searchAgainJob = id;
+  setSearchAgainForm(true);
+  setJobMode(true);
+  areaControl?.invalidateSize();
+  const time = value => (value || '').slice(0, 19);
+  const savedWindow = saved.time_window;
+  $('start').value = time(savedWindow?.start_utc);
+  // The field has whole seconds. Round the end up so that the window never shrinks.
+  $('end').value = savedWindow && /\.\d*[1-9]/.test(savedWindow.end_utc)
+    ? new Date(Date.parse(`${time(savedWindow.end_utc)}Z`) + 1000).toISOString().slice(0, 19) : time(savedWindow?.end_utc);
+  $('time-source').value = savedWindow?.source_detail || '';
+  const area = saved.search || {};
+  const profile = countryProfiles.find(item => (area.country ? item.country === area.country : item.coverage === area.coverage));
+  if (profile) {
+    $('country').value = profile.country;
+    areaControl?.refreshCountry(true);
+    if (area.bounds_wsen) areaControl?.setBounds(area.bounds_wsen, true);
+  }
+  $('upload-heading').scrollIntoView({block: 'start'});
+  $('start').focus({preventScroll: true});
+}
+
+function setSearchAgainForm(active) {
+  $('upload-heading').textContent = active ? 'Search this recording again' : 'New analysis';
+  $('submit-label').textContent = active ? 'Search again' : 'Upload & analyze';
+  $('search-again-note').hidden = !active;
+  $('audio-drop').hidden = active;
+  $('audio').required = !active;
+  $('upload-error').textContent = '';
+}
+
+function stopSearchAgain() {
+  if (!searchAgainJob) return;
+  searchAgainJob = null;
+  setSearchAgainForm(false);
+  setJobMode(Boolean(activeJob));
+}
+
+function renderRequired(value) {
+  const required = $('required');
+  required.hidden = !value.required_fields?.length;
+  required.replaceChildren();
+  if (required.hidden) return;
+  const time = value.required_fields.includes('time_window');
+  required.append(node('p', time
+    ? 'The curves are measured and saved. To search for a location, add when the recording started.'
+    : `Required input: ${value.required_fields.join(', ')}.`));
+  const button = node('button', time ? 'Add the recording time' : 'Change time or area');
+  button.type = 'button';
+  button.addEventListener('click', () => startSearchAgain(value.job_id));
+  required.append(button);
+  if (time) void renderTimeHints(value.job_id, required);
+}
+
+async function renderTimeHints(id, container) {
+  let hints;
+  try { hints = (await api(artifactUrl(id, 'intake/intake.json'))).time_hints; }
+  catch (_) { return; }
+  if (id !== activeJob || !container.isConnected || !Array.isArray(hints) || !hints.length) return;
+  const details = node('details', undefined, 'time-hints');
+  details.append(node('summary', 'Time tags in this file'));
+  details.append(node('p', 'A phone, an editor or an upload can write these tags, and they may mark the end of a recording or a later export. Use one only if you know what it means for this file.', 'help'));
+  const list = node('ul');
+  for (const text of new Set(hints.map(hint => `${hint.tag}: ${hint.value}`))) list.append(node('li', text, 'mono'));
+  details.append(list);
+  container.append(details);
+}
+
 function setJobMode(active) {
-  document.body.classList.toggle('job-active', active);
+  document.body.classList.toggle('job-active', active && !searchAgainJob);
   const action = $('new-analysis');
   if (action) action.hidden = !active;
 }
 
 function leaveJob() {
+  stopSearchAgain();
   clearTimeout(timer); timer = null;
   activeJob = null;
   resetEvidence();
@@ -491,6 +570,7 @@ function render(value) {
   }
   $('cancel').hidden = terminal.has(value.status);
   $('resume').hidden = true;
+  $('search-again').hidden = !terminal.has(value.status) || Boolean(value.required_fields?.length);
   const staleAge = Number.isFinite(value.progress_age_seconds)
     ? ` Last progress update was ${formatDuration(value.progress_age_seconds)} ago; the worker may have stopped.` : '';
   const message = value.progress_stale
@@ -498,8 +578,7 @@ function render(value) {
     : (value.message || 'Analysis is running. You can return to this job using its saved link.');
   $('message').textContent = message;
   $('message').title = message;
-  $('required').hidden = !value.required_fields?.length;
-  $('required').textContent = value.required_fields?.length ? `Required input: ${value.required_fields.join(', ')}. Add the evidence to a new analysis; this run is preserved.` : '';
+  renderRequired(value);
   $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
   renderCoverage(value.coverage, value.status);
   const signature = `${value.status}|${JSON.stringify(value.candidates || [])}`;
@@ -874,6 +953,8 @@ function overviewDisplayY(meta, frequency, displayHeight, range) {
   return Math.max(0, Math.min(1, share)) * displayHeight;
 }
 
+const OVERVIEW_MAX_PX_PER_S = 12;
+
 function sizeOverview(value, meta) {
   const wrap = $('overview-image-wrap');
   if (!wrap || !meta) return {displayHeight: 420, width: 0, range: meta?.frequency_hz || [40, 8000]};
@@ -884,7 +965,10 @@ function sizeOverview(value, meta) {
   const aspect = meta.width / meta.height;
   const scroll = $('overview-scroll');
   const available = Math.max(280, scroll?.clientWidth || 0);
-  const width = Math.max(available, Math.round(imageHeight * aspect));
+  // The image has a fixed pixel width. Past this scale a short recording only
+  // turns into wide blocks that need scrolling.
+  const natural = Math.min(imageHeight * aspect, OVERVIEW_MAX_PX_PER_S * (meta.end_s - meta.start_s));
+  const width = Math.max(available, Math.round(natural));
   wrap.style.width = `${width}px`;
   wrap.style.height = `${displayHeight}px`;
   wrap.dataset.displayHeight = String(displayHeight);
@@ -899,7 +983,7 @@ function sizeOverview(value, meta) {
   return {displayHeight, width, range};
 }
 
-function renderOverviewAxes(meta, displayHeight, range) {
+function renderOverviewAxes(meta, displayHeight, range, width) {
   const yAxis = $('overview-y-axis');
   if (yAxis) {
     yAxis.replaceChildren();
@@ -916,7 +1000,7 @@ function renderOverviewAxes(meta, displayHeight, range) {
   if (xAxis) {
     xAxis.replaceChildren();
     const duration = meta.end_s - meta.start_s;
-    const step = duration > 1800 ? 600 : 300;
+    const step = [5, 10, 15, 30, 60, 120, 300, 600, 1800].find(seconds => seconds * width / duration >= 90) || 3600;
     for (let time = 0; time <= duration + 1e-6; time += step) {
       const minutes = Math.floor(time / 60);
       const seconds = Math.round(time % 60);
@@ -1072,13 +1156,13 @@ function renderOverview(value, force = false) {
   if (meta) {
     const label = $('overview-band-label');
     if (label) label.textContent = `Full ${meta.frequency_hz[0]}–${meta.frequency_hz[1]} Hz`;
-    const {displayHeight, range} = sizeOverview(value, meta);
-    renderOverviewAxes(meta, displayHeight, range);
+    const {displayHeight, width, range} = sizeOverview(value, meta);
+    renderOverviewAxes(meta, displayHeight, range, width);
     const version = artifactVersion(value.job_id, 'discovery/overview.png');
     image.src = `${artifactUrl(value.job_id, 'discovery/overview.png')}${version ? `?v=${encodeURIComponent(version)}` : ''}`;
     image.alt = `Full-recording spectrogram from ${meta.start_s.toFixed(0)} to ${meta.end_s.toFixed(0)} seconds`;
     drawOverview(value);
-    $('overview-status').textContent = `${range[0].toFixed(0)}–${range[1].toFixed(0)} Hz (${meta.scale}) · 0–${(meta.end_s / 60).toFixed(0)} min · ${groupIdentityEntries(value).length} groups`;
+    $('overview-status').textContent = `${range[0].toFixed(0)}–${range[1].toFixed(0)} Hz (${meta.scale}) · ${formatDuration(meta.end_s - meta.start_s)} · ${countLabel(groupIdentityEntries(value).length, 'group')}`;
   } else {
     image.removeAttribute('src');
     $('overview-svg').replaceChildren();
@@ -1166,7 +1250,7 @@ function renderGroupReview(value) {
   toolbar.setAttribute('role', 'toolbar');
   toolbar.setAttribute('aria-label', 'Curve group review');
   const countsLine = node('div', undefined, 'review-counts');
-  countsLine.append(node('strong', `${counts.all} groups`));
+  countsLine.append(node('strong', countLabel(counts.all, 'group')));
   countsLine.append(node('span', `${counts.good} good`, 'count-good'));
   countsLine.append(node('span', `${counts.bad} bad`, 'count-bad'));
   countsLine.append(node('span', `${counts.unreviewed} unreviewed`, 'count-unreviewed'));
@@ -2936,10 +3020,10 @@ function renderEvents(value, force = false) {
     if (state.target) groupCounts.targets += 1;
   }
   const summary = $('measured-summary');
-  if (summary) summary.textContent = `Measured curve evidence · ${groups.size} groups · ${all.length} ridges · ${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}`;
+  if (summary) summary.textContent = `Measured curve evidence · ${countLabel(groups.size, 'group')} · ${countLabel(all.length, 'ridge')} · ${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}`;
   const header = node('div', undefined, 'section-row event-section-head');
   const title = node('div');
-  title.append(node('h3', `${groups.size} groups · ${all.length} ridges · ${flaggedCount} shape flags`));
+  title.append(node('h3', `${countLabel(groups.size, 'group')} · ${countLabel(all.length, 'ridge')} · ${countLabel(flaggedCount, 'shape flag')}`));
   title.append(node('p', `${groupCounts.good} good · ${groupCounts.bad} bad · ${groupCounts.targets} target${groupCounts.targets === 1 ? '' : 's'}.`, 'help'));
   if (allCollapsed && all.length > 30) {
     title.append(node('p', 'Large recording: groups start collapsed. Use Expand all groups.', 'help'));
@@ -3167,6 +3251,7 @@ async function poll(id) {
   }
 }
 function selectJob(id) {
+  stopSearchAgain();
   activeJob = id;
   setJobMode(true);
   resetEvidence();
@@ -3180,8 +3265,8 @@ $('audio').addEventListener('change', () => {
 });
 $('upload-form').addEventListener('submit', async event => {
   event.preventDefault(); $('upload-error').textContent = '';
-  const file = $('audio').files[0];
-  if (!file || file.size <= 0 || file.size > maxBytes) { $('upload-error').textContent = `Choose a nonempty recording up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB.`; return; }
+  const file = $('audio').files[0], source = searchAgainJob;
+  if (!source && (!file || file.size <= 0 || file.size > maxBytes)) { $('upload-error').textContent = `Choose a nonempty recording up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB.`; return; }
   const start = $('start').value, end = $('end').value;
   if (end && !start) { $('upload-error').textContent = 'Enter the earliest recording start as well.'; return; }
   if (start && end && end < start) { $('upload-error').textContent = 'The latest start must be at or after the earliest start.'; return; }
@@ -3194,6 +3279,16 @@ $('upload-form').addEventListener('submit', async event => {
   if (start) {
     request.time_window = {start_utc: start + 'Z', end_utc: (end || start) + 'Z', source: 'user'};
     if ($('time-source').value.trim()) request.time_window.source_detail = $('time-source').value.trim();
+  }
+  if (source) {
+    delete request.schema_version;
+    $('submit').disabled = true;
+    try {
+      const value = await api(`/api/jobs/${source}/search`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
+      selectJob(value.job_id); render(value);
+    } catch (error) { $('upload-error').textContent = error.message; }
+    finally { $('submit').disabled = false; }
+    return;
   }
   // JSON escapes preserve Unicode notes in the ASCII-only HTTP metadata header.
   const requestMetadata = JSON.stringify(request).replace(/[^\x20-\x7e]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
@@ -3276,6 +3371,8 @@ if (focusDialog) {
   }
 }
 $('new-analysis').addEventListener('click', leaveJob);
+$('search-again').addEventListener('click', () => startSearchAgain(activeJob));
+$('search-again-cancel').addEventListener('click', stopSearchAgain);
 $('overview-full-band').addEventListener('change', event => {
   overviewFullBand = event.target.checked;
   if (!renderedJob) return;
@@ -3367,7 +3464,7 @@ function initMap() {
       setBounds(profile.bounds_wsen, true);
     }
   }
-  areaControl = {refreshCountry, invalidateSize: () => map?.invalidateSize()};
+  areaControl = {refreshCountry, setBounds, invalidateSize: () => map?.invalidateSize()};
   $('country').addEventListener('change', () => refreshCountry(true));
   BOUND_INPUTS.forEach(id => {
     $(id).addEventListener('input', () => {

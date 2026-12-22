@@ -445,6 +445,11 @@ class Handler(BaseHTTPRequestHandler):
                 payload["image"] = f"review-crops/{image_path.name}"
                 payload["source"] = source_label
                 return self._reply(payload)
+            if self.command == "POST" and parts[3:] == ["search"]:
+                body = self._json_body()
+                if body.keys() - {"time_window", "search"}:
+                    raise ValueError("Search body accepts only time_window and search")
+                return self._reply(manager.search_again(job_id, **body), 202)
             if self.command == "POST" and parts[3:] == ["reanalyze"]:
                 return self._reply(manager.reanalyze(job_id), 202)
             if self.command == "POST" and parts[3:] == ["reanalyze-groups"]:

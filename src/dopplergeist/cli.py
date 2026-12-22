@@ -77,6 +77,52 @@ def post_job_action(server_url, job_id, action, parser):
         parser.error(f"Job service returned invalid JSON when requesting {action} for {job_id}: {exc}")
 
 
+def add_search_arguments(command):
+    from .geography import public_profiles
+    command.add_argument("--start-utc",help="Earliest UTC recording start, including explicit timezone")
+    command.add_argument("--end-utc",help="Latest UTC recording start; defaults to earliest")
+    command.add_argument("--time-source",help="How the recording start window was established")
+    command.add_argument("--country",type=str.upper,choices=sorted(p["country"] for p in public_profiles()),metavar="CODE",
+                         help="Receiver country as an ISO 3166-1 alpha-2 code: US (CONUS, default), DE (Germany), ES (Spain), FR (metropolitan France, including Corsica), IT (Italy, including Sicily and Sardinia), or any other country listed in docs/COUNTRIES.md")
+    command.add_argument("--bounds",type=float,nargs=4,metavar=("WEST", "SOUTH", "EAST", "NORTH"),
+                         help="Limit the selected country profile to a WGS84 rectangle in decimal degrees")
+    command.add_argument("--jobs",default="jobs",help="Persistent job directory")
+    command.add_argument("--config",help="Operator provider/cache/search configuration JSON")
+    command.add_argument("--online",action="store_true",help="Download public data to the local cache; this can require tens of gigabytes and hours")
+    command.add_argument("--max-runtime",type=positive_runtime,default=3600,help="Wall-time limit in seconds")
+
+
+def requested_time_window(args, parser):
+    if not args.start_utc:
+        if args.time_source:
+            parser.error("--time-source requires --start-utc")
+        if args.end_utc:
+            parser.error("--end-utc requires --start-utc")
+        return None
+    window={"start_utc":args.start_utc,"end_utc":args.end_utc or args.start_utc,"source":"user"}
+    if args.time_source:
+        window["source_detail"]=args.time_source
+    return window
+
+
+def requested_area(args, saved):
+    """Apply --country and --bounds to a saved search area."""
+    from .geography import profile_for_search
+    area=saved
+    if args.country is not None:
+        profile=profile_for_search({"country":args.country})
+        area={"country":profile.country,"coverage":profile.coverage}
+    if args.bounds is not None:
+        area=dict(area,bounds_wsen=args.bounds)
+    return area
+
+
+def finish_job(manager, queued, jobs):
+    print(f"Job {queued['job_id']} started. Monitor: dopplergeist job {queued['job_id']} "
+          f"--jobs {shlex.quote(str(jobs))} --watch",file=sys.stderr,flush=True)
+    print_terminal_result(manager.wait(queued["job_id"]))
+
+
 def print_terminal_result(result):
     print(json.dumps(result, indent=2))
     if result.get("status") == "failed":
@@ -109,21 +155,16 @@ def main():
     discover.add_argument("--plot-event-details",action="store_true",help="Render a spectrogram for each proposal")
     analyze=sub.add_parser("analyze",help="Automatically locate aircraft audio, or explain insufficient evidence")
     analyze.add_argument("audio")
-    analyze.add_argument("--start-utc",help="Earliest UTC recording start, including explicit timezone")
-    analyze.add_argument("--end-utc",help="Latest UTC recording start; defaults to earliest")
-    analyze.add_argument("--time-source",help="How the recording start window was established")
-    from .geography import public_profiles
-    analyze.add_argument("--country",type=str.upper,choices=sorted(p["country"] for p in public_profiles()),metavar="CODE",
-                         help="Receiver country as an ISO 3166-1 alpha-2 code: US (CONUS, default), DE (Germany), ES (Spain), FR (metropolitan France, including Corsica), IT (Italy, including Sicily and Sardinia), or any other country listed in docs/COUNTRIES.md")
-    analyze.add_argument("--bounds",type=float,nargs=4,metavar=("WEST", "SOUTH", "EAST", "NORTH"),
-                         help="Limit the selected country profile to a WGS84 rectangle in decimal degrees")
-    analyze.add_argument("--jobs",default="jobs",help="Persistent job directory")
-    analyze.add_argument("--config",help="Operator provider/cache/search configuration JSON")
-    analyze.add_argument("--online",action="store_true",help="Download public data to the local cache; this can require tens of gigabytes and hours")
+    add_search_arguments(analyze)
     analyze.add_argument("--plot-event-details",action="store_true",
                          help="Also save a spectrogram image for every measured curve; the browser draws them on demand")
-    analyze.add_argument("--max-runtime",type=positive_runtime,default=3600,help="Wall-time limit in seconds")
     analyze.add_argument("--max-upload-mb",type=positive_int,default=100,help="Maximum recording size in MiB (default: 100)")
+    search=sub.add_parser("search",help="Search a saved analysis again with another recording time or area",
+                          description="Search a stopped job's recording again without repeating the audio analysis. "
+                                      "A new job is created and the original is kept. Omitted options keep the "
+                                      "saved time, area and operator configuration.")
+    search.add_argument("job_id",type=job_identifier)
+    add_search_arguments(search)
     serve=sub.add_parser("serve",help="Launch the local MP3 upload interface and job API")
     serve.add_argument("--jobs",default="jobs")
     serve.add_argument("--config",help="Operator provider/cache/search configuration JSON")
@@ -150,7 +191,7 @@ def main():
     resume.add_argument("--server-url",help="Base URL of the service managing this job")
     resume.add_argument("--max-runtime",type=positive_runtime,default=3600)
     args=parser.parse_args()
-    if args.command in {"analyze", "serve"}:
+    if args.command in {"analyze", "search", "serve"}:
         try:
             config=operator_config(args.config,args.online)
         except (OSError, ValueError) as exc:
@@ -191,7 +232,6 @@ def main():
             config["plot_event_details"]=True
         from .jobs import JobManager
         from .contracts import validate_request
-        from .geography import profile_for_search
         audio=Path(args.audio)
         if not audio.is_file():
             parser.error(f"Audio file is unavailable or not a regular file: {audio}")
@@ -201,20 +241,10 @@ def main():
             parser.error(f"Could not read recording: {exc}")
         if audio_size > args.max_upload_mb*1024*1024:
             parser.error(f"Recording exceeds the {args.max_upload_mb} MiB limit; increase --max-upload-mb")
-        if args.time_source and not args.start_utc:
-            parser.error("--time-source requires --start-utc")
-        if args.end_utc and not args.start_utc:
-            parser.error("--end-utc requires --start-utc")
-        request={"schema_version":1,"search":{"coverage":"conus"}}
-        if args.country is not None:
-            profile=profile_for_search({"country":args.country})
-            request["search"]={"country":profile.country,"coverage":profile.coverage}
-        if args.bounds is not None:
-            request["search"]["bounds_wsen"]=args.bounds
-        if args.start_utc:
-            request["time_window"]={"start_utc":args.start_utc,"end_utc":args.end_utc or args.start_utc,"source":"user"}
-            if args.time_source:
-                request["time_window"]["source_detail"]=args.time_source
+        window=requested_time_window(args,parser)
+        request={"schema_version":1,"search":requested_area(args,{"coverage":"conus"})}
+        if window:
+            request["time_window"]=window
         try:
             validate_request(dict(request, audio_path=str(audio)))
         except ValueError as exc:
@@ -230,9 +260,27 @@ def main():
                     queued=manager.submit(request,source,audio_size,suffix=audio.suffix)
             except (OSError, ValueError, OverflowError) as exc:
                 parser.error(f"Could not submit recording: {exc}")
-            print(f"Job {queued['job_id']} started. Monitor: dopplergeist job {queued['job_id']} "
-                  f"--jobs {shlex.quote(str(args.jobs))} --watch",file=sys.stderr,flush=True)
-            print_terminal_result(manager.wait(queued["job_id"]))
+            finish_job(manager,queued,args.jobs)
+        finally:
+            manager.close()
+    elif args.command=="search":
+        from .jobs import JobManager, read_json
+        directory=Path(args.jobs)/args.job_id
+        window=requested_time_window(args,parser)
+        try:
+            saved=read_json(directory/"request.json")
+            if not args.config and not args.online:
+                config=read_json(directory/"operator.json")
+            # The saved upload already passed the limit it was submitted with.
+            manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,max_upload_bytes=sys.maxsize)
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read job {args.job_id}: {exc}")
+        try:
+            try:
+                queued=manager.search_again(args.job_id,time_window=window,search=requested_area(args,saved["search"]))
+            except (KeyError, OSError, OverflowError, ValueError) as exc:
+                parser.error(f"Could not search job {args.job_id} again: {exc}")
+            finish_job(manager,queued,args.jobs)
         finally:
             manager.close()
     elif args.command=="job":
