@@ -6,6 +6,8 @@ import shlex
 import unicodedata
 import uuid
 
+from .places import aircraft_label, distinct_places
+
 STATUS_TEXT = {
     "queued": "Waiting in queue", "running": "Running", "needs_input": "Needs input",
     "succeeded": "Location supported", "inconclusive": "Inconclusive", "failed": "Failed",
@@ -133,17 +135,20 @@ def result_lines(result, *, filename=None, jobs="jobs"):
         lines.append(f"Curves: {len(events)} in {len(groups)} group{'' if len(groups) == 1 else 's'}")
         for members in sorted(groups.values(), key=len, reverse=True)[:3]:
             low, high = min(e["band_hz"][0] for e in members), max(e["band_hz"][1] for e in members)
-            lines.append(f"    {len(members)} curves, {min(e['start_s'] for e in members):.0f}-"
+            lines.append(f"    {len(members)} curve{'' if len(members) == 1 else 's'}, {min(e['start_s'] for e in members):.0f}-"
                          f"{max(e['end_s'] for e in members):.0f} s, {low:.0f}-{high:.0f} Hz")
         if len(groups) > 3:
             lines.append(f"    and {len(groups) - 3} smaller groups")
     candidates = result.get("candidates") or []
     if candidates:
         lines.append("Supported location:" if status == "succeeded"
-                     else "Best-ranked places. The evidence does not support any of them as the location:")
-        for candidate in candidates[:1 if status == "succeeded" else 3]:
-            lines.append(f"    {candidate['lat']:.5f}, {candidate['lon']:.5f}  score {candidate['score']:.3f}  "
-                         f"flights {', '.join(dict.fromkeys(candidate['flight_ids']))}")
+                     else "Best places for different aircraft or areas. The evidence does not support any of them as the location:")
+        for place in distinct_places(candidates, 1 if status == "succeeded" else 6):
+            candidate = candidates[place["rank"] - 1]
+            aircraft = ", ".join(dict.fromkeys(map(aircraft_label, candidate["flight_ids"])))
+            away = f", {place['distance_m'] / 1000:.1f} km from the first" if place["rank"] > 1 else ""
+            lines.append(f"    {place['rank']:3}. {candidate['lat']:.5f}, {candidate['lon']:.5f}  "
+                         f"score {candidate['score']:.3f}  aircraft {aircraft}{away}")
         lines.append("    A score ranks places. It is not a probability.")
     coverage = result.get("coverage") or {}
     for limitation in (coverage.get("limitations") or [])[:3]:
