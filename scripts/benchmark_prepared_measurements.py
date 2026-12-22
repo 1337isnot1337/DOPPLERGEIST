@@ -24,6 +24,8 @@ except ImportError:  # Windows does not provide the Unix resource module.
     resource = None
 
 ROOT = Path(__file__).resolve().parents[1]
+# The benchmark index stores type codes but no engine types.
+AIRCRAFT_TYPES = ROOT / "tests/data/icao_aircraft_types-2026-09-08.json"
 
 
 def json_scalar(value):
@@ -62,6 +64,7 @@ def query_tracks(index, points, events, budget, scoring, bounds, time_range, *,
                  anchor_window=None, clock_partition_query=False):
     """Count actual index traversal while exercising the production overload path."""
     from dopplergeist import tiled_search
+    from dopplergeist.aircraft_types import load_classes
 
     requested_time_range = list(time_range)
     narrow_query = getattr(tiled_search, "_partition_query_time_range", None)
@@ -85,7 +88,7 @@ def query_tracks(index, points, events, budget, scoring, bounds, time_range, *,
     radius = max(event["slant_range_m"][1] for event in events)
     tracks, points = tiled_search._tracks_for_points(
         [CountedIndex()], bounds, time_range, budget, points, None, radius,
-        scoring.get("c", 343.0))
+        scoring.get("c", 343.0), {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]})
     accounting = {
         "requested_time_range_s": requested_time_range,
         "effective_time_range_s": list(time_range),
@@ -264,6 +267,7 @@ def worker(args):
     import dopplergeist
     import pandas as pd
     from dopplergeist import geometry, matching, tiled_search
+    from dopplergeist.aircraft_types import load_classes
     from dopplergeist.data_access import FlightIndex
     from dopplergeist.finite_search import RetentionLedger
     from dopplergeist.geometry import AcousticSupportError, Track
@@ -303,6 +307,8 @@ def worker(args):
             raise ValueError("The index is missing a recorded trajectory")
     events, measurements = matching.prepare_events(fixture["events"])
     points = pd.DataFrame([fixture["point"]])
+    # Without the type list every aircraft counts as unknown and none is scored.
+    filters = {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]}
     load_seconds = time.perf_counter() - loaded_at
     args.output.mkdir(parents=True, exist_ok=False)
     ledger = RetentionLedger(args.output / "retention.sqlite", "recorded-point-benchmark",
@@ -415,7 +421,7 @@ def worker(args):
         partition = ({"anchor_window": fixture["anchor_window_s"]}
                      if "anchor_window_s" in fixture else {})
         ranked, counts = tiled_search._score(
-            points, tracks, events, measurements, budget, fixture["scoring"], {},
+            points, tracks, events, measurements, budget, fixture["scoring"], filters,
             start_window=fixture["recording_start_window_s"], ledger=ledger, stage=stage, **partition)
         if args.include_track_query:
             execution_stages["cpa_association_scoring_and_retention"] = {
@@ -534,8 +540,9 @@ def compare(args):
             output = args.output / f"{repetition + 1}-{name}"
             command = [sys.executable, str(Path(__file__).resolve()), "_worker", "--source", str(sources[name]),
                        "--fixture", str(args.fixture.resolve()), "--output", str(output.resolve())]
-            if args.index:
-                command.extend(["--index", str(args.index.resolve())])
+            index = args.current_index if name == "current" and args.current_index else args.index
+            if index:
+                command.extend(["--index", str(index.resolve())])
             if args.stage_timing:
                 command.append("--stage-timing")
             if args.include_track_query:
@@ -624,6 +631,8 @@ def main():
     comparison = commands.add_parser("compare", help="Require exact output parity before reporting speedup")
     comparison.add_argument("--fixture", required=True, type=Path)
     comparison.add_argument("--index", type=Path)
+    comparison.add_argument("--current-index", type=Path,
+                            help="Index built by the current source; a source reuses stored velocities only from its own builder")
     comparison.add_argument("--baseline-source", required=True, type=Path, help="Baseline src/ directory")
     comparison.add_argument("--current-source", type=Path, default=ROOT / "src")
     comparison.add_argument("--repeats", type=int, default=3)
