@@ -18,7 +18,7 @@ import time
 import uuid
 
 from . import event_reviews, group_merges, group_reviews, manual_lines
-from .contracts import validate_recording, validate_request, validate_result
+from .contracts import utc_timestamp, validate_recording, validate_request, validate_result
 from .event_reviews import false_positive_ids
 from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
@@ -82,6 +82,11 @@ def _share_audio_analysis(source, target):
         shutil.copyfile(path, copy)
 
 
+# Added to job answers for people. They are not part of the saved result.
+DISPLAY_FIELDS = frozenset({"progress_stale", "progress_age_seconds", "elapsed_seconds",
+                            "filename", "submitted_at", "note", "events_version"})
+
+
 def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTER_S):
     """Hide active-job progress percentages when the persisted status is stale."""
     path = Path(job_dir) / "result.json"
@@ -128,6 +133,58 @@ def _control_lock(directory):
             portalocker.unlock(lockfile)
 
 
+def manager_active(root):
+    """Return whether a running process manages the jobs in this folder."""
+    try:
+        with (Path(root) / ".manager.lock").open("a+") as lockfile:
+            try:
+                portalocker.lock(lockfile, portalocker.LOCK_EX | portalocker.LOCK_NB)
+            except portalocker.exceptions.LockException:
+                return True
+            portalocker.unlock(lockfile)
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def show_interruption(root, value):
+    """Describe a saved unfinished job as failed when no process works on it.
+
+    Nothing is written. The next manager of the folder records the failure.
+    """
+    if value.get("status") not in {"queued", "running"} or manager_active(root):
+        return value
+    try:
+        # The job can finish between the first read and the check.
+        if read_json(Path(root) / value["job_id"] / "result.json")["status"] in TERMINAL:
+            return value
+    except (OSError, ValueError, KeyError):
+        pass
+    return dict(value, status="failed", reason_code="interrupted",
+                message="The process that ran this job stopped before the job finished.")
+
+
+def _request_with_saved_audio(directory, request):
+    """Read the recording from this job's folder, which may have been moved or renamed."""
+    audio = Path(directory) / Path(str(request.get("audio_path", ""))).name
+    return dict(request, audio_path=str(audio)) if audio.is_file() else request
+
+
+def _check_time_window(request, config):
+    """Refuse a recording time that cannot be searched before the audio is measured."""
+    window = request.get("time_window")
+    if not window:
+        return
+    start, end = (utc_timestamp(window[key]).timestamp() for key in ("start_utc", "end_utc"))
+    if start > time.time() + 3600:
+        raise ValueError(f"The recording start is in the future: {window['start_utc']}")
+    days = int(end // 86400) - int(start // 86400) + 1
+    limit = config.get("max_acquisition_days", 3)
+    if not config.get("flight_indexes") and days > limit:
+        raise ValueError(f"The recording start window covers {days} days, but at most {limit} can be searched. "
+                         "Give a narrower window.")
+
+
 def request_local_cancel(root, job_id):
     """Request cancellation through an active manager's cooperative marker."""
     root = Path(root).resolve()
@@ -141,19 +198,7 @@ def request_local_cancel(root, job_id):
         current = read_json(result_path)
         if current["status"] in TERMINAL:
             return current
-        lock_path = root / ".manager.lock"
-        try:
-            with lock_path.open("a+") as lockfile:
-                try:
-                    portalocker.lock(lockfile, portalocker.LOCK_EX | portalocker.LOCK_NB)
-                except portalocker.exceptions.LockException:
-                    manager_active = True
-                else:
-                    portalocker.unlock(lockfile)
-                    manager_active = False
-        except FileNotFoundError:
-            manager_active = False
-        if not manager_active:
+        if not manager_active(root):
             raise ValueError("No active job manager owns this job directory")
         (directory / "cancel").touch(mode=0o600, exist_ok=True)
         return {"job_id": job_id, "status": current["status"], "stage": current.get("stage"),
@@ -178,7 +223,8 @@ class JobManager:
             portalocker.lock(self._lockfile, portalocker.LOCK_EX | portalocker.LOCK_NB)
         except portalocker.exceptions.LockException:
             self._lockfile.close()
-            raise ValueError("Another job manager is using this directory") from None
+            raise ValueError("Another job manager is using this directory. Wait until its job finishes, "
+                             "or choose another jobs folder") from None
         self._mutex = threading.RLock()
         self._uploads_changed = threading.Condition(self._mutex)
         self._uploads = 0
@@ -229,6 +275,7 @@ class JobManager:
         """Persist one validated request, optionally preparing copied evidence first."""
         if size <= 0 or size > self.max_upload_bytes:
             raise ValueError(f"Audio size must be 1..{self.max_upload_bytes} bytes")
+        _check_time_window(request, self.config)
         with self._mutex:
             if self._closed:
                 raise ValueError("Service is shutting down")
@@ -361,7 +408,7 @@ class JobManager:
                                     if (directory / "cancel").exists():
                                         result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
                                     else:
-                                        result(directory, "inconclusive", reason_code="work_limit", message="Analysis exceeded the configured wall-time budget; inspect partial artifacts.", **_evidence(current))
+                                        result(directory, "inconclusive", reason_code="work_limit", message="Analysis exceeded the configured wall-time budget. Resume the job to continue with a new budget; partial artifacts are preserved.", **_evidence(current))
                             break
                 with self._mutex, _control_lock(directory):
                     current = self.get(directory.name)
@@ -433,7 +480,8 @@ class JobManager:
             from .checkpoint_resume import upgrade_legacy_job
             upgrade_legacy_job(directory)
             from .automatic import _load_audio_checkpoint
-            _load_audio_checkpoint(directory, read_json(directory / "request.json"), read_json(directory / "operator.json"))
+            _load_audio_checkpoint(directory, _request_with_saved_audio(directory, read_json(directory / "request.json")),
+                                   read_json(directory / "operator.json"))
             write_json(directory / f"result-before-resume-{uuid.uuid4().hex}.json", current)
             (directory / "cancel").unlink(missing_ok=True)
             saved_audio = {key: current[key] for key in ("recording", "events") if key in current}
@@ -457,7 +505,7 @@ class JobManager:
         if self.get(job_id)["status"] not in TERMINAL:
             raise ValueError("Wait for this job to finish, or stop it, before searching again")
         try:
-            saved = read_json(directory / "request.json")
+            saved = _request_with_saved_audio(directory, read_json(directory / "request.json"))
             input_data = read_json(directory / "input.json")
             input_path = directory / Path(str(input_data.get("path", ""))).name
         except (OSError, json.JSONDecodeError) as exc:
@@ -766,7 +814,7 @@ def execute(directory, parent_pid=None, resume=False):
             terminate_group(signal.SIGTERM, None)
     from .automatic import analyze
     directory = Path(directory)
-    request = read_json(directory / "request.json")
+    request = _request_with_saved_audio(directory, read_json(directory / "request.json"))
     config = read_json(directory / "operator.json")
     os.utime(directory / "request.json", None)
 

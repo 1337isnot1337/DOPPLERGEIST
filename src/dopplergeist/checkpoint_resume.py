@@ -144,6 +144,8 @@ def upgrade_legacy_job(directory):
     operator = json.loads((directory / "operator.json").read_text())
     audio = json.loads((directory / "resume.json").read_text())
     identity = _audio_identity(request, operator)
+    # Older checkpoints also saved the path of the recording. The hash identifies it.
+    audio["identity"]["request"].pop("audio_path", None)
     for key in set(audio["identity"]) | set(identity):
         if key != "modules" and audio["identity"].get(key) != identity.get(key):
             raise ValueError("Saved audio, request, settings or runtime changed")

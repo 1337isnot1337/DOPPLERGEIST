@@ -11,7 +11,7 @@ from pyproj import Geod
 from dopplergeist.automatic import _decide
 from dopplergeist.contracts import validate_result
 from dopplergeist.finite_search import RetentionLedger, classified_assessment
-from dopplergeist.jobs import JobManager
+from dopplergeist.jobs import DISPLAY_FIELDS, JobManager
 from dopplergeist.service import JobServer
 from dopplergeist.tiled_search import merge_candidates
 
@@ -59,7 +59,8 @@ def test_actual_retention_evidence_survives_the_product_boundary(tmp_path, case,
     search = {"ranked": kept, "status": "complete", "scoring_time_is_locked": True,
               "alternative_modes_exhaustively_assessed": False,
               "finite_search_evidence": finite, "core_assessed_mode_ids": assessed}
-    state = {"coverage": {"search_complete": True, "data_status": "available", "limitations": []},
+    state = {"coverage": {"search_complete": True, "data_status": "available", "limitations": [],
+                          "requested_area": {"coverage": "conus"}},
              "recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z",
                                            "end_utc": "2026-09-21T14:13:20Z", "source": "user"}}}
     before = deepcopy(search)
@@ -73,7 +74,7 @@ def test_actual_retention_evidence_survives_the_product_boundary(tmp_path, case,
     output = tmp_path / "jobs" / job_id
     output.mkdir(parents=True)
     result = _decide(search, events, events, [], [], None, state, output,
-                     {"refine_finalists": 0}, finish, lambda: None)
+                     {"refine_finalists": 0}, finish, lambda *args: None)
     artifact = json.loads((output / "decision.json").read_text())
     assert result["reason_code"] == reason
     assert result["status"] == ("succeeded" if case == "complete" else "inconclusive")
@@ -97,7 +98,8 @@ def test_actual_retention_evidence_survives_the_product_boundary(tmp_path, case,
         try:
             url = f"http://127.0.0.1:{server.server_port}/api/jobs/{job_id}"
             with urlopen(url) as response:
-                assert json.load(response) == wire
+                shown = json.load(response)
+            assert {key: value for key, value in shown.items() if key not in DISPLAY_FIELDS} == wire
             with urlopen(url+"/artifacts/decision.json") as response:
                 assert json.load(response) == artifact
         finally:

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from dopplergeist.jobs import JobManager
+from dopplergeist.jobs import DISPLAY_FIELDS, JobManager
 from dopplergeist.service import JobServer
 
 
@@ -47,9 +47,7 @@ def submit_and_wait(tmp_path, payload, *, time_window=None, config=None):
         directory = manager.directory(queued["job_id"])
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}") as response:
             shown = json.load(response)
-        display_only = {"progress_stale", "progress_age_seconds", "elapsed_seconds",
-                            "filename", "submitted_at", "note", "events_version"}
-        assert {key: value for key, value in shown.items() if key not in display_only} == final
+        assert {key: value for key, value in shown.items() if key not in DISPLAY_FIELDS} == final
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}/artifacts/input.mp3") as response:
             assert response.read() == payload
         return final, directory
@@ -82,14 +80,18 @@ def test_stationary_mp3_returns_no_events_without_search(tmp_path):
     assert not (directory / "search").exists()
 
 
-@pytest.mark.parametrize("discovery", [None, {"chunk_s": 24., "overlap_s": 16.}])
-def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path, discovery):
+def test_custom_discovery_settings_are_refused(tmp_path):
+    final, _ = submit_and_wait(tmp_path, encoded_mp3(tmp_path), time_window=WINDOW,
+                               config={"discovery": {"chunk_s": 24., "overlap_s": 16.}})
+    assert (final["status"], final["reason_code"]) == ("failed", "invalid_configuration")
+
+
+def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path):
     pytest.importorskip("dopplergeist.data_access")
     pytest.importorskip("dopplergeist.matching")
     pytest.importorskip("dopplergeist.tiled_search")
     payload = encoded_mp3(tmp_path, moving=True)
-    config = {"discovery": discovery} if discovery is not None else {}
-    final, directory = submit_and_wait(tmp_path, payload, time_window=WINDOW, config=config)
+    final, directory = submit_and_wait(tmp_path, payload, time_window=WINDOW, config={})
     assert final["status"] == "inconclusive" and final["reason_code"] == "data_unavailable", final
     assert len(final["events"]) >= 1
     # Curve images are drawn when they are first viewed.
@@ -103,9 +105,9 @@ def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path, di
     from dataclasses import asdict
     from dopplergeist.discovery import DiscoverySettings
     receipt = json.loads((directory/"discovery/discovery.json").read_text())
-    assert receipt["settings"] == asdict(DiscoverySettings(**(discovery or {})))
-    assert len(receipt["chunks"]) > 1 if discovery else len(receipt["chunks"]) == 1
-    assert json.loads((directory/"operator.json").read_text()) == config
+    assert receipt["settings"] == asdict(DiscoverySettings())
+    assert len(receipt["chunks"]) == 1
+    assert json.loads((directory/"operator.json").read_text()) == {}
 
 
 def test_corrupt_upload_returns_predictable_decode_failure(tmp_path):
@@ -126,11 +128,11 @@ def test_subset_association_preserves_original_event_identity(tmp_path):
     search = {"status": "complete", "scoring_time_is_locked": True, "ranked": [
         {"event_indices": [1, 2], "unmatched_event_ids": ["event-0"], "flight_ids": ["second-flight", "third-flight"], "lat": 40., "lon": -100.,
          "score": -1., "recording_start_time_s": 1788897600., "event_diagnostics": [{"rmse_hz": .1}, {"rmse_hz": .2}]}]}
-    state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}}, "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+    state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}}, "coverage": {"search_complete": True, "data_status": "available", "limitations": [], "requested_area": {"coverage": "conus"}}}
     def finish(status, reason_code=None, message=None, **fields):
         return dict(status=status, reason_code=reason_code, message=message, **fields)
     final = _decide(search, events, events, [None]*3, [], None, state, tmp_path,
-                    {"refine_finalists": 0}, finish, lambda: None)
+                    {"refine_finalists": 0}, finish, lambda *args: None)
     assert final["status"] == "inconclusive"
     assert final["candidates"][0]["event_ids"] == ["event-1", "event-2"]
     diagnostics = read_json(tmp_path / "refined-candidates.json")["matching_diagnostics"]
@@ -160,7 +162,7 @@ def test_acquisition_budget_counts_utc_archive_days_across_midnight(tmp_path):
     recording = SimpleNamespace(metadata={"time_window": window, "duration_s": 61.})
     request = {"schema_version": 1, "audio_path": "unused", "time_window": window, "search": {"coverage": "conus"}}
     with pytest.raises(MissingData, match="acquisition budget"):
-        _search(request, recording, [event], tmp_path, {"cache_root": str(tmp_path), "max_acquisition_days": 1}, lambda: None)
+        _search(request, recording, [event], tmp_path, {"cache_root": str(tmp_path), "max_acquisition_days": 1}, lambda *args: None)
     assert not (tmp_path/"flights").exists()
 
 
@@ -199,11 +201,11 @@ def test_refinement_preserves_same_association_model_modes(tmp_path, monkeypatch
     index = SimpleNamespace(query=lambda *args: tracks)
     search = {"ranked": raw, "status": "complete", "scoring_time_is_locked": True, "alternative_modes_exhaustively_assessed": True}
     state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}},
-             "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+             "coverage": {"search_complete": True, "data_status": "available", "limitations": [], "requested_area": {"coverage": "conus"}}}
     def finish(status, reason_code=None, message=None, **fields):
         return dict(status=status, **fields)
     final = automatic._decide(search, events, events, [None]*2, [index], None, state, tmp_path,
-                              {"refine_finalists": 5}, finish, lambda: None)
+                              {"refine_finalists": 5}, finish, lambda *args: None)
     assert set(seen) == {(row["lat"], row["lon"], row["recording_start_time_s"],
                           row.get("elev_m"), row.get("mode_id")) for row in raw}
     assert final["status"] == "inconclusive"
