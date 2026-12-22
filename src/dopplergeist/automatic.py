@@ -57,8 +57,13 @@ def _load_audio_checkpoint(output, request, config):
         files = ("intake/recording.f32", "intake/recording.json", "intake/intake.json", "discovery/discovery.json")
         if checkpoint["version"] != 1 or checkpoint["stage"] != "audio_complete":
             raise ValueError("Unsupported audio checkpoint")
-        if checkpoint["identity"] != _audio_identity(request, config):
-            raise ValueError("Audio, request, discovery settings, or detector changed")
+        identity = _audio_identity(request, config)
+        if checkpoint["identity"] != identity:
+            if any(checkpoint["identity"][key] != identity[key] for key in ("request", "source_sha256")):
+                raise ValueError("The saved recording or request was changed")
+            raise ValueError("The program or its settings changed since this job measured its curves. Start it again from "
+                             "the saved recording with \"Change time or area\" on its page, or with: "
+                             f"dopplergeist search {output.name}")
         if checkpoint["files"] != {name: _digest(output / name) for name in files}:
             raise ValueError("Saved audio checkpoint was changed")
         metadata = validate_recording(json.loads((output / "intake/recording.json").read_text()))
