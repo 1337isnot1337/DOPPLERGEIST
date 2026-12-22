@@ -690,12 +690,32 @@ def _latest_emission(hi, duration, events, filters):
     return max(original, refinement, candidate)
 
 
+# Largest area, in square kilometres, that is searched on a 1 km first grid.
+_FINE_GRID_AREA_KM2 = 250_000
+
+
+def _search_budget(config, bounds_wsen):
+    """The operator's search limits, with a first grid that suits the area.
+
+    Around the true receiver a flyover fits over a few square kilometres, but
+    under one for a close pass or a high tone. A 2 km grid often has no point
+    there. A 1 km grid takes four times as many points, so it is the default
+    only up to about the size of a large state.
+    """
+    from .tiled_search import SearchBudget
+    west, south, east, north = bounds_wsen
+    area = 6371.0088**2 * math.radians((east - west) % 360) * (
+        math.sin(math.radians(north)) - math.sin(math.radians(south)))
+    spacing = 1000.0 if area <= _FINE_GRID_AREA_KM2 else 2000.0
+    return SearchBudget(**{"spacing_m": spacing, **config.get("search_budget", {})})
+
+
 def _search(request, recording, events, output, config, search_progress, acquisition_progress=None):
     from .data_access import FlightIndex, acquire_inputs
     from .geography import profile_for_search, receiver_mask_for_search
     from .matching import prepare_events, UnreconciledHarmonicGroup, InsufficientRidgeSamples
     from .terrain import Terrain
-    from .tiled_search import SearchBudget, search_national
+    from .tiled_search import search_national
     c = float(config.get("sound_speed_mps", 343.0))
     max_distance = float(config.get("max_distance_m", 20000.0))
     try:
@@ -735,9 +755,8 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     profile = profile_for_search(request["search"])
     receiver_mask = receiver_mask_for_search(request["search"],
         cache_root=config.get("cache_root", output / "cache"), offline=config.get("offline", True))
-    budget = None
+    budget = _search_budget(config, request["search"].get("bounds_wsen", profile.bounds_wsen))
     if receiver_mask is not None:
-        budget = SearchBudget(**config.get("search_budget", {}))
         if receiver_mask.preflight_grid(request["search"].get("bounds_wsen", profile.bounds_wsen),
                                         budget.spacing_m, profile.crs) is not True:
             raise MissingData("The bounded receiver-grid check could not establish a German receiver "
@@ -773,10 +792,11 @@ def _search(request, recording, events, output, config, search_progress, acquisi
         scoring["legacy_first_batch"] = True
     geographic_options = {"receiver_mask": receiver_mask} if receiver_mask is not None else {}
     report = search_national(indexes, terrain, prepared, measurements, time_range_s=time_range, output_dir=output / "search",
-                             bounds=bounds, budget=budget or SearchBudget(**config.get("search_budget", {})),
+                             bounds=bounds, budget=budget,
                              scoring=scoring, filters=filters, input_hashes=hashes, crs=profile.crs,
                              workers=config.get("search_workers"),
                              search_progress=search_progress, **geographic_options)
+    report["first_grid_spacing_m"] = budget.spacing_m
     if shape_exclusions:
         # The shape gate is acoustic coverage, not a search-budget limit. Keep
         # the exclusions on the report so the coverage decision can state that
@@ -845,6 +865,10 @@ def _coverage(request, search, config, *, review_failures=()):
     search_complete = (search.get("tiles_total", 0) > 0 and search.get("tiles_completed") == search.get("tiles_total")
                        and not search.get("tile_failures") and not search.get("refinement_failure")
                        and search.get("all_event_groups_considered") is not False)
+    if search.get("first_grid_spacing_m", 0) > 1000:
+        limitations.append(
+            f"The points of the first search grid were {search['first_grid_spacing_m'] / 1000:g} km apart. "
+            "A 1 km grid, the default for smaller areas, finds the right place more often.")
     if review_failures:
         search_complete = False
         limitations.extend(review_failures)

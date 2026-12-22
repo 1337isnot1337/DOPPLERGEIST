@@ -518,7 +518,7 @@ audio without choosing trajectory files. The acquisition path delegates to
   "terrain": {},
   "search_workers": 12,
   "search_budget": {
-    "spacing_m": 2000,
+    "spacing_m": 1000,
     "tile_cells": 32,
     "top_k": 100,
     "refine_spacing_m": 100
@@ -544,6 +544,10 @@ SQLite files). Terrain may use the cached provider options (`geoid_path`,
 does not establish real terrain or altitude-datum accuracy. Its result retains
 that limitation for real recordings.
 Local overrides require prebuilt indexes and retain their actual coverage.
+
+Without `search_budget.spacing_m`, the first search grid has a point every
+1 km in areas up to 250,000 km² and every 2 km in larger ones, which would
+otherwise take four times as long. The finer grid finds the right place more often.
 
 `search_budget.top_k` limits the list of candidates. Up to half of its places
 hold the best place found for each aircraft, so one aircraft that fits over a
