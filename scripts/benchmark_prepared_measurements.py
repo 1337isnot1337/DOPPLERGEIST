@@ -169,7 +169,6 @@ def verify_partition_work(baseline, current):
 
 def prepare(args):
     import pandas as pd
-    from dopplergeist.aircraft_types import load_classes, track_class
     from dopplergeist.data_access import FlightIndex
     from dopplergeist.geometry import AcousticSupportError, ecef
     from dopplergeist.matching import prepare_events
@@ -205,12 +204,8 @@ def prepare(args):
             "operations": query_operations,
         }
     else:
-        # The search leaves out jets and aircraft of unknown type.
-        classes = load_classes(AIRCRAFT_TYPES)[0]
         tracks, samples = [], 0
         for track in index.query(query_bounds, query_time):
-            if track_class(track, classes) not in ("piston", "turbine"):
-                continue
             tracks.append(track)
             samples += len(track.time)
             if len(tracks) > args.max_tracks or samples > args.max_samples:
