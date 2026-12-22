@@ -765,8 +765,11 @@ def _export_group_frequency_scales(events):
 
 
 def discover_events(recording, *, output_dir=None, settings=None, plot_summary=True, plot_event_details=False,
-                    plot_group_curves=False, event_audio=False, progress_callback=None):
+                    plot_group_curves=False, event_audio=False, progress_callback=None, auxiliary=None):
     """Discover acoustic proposals; ``progress_callback(phase=..., **counts)`` reports activity only.
+
+    ``auxiliary`` is the 24 kHz copy of the same source from ``intake_pair``;
+    without it the source is decoded again.
 
     ``plot_event_details`` draws one spectrogram per ridge, which can take longer
     than detection. ``plot_group_curves`` draws only the ridges of each group.
@@ -779,6 +782,8 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
         raise ValueError("Custom discovery settings are not supported")
     if recording.metadata["sample_rate_hz"] != 4000 or recording.source_path is None:
         raise ValueError("Discovery requires a 4000 Hz intake recording with its original audio source")
+    if auxiliary is not None and auxiliary.metadata["sample_rate_hz"] != 24000:
+        raise ValueError("The auxiliary recording must have a 24000 Hz sample rate")
 
     def run(output):
         output.mkdir(parents=True, exist_ok=True)
@@ -788,10 +793,10 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
             if progress_callback:
                 progress_callback(phase=phase, **fields)
 
-        auxiliary = intake_recording(
+        high_rate = auxiliary or intake_recording(
             recording.source_path, output / "intake_high", sample_rate_hz=24000,
             progress_callback=(lambda **fields: report("decoding_high_rate", **fields)) if progress_callback else None)
-        if auxiliary.metadata["source_sha256"] != recording.metadata["source_sha256"]:
+        if high_rate.metadata["source_sha256"] != recording.metadata["source_sha256"]:
             raise ValueError("Audio source changed between intake and discovery")
         report("tracking_ridges")
         result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=auxiliary)

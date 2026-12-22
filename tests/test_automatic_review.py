@@ -39,7 +39,7 @@ def request(tmp_path, **fields):
 def run(tmp_path, monkeypatch, request_value, *, time_status="needs_input"):
     recording = FakeRecording()
     recording.time_status = time_status
-    monkeypatch.setattr("dopplergeist.intake.intake_recording", lambda *args, **kwargs: recording)
+    monkeypatch.setattr("dopplergeist.intake.intake_pair", lambda *args, **kwargs: (recording, recording))
     monkeypatch.setattr("dopplergeist.discovery.discover_events",
                         lambda *args, **kwargs: [event("event-0001", "group-a", 0.0, 10.0),
                                                  event("event-0002", "group-b", 20.0, 30.0)])

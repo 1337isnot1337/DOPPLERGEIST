@@ -132,7 +132,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
         return value
 
     try:
-        from .intake import AudioIntakeError, intake_recording
+        from .intake import AudioIntakeError, intake_pair, intake_recording
         from .discovery import DiscoverySettings, discover_events
     except ImportError as exc:
         return finish("failed", "component_unavailable", f"Automatic audio components are not installed: {exc}")
@@ -190,28 +190,26 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     if not resume and not reviewed_groups:
         progress("intake", 0.05, message="Decoding audio.")
         def report_intake_progress(**details):
-            fraction, message = _decode_progress(0.05, 0.14, "Decoding audio", **details)
+            fraction, message = _decode_progress(0.05, 0.24, "Decoding audio", **details)
             progress("intake", fraction, message=message)
 
         try:
-            recording = intake_recording(request["audio_path"], output / "intake", time_window=request.get("time_window"),
-                                         progress_callback=_throttled(report_intake_progress))
+            recording, high_rate = intake_pair(
+                request["audio_path"], output / "intake", output / "discovery" / "intake_high",
+                time_window=request.get("time_window"), progress_callback=_throttled(report_intake_progress))
         except AudioIntakeError as exc:
             return finish("failed", exc.code, str(exc))
         state["recording"] = recording.metadata
-        progress("discovery", 0.15, message="Discovering acoustic events.", recording=recording.metadata)
+        progress("discovery", 0.25, message="Discovering acoustic events.", recording=recording.metadata)
 
         def report_discovery_progress(phase, **details):
-            if phase == "decoding_high_rate":
-                fraction, message = _decode_progress(0.15, 0.24, "Discovery: decoding high-rate copy", **details)
-            else:
-                fraction, message = _DISCOVERY_PHASES.get(phase, (0.25, f"Discovery: {phase.replace('_', ' ')}."))
+            fraction, message = _DISCOVERY_PHASES.get(phase, (0.25, f"Discovery: {phase.replace('_', ' ')}."))
             progress("discovery", fraction, message=message, recording=recording.metadata)
 
         events = [validate_event(event) for event in discover_events(
             recording, output_dir=output / "discovery", settings=discovery_settings,
             plot_event_details=plot_event_details, plot_group_curves=True, event_audio=False,
-            progress_callback=_throttled(report_discovery_progress))]
+            progress_callback=_throttled(report_discovery_progress), auxiliary=high_rate)]
         high_metadata_path = output / "discovery" / "intake_high" / "recording.json"
         high_samples_path = output / "discovery" / "intake_high" / "recording.f32"
         if high_metadata_path.is_file() and high_samples_path.is_file():

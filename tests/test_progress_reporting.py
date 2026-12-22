@@ -136,11 +136,11 @@ def test_intake_progress_wrapper_passes_message_by_keyword(tmp_path, monkeypatch
         metadata = {"source_sha256": "0" * 64, "duration_s": 10.0, "sample_rate_hz": 4000,
                     "channels": 1, "source_format": "wav"}
 
-    def fake_intake(source, output, *, time_window=None, progress_callback=None):
+    def fake_intake(source, output, high_output, *, time_window=None, progress_callback=None):
         progress_callback(decoded_s=0.0, duration_s=10.0)
-        return Recording()
+        return Recording(), Recording()
 
-    monkeypatch.setattr("dopplergeist.intake.intake_recording", fake_intake)
+    monkeypatch.setattr("dopplergeist.intake.intake_pair", fake_intake)
     monkeypatch.setattr("dopplergeist.discovery.discover_events", lambda *args, **kwargs: [])
     monkeypatch.setattr(automatic, "_save_audio_checkpoint", lambda *args, **kwargs: None)
     source = tmp_path / "source.wav"
