@@ -1,0 +1,1 @@
+{"A119":{"desc":"H1T","wtc":"L"},"B350":{"desc":"L2T","wtc":"M"},"BE36":{"desc":"L1P","wtc":"L"},"C172":{"desc":"L1P","wtc":"L"},"DA40":{"desc":"L1P","wtc":"L"},"DA42":{"desc":"L2P","wtc":"L"},"P28A":{"desc":"L1P","wtc":"L"},"PC12":{"desc":"L1T","wtc":"L"},"RV12":{"desc":"L1P","wtc":"L"},"SR22":{"desc":"L1P","wtc":"L"}}

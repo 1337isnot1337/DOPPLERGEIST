@@ -23,6 +23,7 @@ from pyproj import Transformer
 
 from .data_access import CONUS, DataUnavailable, cached_sha256, content_hash, sha256, write_json
 from .finite_search import RetentionLedger, bounded_assessment, classified_assessment, identify_mode, mode_seed
+from .geography import audible_bounds
 from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
@@ -1513,10 +1514,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     # Aircraft outside the receiver rectangle can still be audible inside it.
     # Use a conservative geographic envelope for scope accounting as well as
     # expanded per-tile queries; country-cropped inputs have visible border gaps.
-    angular = (1.6 * radius + 15000) / 110000
-    lon_margin = angular / max(0.1, math.cos(math.radians(max(abs(bounds[1]), abs(bounds[3])))))
-    flight_bounds = [max(-180, bounds[0] - lon_margin), max(-90, bounds[1] - angular),
-                     min(180, bounds[2] + lon_margin), min(90, bounds[3] + angular)]
+    flight_bounds = audible_bounds(bounds, radius)
     # Sources partitioning time can jointly cover the request; union interval
     # coverage is checked only for all-type sources covering the whole spatial box.
     intervals = sorted(i.report["coverage"]["time_range_s"] for i in indexes if i.coverage_for(flight_bounds, i.report["coverage"]["time_range_s"])["scope_complete"])
@@ -1524,7 +1522,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     for lo, hi in intervals:
         if lo <= covered_until:
             covered_until = max(covered_until, hi)
-    data_complete = bool(covered_until >= time_range_s[1])
+    data_complete = bool(intervals and any(lo <= time_range_s[0] <= hi for lo, hi in intervals)
+                         and covered_until >= time_range_s[1])
     model_complete = not (support["unsupported_cpa_track_evaluations"] or support["unclassified_score_candidates"])
     model_assessed = not (support["unsupported_cpa_track_evaluations"] or support["unbounded_score_candidates"]
                          or support["unreported_trial_envelopes"])

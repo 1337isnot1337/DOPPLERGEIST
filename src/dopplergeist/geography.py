@@ -98,6 +98,15 @@ def profile_for_search(search=None):
     return profile
 
 
+def audible_bounds(bounds, max_distance_m):
+    """Return the box around ``bounds`` from which an aircraft can be heard inside it, with a reserve."""
+    west, south, east, north = bounds
+    angular = (1.6 * max_distance_m + 15000) / 110000
+    lon_margin = angular / max(0.1, math.cos(math.radians(max(abs(south), abs(north)))))
+    return [max(-180, west - lon_margin), max(-90, south - angular),
+            min(180, east + lon_margin), min(90, north + angular)]
+
+
 def public_profiles():
     """Return JSON-safe profiles for the CLI/API/browser, sorted by continent."""
     return [{"country": p.country, "coverage": p.coverage, "name": p.name,

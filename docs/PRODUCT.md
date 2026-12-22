@@ -81,6 +81,15 @@ disk-space limit is currently enforced. The example gives each job four hours; a
 for your system. Omit `--online` and supply `--config operator.json` to use
 preconfigured offline data. An unconfigured backend reports missing data.
 
+For a short search in one region, you can try an overview index. Put
+`{"flight_index_scope": "overview"}` in the JSON file passed to `--config`.
+This reduces work on the first search by decoding fewer traces. It saves no
+download time. A flight can pass between samples, so an overview alone gives
+partial data and an inconclusive result. Set the option to `"daily"` or omit
+it for a full pass over the same archive. An existing daily index takes
+priority in both modes. An explicit `flight_indexes` list still takes
+precedence over archive acquisition.
+
 CLI equivalents. A running `serve` keeps its jobs folder to itself, so `analyze`,
 `search` and `resume` use another one here:
 
