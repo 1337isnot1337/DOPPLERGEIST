@@ -12,7 +12,8 @@ from dopplergeist.geometry import AcousticSupportError, ecef
 from dopplergeist.search import cpa_table
 from dopplergeist.tracks import load_tracks
 
-AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+# The type codes of this day's flights; the recorded file and index store no engine types.
+AIRCRAFT_TYPES = Path(__file__).parent / "data/icao_aircraft_types-2026-09-08.json"
 RADIUS_M = 20000.0
 
 

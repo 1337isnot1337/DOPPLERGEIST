@@ -19,11 +19,12 @@ from dopplergeist.finite_search import RetentionLedger, bounded_assessment, clas
 from dopplergeist.matching import association_candidates, prepare_events
 from dopplergeist.ridge_overlap import selected_ridge_conflicts
 from dopplergeist.search import rank_candidates, score_candidate
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 DATA = Path(__file__).parent / "data"
 # The recorded index stores type codes but no engine types, and a search leaves out unknown types.
-AIRCRAFT_CLASSES = load_classes(DATA / "flight-archive-2026-05-17/icao_aircraft_types.js")[0]
+AIRCRAFT_CLASSES = load_classes(AIRCRAFT_TYPES)[0]
 
 
 def recorded_events(kind):

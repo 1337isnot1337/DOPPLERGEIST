@@ -11,8 +11,7 @@ from dopplergeist.matching import prepare_events
 from dopplergeist.search import cpa_table
 from dopplergeist.tiled_search import SearchBudget, _score
 from dopplergeist.tracks import load_tracks
-
-AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 def test_real_search_sieve_preserves_candidates_and_support(monkeypatch):

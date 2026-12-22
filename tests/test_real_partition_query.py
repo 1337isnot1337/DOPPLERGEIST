@@ -18,8 +18,7 @@ from dopplergeist.aircraft_types import load_classes
 from dopplergeist.data_access import FlightIndex
 from dopplergeist.matching import association_candidates, prepare_events
 from dopplergeist.tiled_search import _partition_query_time_range
-
-AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 @pytest.fixture

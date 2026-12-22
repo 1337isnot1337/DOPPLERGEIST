@@ -10,8 +10,7 @@ from dopplergeist import matching, tiled_search
 from dopplergeist.finite_search import RetentionLedger
 from dopplergeist.matching import prepare_events
 from dopplergeist.tracks import load_tracks
-
-AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path):

@@ -25,7 +25,7 @@ except ImportError:  # Windows does not provide the Unix resource module.
 
 ROOT = Path(__file__).resolve().parents[1]
 # The benchmark index stores type codes but no engine types.
-AIRCRAFT_TYPES = ROOT / "tests/data/flight-archive-2026-05-17/icao_aircraft_types.js"
+AIRCRAFT_TYPES = ROOT / "tests/data/icao_aircraft_types-2026-09-08.json"
 
 
 def json_scalar(value):

@@ -21,6 +21,8 @@ does not relicense them, and contains no blanket license for third-party data.
   their step offsets are stored. The type lookup excerpt comes from tar1090-db.
 - **Aircraft types:** [tar1090-db](https://github.com/wiedehopf/tar1090-db),
   `db/icao_aircraft_types.js`. The downloaded dictionary and normalized CSV are kept.
+  `tests/data/icao_aircraft_types-2026-09-08.json` is an excerpt with all 126 type
+  codes in the regional flight file of 8 September 2026.
   [readsb format documentation](https://github.com/wiedehopf/readsb/blob/dev/README-json.md)
   explains trace field decoding.
 - **Terrain:** Copernicus DEM GLO-30/GLO-90 public tiles and the EGM96 geoid raster

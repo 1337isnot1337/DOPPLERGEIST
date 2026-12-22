@@ -29,7 +29,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 # The benchmark index stores type codes but no engine types.
-AIRCRAFT_TYPES = ROOT / "tests/data/flight-archive-2026-05-17/icao_aircraft_types.js"
+AIRCRAFT_TYPES = ROOT / "tests/data/icao_aircraft_types-2026-09-08.json"
 
 # Query and scientific-output capture adapted from the project's PR #258
 # benchmark_prepared_measurements.py; keep the original scoring harness intact.
