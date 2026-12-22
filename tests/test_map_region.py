@@ -49,6 +49,7 @@ def test_map_assets_and_license_are_served_with_restricted_script_policy():
     # A static-only server avoids job submission, decoder work and test recordings.
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.manager = SimpleNamespace()
+        server.credentials = server.public_origin = None  # the settings of a server without a login
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

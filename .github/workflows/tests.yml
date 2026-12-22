@@ -65,6 +65,12 @@ jobs:
         run: python -m pytest -q tests/test_real_prepared_geometry_compatibility.py::test_pinned_legacy_geometry_and_data_source_preserve_real_tracks
       - name: Check native staging against unchanged recorded aircraft traces
         run: python -m pytest -q tests/test_real_native_index_staging.py
+      # The file is pinned by its SHA-256, so a saved copy is as good as a new download.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dopplergeist-geography
+          key: bkg-boundary-${{ hashFiles('src/dopplergeist/geography.py') }}
+          restore-keys: bkg-boundary-
       - name: Check country profiles against the actual BKG land boundary
         run: python scripts/check_country_profiles.py --online --cache-root "$RUNNER_TEMP/dopplergeist-geography"
       - name: Check terrain seams against observed Copernicus raster footprints
