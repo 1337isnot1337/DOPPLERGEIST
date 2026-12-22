@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -31,7 +32,7 @@ from dopplergeist.group_reviews import apply_group_review
 from dopplergeist.intake import intake_recording
 from dopplergeist.job_summary import clean_filename, describe_job, list_jobs, result_lines
 from dopplergeist.jobs import JobManager, show_interruption
-from dopplergeist.service import JobServer
+from dopplergeist.service import JobServer, _UploadBody
 
 RECORDING = gzip.decompress(
     (Path(__file__).parent / "fixtures/real_lowrate_piston_1000hz.wav.gz").read_bytes())
@@ -266,6 +267,56 @@ def test_running_job_is_not_searched_and_cancelled_jobs_leave_the_queue(tmp_path
         manager.close()
 
 
+def test_stopped_service_is_named_and_leaves_no_version_note(tmp_path):
+    manager = JobManager(tmp_path / "jobs")
+    manager._serial.acquire()  # Stands in for a long analysis that runs before these jobs.
+    waiting, cancelled = (manager.submit({"schema_version": 1}, io.BytesIO(RECORDING), len(RECORDING), suffix=".wav")["job_id"]
+                          for _ in range(2))
+    assert manager.cancel(cancelled)["message"].startswith("Cancelled by the user.")
+    manager.close()
+    assert manager.get(waiting)["message"] == ("DOPPLERGEIST was stopped before this job finished. "
+                                               "Everything that was finished is kept.")
+    assert manager.get(cancelled)["message"].startswith("Cancelled by the user.")
+
+    manager = JobManager(tmp_path / "jobs")
+    try:
+        # Nothing was measured, so no version can be the reason for measuring now.
+        again = manager.search_again(waiting, time_window=WINDOW)["job_id"]
+        assert "note" not in describe_job(manager.directory(again))
+        manager.cancel(again)
+    finally:
+        manager.close()
+
+
+def test_refused_upload_gets_its_reason(service):
+    server, _ = service
+    request = {"schema_version": 1, "time_window": {"start_utc": "2999-01-01T00:00:00Z", "end_utc": "2999-01-01T00:00:00Z",
+                                                    "source": "user"}}
+    before = set(server.manager.root.iterdir())
+    # As large as a normal upload, so that the service must take all of it. It is refused unread.
+    body = RECORDING * 40
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+    try:
+        connection.request("POST", "/api/jobs", body, {"Content-Type": "application/octet-stream",
+                                                       "X-Dopplergeist-Request": json.dumps(request)})
+        response = connection.getresponse()
+        assert response.status == 400 and "in the future" in json.loads(response.read())["error"]
+    finally:
+        connection.close()
+    assert set(server.manager.root.iterdir()) == before
+
+
+def test_refused_upload_is_read_for_a_limited_time_only():
+    sender, receiver = socket.socketpair()
+    with sender, receiver, receiver.makefile("rb") as source:
+        sender.sendall(RECORDING[:1000])  # The rest never comes.
+        receiver.settimeout(0.2)
+        body = _UploadBody(source, len(RECORDING))
+        body.discard()
+        assert body.remaining == len(RECORDING) - 1000
+        body.discard(max_seconds=0)
+
+
 def test_interrupted_upload_is_recorded(tmp_path):
     class Dropped(io.BytesIO):
         def read(self, size=-1):
@@ -460,6 +511,13 @@ def test_delete_request_removes_only_that_job(service):
     assert call(server, "GET", f"/api/jobs/{first['job_id']}")[0] == 200
 
 
+def test_search_without_a_time_is_refused_for_a_job_without_one(service):
+    server, first = service
+    run = subprocess.run([sys.executable, "-m", "dopplergeist.cli", "search", first["job_id"], "--jobs", str(server.manager.root)],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 2 and "This job has no recording time" in run.stderr
+
+
 def test_operator_settings_are_checked(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "operator.json"
@@ -514,6 +572,8 @@ def test_terminal_summary_names_the_next_command(service):
     text = "\n".join(result_lines(first, filename=NAME, jobs="my jobs"))
     assert NAME in text and f"Curves: {len(first['events'])} in" in text
     assert f"dopplergeist search {first['job_id']} --jobs 'my jobs' --start-utc" in text
+    # A job without a flight data source needs one for the search.
+    assert next(line for line in text.splitlines() if line.startswith("Next: ")).endswith(" --online")
 
 
 @pytest.mark.parametrize(("name", "shown"), [

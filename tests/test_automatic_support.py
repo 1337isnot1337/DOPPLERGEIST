@@ -33,7 +33,7 @@ def test_product_coverage_consumes_actual_model_support_report(tmp_path, monkeyp
         assert report["model_support"]["unknown_trials"] == 0
         count = report["model_support"]["unreported_trial_envelopes"]
         assert count > 0
-        assert f"unreported trial envelopes: {count}" in " ".join(coverage["limitations"])
+        assert f"unreported trial envelopes: {count}" in " ".join(coverage["technical_details"])
     else:
         assert report["model_support_complete"] is True
-        assert not any("Trajectory model assessment is incomplete" in item for item in coverage["limitations"])
+        assert not any("Trajectory model assessment is incomplete" in item for item in coverage["technical_details"])

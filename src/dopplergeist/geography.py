@@ -194,8 +194,7 @@ class ReceiverMask:
         envelope = box(left - 10.0, bottom - 10.0, right + 10.0, top + 10.0)
         if not self._geometry.intersects(envelope):
             raise EmptySearchArea("empty_search_area",
-                "The selected rectangle contains no German land in the BKG receiver boundary. "
-                "Choose an area that includes a supported receiver location.")
+                "The chosen area contains no land in Germany. Choose an area in Germany.")
 
         xmin, ymin, xmax, ymax = _grid_extent(bounds_wsen, spacing_m, crs)
         total = (xmax - xmin + 1) * (ymax - ymin + 1)
@@ -205,9 +204,8 @@ class ReceiverMask:
             if len(points):
                 return True
             raise EmptySearchArea("empty_search_grid",
-                "The selected rectangle contains no German receiver points on the configured "
-                f"{spacing_m:g} m coarse grid. Choose a wider area containing German land, "
-                "or ask the operator to use a smaller coarse-grid spacing.")
+                f"The chosen area is too small: the points to search are {spacing_m / 1000:g} km apart, "
+                "and none of them lies in it and in Germany. Choose a larger area.")
 
         overlap = self._geometry.intersection(envelope)
         native_to_grid = Transformer.from_crs("EPSG:25832", crs, always_xy=True)

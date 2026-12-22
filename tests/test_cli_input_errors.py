@@ -35,7 +35,7 @@ def test_discover_refuses_existing_output_directory(tmp_path):
     run = _run_cli("discover", Path(__file__), "--output", tmp_path)
 
     assert run.returncode == 2
-    assert "Could not complete discovery" in run.stderr
+    assert "Could not complete discovery" in run.stderr and f"{tmp_path} already exists" in run.stderr
     assert marker.read_text() == "existing output"
 
 

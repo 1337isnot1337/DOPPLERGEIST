@@ -43,22 +43,28 @@ different result was saved.
 
 ## Current scope
 
+The reader runs the program on their own computer. Each suggestion is something that
+they can do, in ordinary words.
+
 | Saved evidence | Guidance |
 | --- | --- |
 | Missing recording time and required `time_window` | Add a defensible UTC window for the original recording start. The saved curves are used again. |
-| No discovered events for a missing-time/no-events result | More of the original recording may contain a usable event. |
+| No discovered events for a missing-time/no-events result | Try a longer part of the original recording. |
+| No aircraft fits the curves | Check that the time is UTC, then try a larger area. |
+| First candidate with a `fit` below 0.5 | Check the time and the area, and say that jets are not searched. |
 | No remaining events after user review exclusions | Inspect the original job's excluded curves and correct any mistaken review labels. This is distinct from discovery finding no events. |
-| Too few matched acoustic groups | Explain the observed group count; a separate flyover may provide more evidence. |
+| Only one matched flyover, or too few | Explain the matched count and recommend a longer recording with a second aircraft. |
 | Measured track support below the saved decision threshold | Identify the affected acoustic event, its support fraction and the recorded policy threshold. |
 | Measured acoustic RMSE or outlier fraction above the saved decision threshold | Identify the affected event, offending measurement and threshold. This is a failed association, not a location estimate. |
 | Recorded source-frequency drift at its bound | Identify the affected event and report the bounded fit as unresolved. |
 | Possible harmonic or reused-ridge overlap | Explain that group independence is unestablished; do not assert aircraft identity. |
-| Event-overlap check stopped at its pair budget | Report the examined pair count and ask the operator to inspect the unfinished assessment. Do not infer too few flyovers or promise that more audio/runtime will resolve it. |
+| Event-overlap check stopped at its pair budget | Report the pair limit and recommend analyzing the groups marked as Good, which leaves one curve for each group. Do not infer too few flyovers. |
 | Saved acoustic observations and an explicit group-preparation failure | Mark the groups that follow an aircraft as Good and analyze the good groups. A clock, data or budget change has no measured benefit for this outcome. |
-| Partial required data or explicit missing identifiers | Restore the identified flight or terrain data. |
+| Partial required data or explicit missing identifiers | Use flight data that cover the whole day and the surroundings of the area. |
 | Unavailable data with a recorded acquisition/configuration limit | Inspect that limit before retrying; unavailability alone does not prove an archive gap. |
-| Actual wall-time limit and incomplete search | Review runtime; resume only a compatible checkpoint, or rerun. |
-| Incomplete search/model assessment | Inspect unfinished or unsupported assessments; extra runtime may not resolve them. |
+| Actual wall-time limit and incomplete search | Resume the job, with a larger `--max-runtime` if needed. |
+| Incomplete search/model assessment | Name the main cause (`search_incomplete_cause` in the saved decision) and what can help with it. |
+| Inconclusive result with candidates and a start time range | Search again with a narrower time or area, if one is known. |
 | Reported competing-hypothesis separation | Preserve both alternatives and report separation and any recorded association difference. |
 
 Coverage advice can coexist with another reason. The initial `unavailable` data

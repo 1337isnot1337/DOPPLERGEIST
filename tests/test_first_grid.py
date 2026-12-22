@@ -20,7 +20,7 @@ def test_large_areas_get_a_coarser_first_grid(bounds, spacing):
 
 def test_result_names_a_coarse_first_grid():
     request, search = {"search": {"coverage": "conus"}}, {"tiles_total": 1, "tiles_completed": 1}
-    note = "The points of the first search grid were 2 km apart, "
+    note = "The first search used points 2 km apart, "
     assert any(note in text for text in automatic._coverage(request, dict(search, first_grid_spacing_m=2000.0), {})["limitations"])
-    assert not any("first search grid" in text for text in
+    assert not any("first search" in text for text in
                    automatic._coverage(request, dict(search, first_grid_spacing_m=1000.0), {})["limitations"])

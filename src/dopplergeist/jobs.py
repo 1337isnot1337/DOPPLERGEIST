@@ -22,7 +22,7 @@ from .contracts import utc_timestamp, validate_recording, validate_request, vali
 from .event_reviews import false_positive_ids
 from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
-from .job_summary import clean_filename, input_info
+from .job_summary import clean_filename, duration_text, input_info
 from .manual_lines import read_manual_lines, write_manual_lines
 from .places import aircraft_label, distinct_places
 
@@ -32,6 +32,7 @@ PROGRESS_STALE_AFTER_S = 60.0
 # stopped worker lets result.json age past PROGRESS_STALE_AFTER_S.
 HEARTBEAT_INTERVAL_S = 20.0
 _KEEP = object()
+_SERVICE_STOPPED = {"service_stopped": True}  # Content of a "cancel" file
 _REVIEW_FILES = (event_reviews.REVIEW_FILE, group_reviews.REVIEW_FILE,
                  group_merges.MERGE_FILE, manual_lines.MANUAL_LINE_FILE)
 
@@ -109,9 +110,7 @@ def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTE
         shown["progress_stale"] = age > stale_after_s
         if shown["progress_stale"]:
             shown["progress"] = None
-            shown["message"] = (
-                f"Job remains {shown['status']}; saved progress is stale and its percentage is hidden."
-            )
+            shown["message"] = f"No progress was reported for {duration_text(age)}. The job may still be working."
     return shown
 
 
@@ -124,6 +123,16 @@ def result(job_dir, status, **fields):
 def _evidence(value):
     return {key: value[key] for key in ("recording", "events", "candidates", "coverage", "review", "artifacts")
             if key in value}
+
+
+def _cancelled(directory, value):
+    """Record that a job was stopped, by the user or because the service was stopped."""
+    try:
+        by_service = read_json(directory / "cancel") == _SERVICE_STOPPED
+    except (OSError, ValueError):  # Without content, the user stopped it.
+        by_service = False
+    who = "DOPPLERGEIST was stopped before this job finished" if by_service else "Cancelled by the user"
+    return result(directory, "cancelled", message=f"{who}. Everything that was finished is kept.", **_evidence(value))
 
 
 @contextmanager
@@ -207,7 +216,7 @@ def request_local_cancel(root, job_id):
         (directory / "cancel").touch(mode=0o600, exist_ok=True)
         return {"job_id": job_id, "status": current["status"], "stage": current.get("stage"),
                 "cancellation_requested": True,
-                "message": "The job will stop at its next cancellation check."}
+                "message": "The job will stop within a few seconds."}
 
 
 class JobManager:
@@ -252,9 +261,9 @@ class JobManager:
                     old = read_json(path)
                     if old["status"] not in TERMINAL:
                         if (path.parent / "cancel").exists():
-                            result(path.parent, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(old))
+                            _cancelled(path.parent, old)
                         else:
-                            result(path.parent, "failed", reason_code="interrupted", message="Service stopped before completion; resume the job, or search its recording again.", **_evidence(old))
+                            result(path.parent, "failed", reason_code="interrupted", message="DOPPLERGEIST stopped before this job finished. Resume the job, or search its recording again.", **_evidence(old))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 # A full disk or a read-only job must not stop the service either.
                 print(f"Could not update an interrupted job: {path}: {exc}", file=sys.stderr)
@@ -397,7 +406,7 @@ class JobManager:
                 with self._mutex, _control_lock(directory):
                     current = read_json(directory / "result.json")
                     if current["status"] not in TERMINAL:
-                        result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                        _cancelled(directory, current)
                 return
             try:
                 with self._mutex:
@@ -426,7 +435,7 @@ class JobManager:
                                 self._stop(process)
                                 current = read_json(directory / "result.json")
                                 if current["status"] not in TERMINAL:
-                                    result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                                    _cancelled(directory, current)
                             break
                         if time.monotonic() >= deadline:
                             self._stop(process)
@@ -434,9 +443,9 @@ class JobManager:
                                 current = read_json(directory / "result.json")
                                 if current["status"] not in TERMINAL:
                                     if (directory / "cancel").exists():
-                                        result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                                        _cancelled(directory, current)
                                     else:
-                                        result(directory, "inconclusive", reason_code="work_limit", message="Analysis exceeded the configured wall-time budget. Resume the job to continue with a new budget; partial artifacts are preserved.", **_evidence(current))
+                                        result(directory, "inconclusive", reason_code="work_limit", message="The time limit was reached before the analysis was complete. Resume the job to continue from the last finished step.", **_evidence(current))
                             break
                 if os.name != "nt":
                     # A killed worker cannot stop its own search processes.
@@ -446,7 +455,7 @@ class JobManager:
                     current = read_json(directory / "result.json")
                     if current["status"] not in TERMINAL:
                         if (directory / "cancel").exists():
-                            result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                            _cancelled(directory, current)
                         else:
                             result(directory, "failed", reason_code="worker_exit", message=f"Analysis process exited ({process.returncode}); inspect worker.log.", **_evidence(current))
             finally:
@@ -456,7 +465,7 @@ class JobManager:
                 current = read_json(directory / "result.json")
                 if current["status"] not in TERMINAL:
                     if (directory / "cancel").exists():
-                        result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+                        _cancelled(directory, current)
                     else:
                         result(directory, "failed", reason_code="worker_launch", message=f"Could not run analysis: {exc}", **_evidence(current))
         finally:
@@ -481,20 +490,23 @@ class JobManager:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
 
-    def cancel(self, job_id):
+    def cancel(self, job_id, *, service_stopped=False):
         with self._mutex:
             directory = self.directory(job_id)
             current = self.get(job_id)
             if current["status"] in TERMINAL:
                 return current
-            (directory / "cancel").touch()
+            if service_stopped and not (directory / "cancel").exists():
+                write_json(directory / "cancel", _SERVICE_STOPPED)
+            else:
+                (directory / "cancel").touch()
             process = self._processes.get(job_id)
             if process:
                 self._stop(process)
             current = self.get(job_id)
             if current["status"] in TERMINAL:
                 return current
-            return result(directory, "cancelled", message="Cancelled by the user; partial artifacts are preserved.", **_evidence(current))
+            return _cancelled(directory, current)
 
     def delete(self, job_id):
         """Delete a stopped job with its recording, results and reviews."""
@@ -591,7 +603,9 @@ class JobManager:
             if not reviewed:
                 _save_audio_checkpoint(new_directory, request, self.config)
 
-        note = None if reusable else (
+        # A job that was stopped before its curves were measured has nothing to reuse.
+        measured = reviewed or (directory / "resume.json").is_file()
+        note = None if reusable or not measured else (
             "The saved audio analysis cannot be used by this version, so the recording is measured again. "
             "Review marks stay with the original job.")
         with input_path.open("rb") as source:
@@ -804,7 +818,7 @@ class JobManager:
             self._uploads_changed.notify_all()
             for job_id, thread in list(self._threads.items()):
                 if thread.is_alive():
-                    self.cancel(job_id)
+                    self.cancel(job_id, service_stopped=True)
             while self._uploads:
                 self._uploads_changed.wait()
         for thread in list(self._threads.values()):
@@ -895,11 +909,11 @@ def execute(directory, parent_pid=None, resume=False):
         finally:
             heartbeat.stop()
         if (directory / "cancel").exists():
-            result(directory, "cancelled", message="Cancelled by the user.", **_evidence(read_json(directory / "result.json")))
+            _cancelled(directory, read_json(directory / "result.json"))
         else:
             result(directory, **final)
     except InterruptedError:
-        result(directory, "cancelled", message="Cancelled by the user.", **_evidence(read_json(directory / "result.json")))
+        _cancelled(directory, read_json(directory / "result.json"))
     except Exception as exc:
         import traceback
         traceback.print_exc()

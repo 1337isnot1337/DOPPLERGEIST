@@ -8,7 +8,9 @@ import mimetypes
 import os
 import re
 import threading
+import time
 import traceback
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -227,6 +229,28 @@ class JobServer(ThreadingHTTPServer):
         return saved[1:]
 
 
+class _UploadBody:
+    """An upload that knows how many bytes its client still sends."""
+
+    def __init__(self, source, size):
+        self.source, self.remaining = source, size
+
+    def read(self, size):
+        block = self.source.read(size)
+        self.remaining -= len(block)
+        return block
+
+    def discard(self, max_seconds=120):
+        """Read and drop the rest, for a limited time."""
+        deadline = time.monotonic() + max_seconds
+        with suppress(OSError):
+            while self.remaining > 0 and time.monotonic() < deadline:
+                block = self.source.read1(min(65536, self.remaining))
+                if not block:
+                    break
+                self.remaining -= len(block)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -304,6 +328,17 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("The request body must be a JSON object")
         return value
 
+    def _submit(self, body, size):
+        if self.headers.get_content_type() != "application/octet-stream":
+            raise ValueError("Upload raw audio as application/octet-stream")
+        metadata = json.loads(self.headers.get("X-Dopplergeist-Request", "{}"))
+        if not isinstance(metadata, dict) or "audio_path" in metadata:
+            raise ValueError("Upload metadata must be a request object without audio_path")
+        # Browsers percent-encode the name because header values are limited to Latin-1.
+        filename = unquote(self.headers.get("X-Filename", ""))
+        return self.server.manager.submit(metadata, body, size, filename=filename,
+                                          suffix=Path(filename).suffix or ".mp3")
+
     def _route(self):
         if not self._authenticate():
             return
@@ -324,17 +359,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and parts == ["api", "jobs"]:
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Use a Content-Length upload")
-            if self.headers.get_content_type() != "application/octet-stream":
-                raise ValueError("Upload raw audio as application/octet-stream")
-            metadata = json.loads(self.headers.get("X-Dopplergeist-Request", "{}"))
-            if not isinstance(metadata, dict) or "audio_path" in metadata:
-                raise ValueError("Upload metadata must be a request object without audio_path")
             size = int(self.headers.get("Content-Length", "0"))
-            # Browsers percent-encode the name because header values are limited to Latin-1.
-            filename = unquote(self.headers.get("X-Filename", ""))
             self.connection.settimeout(30)
-            return self._reply(manager.submit(metadata, self.rfile, size, filename=filename,
-                                              suffix=Path(filename).suffix or ".mp3"), 202)
+            body = _UploadBody(self.rfile, size)
+            try:
+                return self._reply(self._submit(body, size), 202)
+            except Exception:
+                # A client that is still sending when the connection closes loses the answer.
+                if size <= manager.max_upload_bytes:
+                    body.discard()
+                raise
         if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
             job_id = parts[2]
             if self.command == "GET" and len(parts) == 3:

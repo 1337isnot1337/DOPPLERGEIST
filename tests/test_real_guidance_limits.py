@@ -81,9 +81,9 @@ def test_recorded_ridge_budget_limit_is_not_reported_as_too_few_flyovers():
     original = copy.deepcopy((result, decision))
     items = guidance(result, decision)
     assert [item["code"] for item in items] == ["event_assessment_limit"]
-    assert "0 acoustic-group pair(s)" in items[0]["observation"]
+    assert "stopped at its limit of 0 pairs" in items[0]["observation"]
     assert items[0]["benefit"] == "unmeasured"
-    assert "not been shown" in items[0]["suggestion"]
+    assert "Analyze good groups" in items[0]["suggestion"]
     documents = {"result.json": result, "decision.json": decision}
     for reference in items[0]["evidence"]:
         resolve(documents, reference)

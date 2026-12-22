@@ -213,7 +213,10 @@ new search; good non-target groups still constrain the shared location and
 clock. The confirmed non-jet aircraft policy still applies.
 
 Optional `coverage` has `search_complete` (boolean), `data_status` (`available`,
-`partial`, `unavailable`), and a list of known `limitations`. Optional
+`partial`, `unavailable`), and a list of known `limitations`. The limitations are
+sentences that a user without technical knowledge understands. Counts and internal
+terms belong in the optional list `technical_details`. Results from before this list
+have everything in `limitations`. Optional
 `requested_area` uses the request SearchArea shape; optional `missing_data` lists
 known missing provider/date/tile identifiers. Search completion means the algorithm
 finished the requested scope. Data availability means requested provider inputs

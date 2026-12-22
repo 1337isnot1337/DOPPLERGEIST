@@ -11,9 +11,57 @@ import numpy as np
 from pyproj import Geod
 
 from .contracts import utc_timestamp, validate_result
+from .places import flyover_fit
 
 
 MAX_HARMONIC_OVERLAP_PAIRS = 8192
+# Match the page's display warning. This is not an acceptance threshold.
+POOR_FIT = 0.5
+
+# Why the best fit is not confirmed. Each text continues "The best fit is not confirmed, because ...".
+_BECAUSE = {
+    "manual_line_evidence": "it uses a line that was drawn by hand",
+    "coverage_unknown": "it is not known how much was searched",
+    "missing_flight_data": "there are no flight data for this recording time",
+    "partial_flight_coverage": "the flight data are not complete for this time and area",
+    "inconsistent_harmonic_association": "curves of one flyover were matched with different aircraft",
+    "insufficient_independent_events": "only one flyover was matched, and one flyover can fit several places",
+    "recording_clock_mismatch": "it needs a recording start outside the time that was given",
+    "unmatched_supported_events": "it does not explain every flyover that was heard",
+    "unexplained_events": "it leaves some of the curves unexplained",
+    "incomplete_harmonic_group": "it leaves out a curve that belongs to a matched flyover",
+    "timing_not_established": "the flyovers were not matched with one common recording time",
+    "matching_diagnostics_missing": "it is not known how well each curve fits",
+    "insufficient_track_support": "the flight data cover only a part of a matched flyover",
+    "inconsistent_event_match": "a matched curve differs too much from the flight path of the aircraft",
+    "source_drift_unresolved": "the engine tone may have changed too much during a matched flyover",
+    "unsupported_score_kind": "this kind of score cannot be checked",
+    "finite_search_scope_unsupported": "this kind of search cannot be checked",
+    "finite_search_incomplete": "not every other possible place was compared with it",
+    "finite_modes_not_assessed": "some of the other places in the list were not checked in detail",
+    "finite_candidate_mapping_incomplete": "the places in the list could not be compared with the whole search",
+    "finite_candidate_scores_inconsistent": "the search and the list of places disagree about the fit",
+    "retention_may_hide_alternatives": "places that are not in the list may fit almost as well",
+    "incomparable_candidates": "the other places explain different curves and cannot be compared with it",
+    "ambiguous_locations": "places that are far apart fit almost equally well",
+    "ambiguous_flight_match": "another aircraft fits almost as well near the same place",
+    "alternatives_not_assessed": "not every other place in the list was checked in detail",
+    "uncertainty_not_established": "it is not known how far off the place can be",
+    "refinement_boundary_limited": "the closer search for the best place ended at the edge of its range",
+    "calibration_not_verified": "its stated accuracy has not been verified",
+    "location_uncertainty_too_large": "the place can be off by too much",
+}
+# Why a search did not compare everything. Each text also continues "because ...".
+INCOMPLETE_BECAUSE = {
+    "area_not_finished": "part of the area was not searched",
+    "refinement_failed": "the best places could not be examined closely",
+    "aircraft_types_missing": "the flight data name no aircraft that is known to have a propeller",
+    "chosen_groups_unmeasured": "some of the chosen groups could not be measured",
+    "groups_left_out": "some of the curves could not be used",
+    "flyover_limit": "the settings limit how many flyovers are used",
+    "flight_paths_not_compared": "the flight paths of some aircraft could not be compared with the curves",
+    "flight_data_partial": "the flight data are not complete for this time and area",
+}
 
 
 @dataclass(frozen=True)
@@ -237,6 +285,39 @@ def _candidate_evidence_summary(events, candidate, evidence):
     }
 
 
+_OTHER_AIRCRAFT = "The recording may be of another aircraft, for example a jet, or the time may be wrong."
+
+
+def _poor(candidate, events):
+    fit = flyover_fit(candidate, events)
+    return fit is not None and fit < POOR_FIT
+
+
+def _plain_message(reason, because, events, candidates, coverage, diagnostics):
+    """Say in ordinary words that nothing is confirmed, and the main reason."""
+    cause = diagnostics.get("search_incomplete_cause")
+    incomplete = INCOMPLETE_BECAUSE.get(cause)
+    if not events:
+        return "No curve of a passing aircraft was found in this recording."
+    if not candidates:
+        if coverage is None or coverage["data_status"] == "unavailable":
+            unknown = "coverage_unknown" if coverage is None else "missing_flight_data"
+            return f"No place was found, because {_BECAUSE[unknown]}."
+        if not coverage["search_complete"] and cause != "flight_data_partial":
+            return ("No propeller aircraft was found that fits these curves. The search was not complete"
+                    + (f", because {incomplete}." if incomplete else "."))
+        return ("No propeller aircraft in the flight data fits these curves at this time in this area. "
+                "Check that the time is UTC, then check the area.")
+    if _poor(candidates[0], events):
+        return "Even the best fit is poor, so it is not confirmed. " + _OTHER_AIRCRAFT
+    if reason == "search_incomplete":
+        because = incomplete or "the search was not complete"
+    message = f"The best fit is not confirmed, because {because or _BECAUSE[reason]}."
+    if diagnostics.get("rests_on_one_flyover") and reason != "insufficient_independent_events":
+        message += " It also rests on only one flyover, and one flyover can fit several places."
+    return message
+
+
 def decide_location(events, candidates, coverage, *, matching_diagnostics=None, policy=None):
     """Return status/reason_code/message/diagnostics without modifying inputs.
 
@@ -247,7 +328,9 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
     associations explicitly enumerate original unmatched_event_ids; these remain
     unconfirmed acoustic proposals. Sensitivity must list tested
     sources: frequency, clock, altitude and sound_speed. An altitude-only profile
-    cannot justify 100 m spatial precision. The orchestrator owns execution errors
+    cannot justify 100 m spatial precision. ``search_incomplete_cause`` names the
+    INCOMPLETE_BECAUSE entry of an incomplete search. The message is for people;
+    diagnostics["detail"] has the exact finding. The orchestrator owns execution errors
     and missing recording-clock needs_input; malformed evidence is failed here.
     """
     policy = policy or DecisionPolicy()
@@ -258,7 +341,15 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
                    "limitations": ["Archive availability does not establish capture of every aircraft.",
                                    "Sensitivity checks are not a calibrated confidence interval."]}
 
-    def result(reason, message, status="inconclusive"):
+    def result(reason, detail, status="inconclusive", because=None):
+        diagnostics["detail"] = detail
+        if status == "failed":
+            message = "The analysis stopped, because its own results are not valid. This is an error in the program."
+        elif status == "succeeded":
+            message = ("The best fit passed every check, but it is poor. " + _OTHER_AIRCRAFT if _poor(candidates[0], events)
+                       else "The best fit passed every check. How far off it can be is an estimate that has not been verified.")
+        else:
+            message = _plain_message(reason, because, events, candidates, coverage, diagnostics)
         return {"status": status, "reason_code": reason, "message": message, "diagnostics": diagnostics}
 
     try:
@@ -292,6 +383,9 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
             }
     manual_ids = [event["event_id"] for event in events
                   if event.get("manual_line") or event.get("quality", {}).get("manual_line")]
+    if coverage is not None and not coverage["search_complete"]:
+        cause = evidence.get("search_incomplete_cause")
+        diagnostics["search_incomplete_cause"] = cause if isinstance(cause, str) else None
     if manual_ids:
         diagnostics["manual_event_ids"] = manual_ids
         return result("manual_line_evidence", "Manual lines can guide the search. Remove them and "
@@ -304,6 +398,11 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
         diagnostics["possible_event_harmonic_overlap_assessment"] = overlap_screen["assessment"]
         if overlap_screen["overlap"] is not None:
             diagnostics["possible_event_harmonic_overlap"] = overlap_screen["overlap"]
+    sensitivity = evidence.get("sensitivity", {})
+    settings = sensitivity.get("settings", {}) if isinstance(sensitivity, dict) else {}
+    tested_clock = settings.get("clock_bounds_s") if isinstance(settings, dict) else None
+    known_clock = (interval(window) and interval(tested_clock) and
+                   tested_clock[0] <= window[0] and tested_clock[1] >= window[1])
     if candidates:
         candidate_summary = _candidate_evidence_summary(events, candidates[0], evidence)
         diagnostics["candidate_evidence_summary"] = candidate_summary
@@ -314,6 +413,9 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
         diagnostics["independent_event_groups"] = (
             candidate_summary["distinct_flight_segments"]
             if not candidate_summary["groups_associated_with_multiple_flights"] else None)
+        diagnostics["rests_on_one_flyover"] = (
+            diagnostics["independent_event_groups"] == 1
+            and not (known_clock and candidate_summary["matched_group_count"] == 1))
     if coverage is None:
         return result("coverage_unknown", "Search completion and flight-data coverage are not established.")
     if coverage["data_status"] == "unavailable":
@@ -337,17 +439,12 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
         groups[key] = (event, flight)
     diagnostics["matched_event_group_count"] = len(groups)
     diagnostics["independent_event_groups"] = len({flight_id for _, flight_id in groups.values()})
-    sensitivity = evidence.get("sensitivity", {})
     if window is not None:
         if not interval(window):
             return result("invalid_evidence", "The trusted recording-start window must have two finite ordered endpoints.", "failed")
         fitted = utc_timestamp(best["recording_start_utc"]).timestamp()
         if not window[0] <= fitted <= window[1]:
             return result("recording_clock_mismatch", "The fitted recording start lies outside the trusted recording window.")
-    settings = sensitivity.get("settings", {}) if isinstance(sensitivity, dict) else {}
-    tested_clock = settings.get("clock_bounds_s") if isinstance(settings, dict) else None
-    known_clock = (interval(window) and interval(tested_clock) and
-                   tested_clock[0] <= window[0] and tested_clock[1] >= window[1])
     diagnostics["known_clock_single_event"] = bool(
         len(groups) == 1 and diagnostics["independent_event_groups"] == 1 and known_clock)
     diagnostics["harmonic_overlap_screen"] = (
@@ -359,15 +456,19 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
         diagnostics["independent_event_groups"] = None
         diagnostics["possible_harmonic_overlap"] = overlap_screen["overlap"]
         return result("insufficient_independent_events",
-                      "Overlapping matched ridges may describe one flyover; independent events are not established.")
+                      "Overlapping matched ridges may describe one flyover; independent events are not established.",
+                      because="the matched curves may all come from one flyover")
     if not overlap_screen["assessment"]["conclusive"]:
         diagnostics["independent_event_groups"] = None
         return result("insufficient_independent_events",
-                      "The bounded ridge-overlap screen did not assess all matched-group pairs; independent events are not established.")
+                      "The bounded ridge-overlap screen did not assess all matched-group pairs; independent events are not established.",
+                      because="it is not known whether the matched curves come from separate flyovers")
     if diagnostics["independent_event_groups"] < policy.min_independent_events and not (len(groups) == 1 and
             policy.min_independent_events == 2 and known_clock):
         return result("insufficient_independent_events",
-                      "Too few independent flyovers constrain location; harmonics and acoustic groups sharing a flight segment count once.")
+                      "Too few independent flyovers constrain location; harmonics and acoustic groups sharing a flight segment count once.",
+                      because=None if diagnostics["independent_event_groups"] == 1 else
+                      f"only {diagnostics['independent_event_groups']} flyovers were matched")
     unmatched = set(lookup) - set(best["event_ids"])
     supported = evidence.get("supported_event_ids")
     if supported is not None:
@@ -442,7 +543,9 @@ def decide_location(events, candidates, coverage, *, matching_diagnostics=None, 
             diagnostics["competing_hypothesis"] = {"separation_m": separation, "score_gap": gap, "gap_units": units,
                                                    "same_flight_association": same_flights, "checked_radius_m": ambiguity_radius_m}
             return result("ambiguous_locations" if separation > ambiguity_radius_m else "ambiguous_flight_match",
-                          "Competing hypotheses fit nearly as well; no unique precise location is supported.")
+                          "Competing hypotheses fit nearly as well; no unique precise location is supported.",
+                          because=None if separation <= ambiguity_radius_m else
+                          f"another place {separation / 1000:.1f} km away fits almost as well")
         if tied:
             near_points.append((index, separation))
     if finite is None and evidence.get("alternatives_evaluated") is not True:

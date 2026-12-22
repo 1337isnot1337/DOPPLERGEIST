@@ -112,7 +112,7 @@ dopplergeist analyze path/to/recording.mp3 \
   --end-utc "2026-05-17T18:10:00Z" \
   --time-source "how you know the time" \
   --country DE --bounds 13.0 52.0 14.0 53.0 \
-  --online --max-runtime 21600
+  --online --max-runtime 14400
 ```
 
 The command shows its progress and ends with a short summary. Scripts get the complete result as JSON. To list saved jobs, or to follow one from another terminal:
@@ -122,7 +122,7 @@ dopplergeist jobs --jobs cli-jobs
 dopplergeist job JOB_ID --jobs cli-jobs --watch
 ```
 
-The progress percentage is stage-based and can remain unchanged during long tile subdivisions. Recent search-file activity is a liveness clue, not proof that the queue is shrinking or that a location was found.
+The progress percentage is stage-based and can remain unchanged during long tile subdivisions. Add `--counters` to see the counts of the saved search files. Recent file activity shows that the job is alive. It does not show how much work is left.
 
 The default country profile is `US` (contiguous United States). Other profiles include Germany (`DE`), Spain (`ES`), metropolitan France including Corsica (`FR`), and Italy including Sicily and Sardinia (`IT`). Spain, France, and Italy use broad geographic envelopes without country polygons. For regional searches, set independently justified `--bounds WEST SOUTH EAST NORTH`. The France profile excludes overseas territories. See [country profiles](docs/COUNTRIES.md) and the [browser workflow](docs/PRODUCT.md) for configuration and job management.
 
