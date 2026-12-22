@@ -73,9 +73,9 @@ def test_real_partial_residual_ceiling_skips_fits_without_claiming_support(monke
     events, measurements = prepare_events(fixture["events"])
     candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
                                            **clock_options(fixture))
-    pair = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 2)
+    pairs = [candidate for candidate in candidates if len(candidate["event_indices"]) == 2]
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(
-        [entry["flight_id"] for entry in pair["passes"]])}
+        sorted({entry["flight_id"] for pair in pairs for entry in pair["passes"]}))}
     point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     original = matching._fit_ridge_uncached
     calls = []
@@ -89,21 +89,27 @@ def test_real_partial_residual_ceiling_skips_fits_without_claiming_support(monke
     from dopplergeist import batch_ridge
     monkeypatch.setattr(batch_ridge, "first_event_fits", lambda *args, **kwargs: None)
     monkeypatch.setattr(matching, "_fit_ridge_uncached", counted)
-    baseline = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge", time_sweep_s=0)
-    full_fits = len(calls)
-    calls.clear()
-    screened = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge",
-                               time_sweep_s=0, score_floor=2.0)
-    assessment = screened["scoring_assessment"]
-    assert len(calls) < full_fits
-    assert bounded_assessment(screened)
-    assert assessment["complete"] is False
-    assert assessment["retention_pruned_trials"] == assessment["unknown_trials"]
-    upper = assessment["unknown_score_upper_bound"]
-    if upper is None:
-        assert assessment["bounded_unknown_rejections"] == assessment["unknown_trials"]
-        upper = -float("inf")
-    assert baseline["score"] <= upper < 2.0
+    finite = 0
+    for pair in pairs:
+        calls.clear()
+        baseline = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge", time_sweep_s=0)
+        full_fits = len(calls)
+        calls.clear()
+        screened = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge",
+                                   time_sweep_s=0, score_floor=2.0)
+        assessment = screened["scoring_assessment"]
+        assert len(calls) < full_fits
+        assert bounded_assessment(screened)
+        assert assessment["complete"] is False
+        assert assessment["retention_pruned_trials"] == assessment["unknown_trials"]
+        upper = assessment["unknown_score_upper_bound"]
+        if upper is None:
+            assert assessment["bounded_unknown_rejections"] == assessment["unknown_trials"]
+            upper = -float("inf")
+        assert baseline["score"] <= upper < 2.0
+        finite += baseline["score"] > -float("inf")
+    # A pair without any accepted fit has no score that a ceiling could cut off.
+    assert finite
 
     # A skipped group's invalid model parameter still fails, using the same
     # recorded observations and candidate rather than generated field data.
