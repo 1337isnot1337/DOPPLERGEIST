@@ -245,42 +245,21 @@ static PyObject *successful_calls(PyObject *self, PyObject *unused) {
     return PyLong_FromUnsignedLongLong(((module_state *)PyModule_GetState(self))->successful_calls);
 }
 
-/* Deduplicate the original full clock/sample grid before propagation.  Keep
- * each binary64 addition exactly as in NumPy's broadcast addition.  Hashing
- * removes repeated values before sorting; the inverse still covers every
- * original grid cell in row-major order.  Signed zeros and exceptional sums
- * remain on the NumPy path, where its ordering and warning policy apply.
+/* Find repeated receive times in the full clock/sample grid before propagation.
+ * Keep each binary64 addition exactly as in NumPy's broadcast addition. Ridge
+ * times ascend, so one walk along the previous clock row finds every time it
+ * shares with the current row; no hashing or sorting is needed. A time missed
+ * by this walk is only solved again: the solver treats each time separately,
+ * so neither repeats nor their order can change a result. Signed zeros and
+ * exceptional sums remain on the NumPy path, where its warning policy applies.
  */
 #define DG_MAX_CLOCK_GRID ((size_t)262144)
 
-typedef struct {
-    double value;
-    uint32_t original;
-} clock_value;
-
-static uint64_t clock_hash(double value) {
-    uint64_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    bits ^= bits >> 30;
-    bits *= UINT64_C(0xbf58476d1ce4e5b9);
-    bits ^= bits >> 27;
-    bits *= UINT64_C(0x94d049bb133111eb);
-    return bits ^ (bits >> 31);
-}
-
-static int clock_compare(const void *left, const void *right) {
-    const double a = ((const clock_value *)left)->value;
-    const double b = ((const clock_value *)right)->value;
-    return (a > b) - (a < b);
-}
-
-static PyObject *unique_receive_grid(PyObject *self, PyObject *args) {
+static PyObject *receive_grid(PyObject *self, PyObject *args) {
     (void)self;
-    PyObject *objects[2], *unique_bytes = NULL, *inverse_bytes = NULL, *result = NULL;
+    PyObject *objects[2], *time_bytes = NULL, *inverse_bytes = NULL, *result = NULL;
     Py_buffer views[2] = {{0}};
-    clock_value *values = NULL;
-    uint32_t *slots = NULL;
-    size_t count = 0, unique_count = 0, capacity = 1;
+    size_t used = 0;
     int success = 0;
     if (!PyArg_ParseTuple(args, "OO", &objects[0], &objects[1])) return NULL;
     if (fegetround() != FE_TONEAREST) Py_RETURN_NONE;
@@ -290,60 +269,51 @@ static PyObject *unique_receive_grid(PyObject *self, PyObject *args) {
     size_t rows = (size_t)views[0].shape[0];
     size_t samples = (size_t)views[1].shape[0];
     if (rows > DG_MAX_CLOCK_GRID || samples > DG_MAX_CLOCK_GRID / rows) goto done;
-    count = rows * samples;
-    while (capacity < 2 * count) capacity <<= 1;
-    values = PyMem_Malloc(count * sizeof(*values));
-    slots = PyMem_Calloc(capacity, sizeof(*slots));
+    size_t count = rows * samples;
+    time_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(count * sizeof(double)));
     inverse_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(count * sizeof(Py_ssize_t)));
-    if (values == NULL || slots == NULL || inverse_bytes == NULL) goto done;
+    if (time_bytes == NULL || inverse_bytes == NULL) goto done;
     const double *starts = views[0].buf;
     const double *times = views[1].buf;
+    double *receive = (double *)PyBytes_AS_STRING(time_bytes);
     Py_ssize_t *inverse = (Py_ssize_t *)PyBytes_AS_STRING(inverse_bytes);
     fenv_t previous_environment;
     if (fegetenv(&previous_environment) != 0) goto done;
     Py_BEGIN_ALLOW_THREADS
     success = 1;
     for (size_t row = 0; row < rows && success; ++row) {
+        Py_ssize_t *current = inverse + row * samples;
+        const Py_ssize_t *previous = row ? current - samples : NULL;
+        size_t next = 0;
         if (!isfinite(starts[row])) { success = 0; break; }
         for (size_t sample = 0; sample < samples; ++sample) {
-            double receive = starts[row] + times[sample];
-            if (!isfinite(times[sample]) || !isfinite(receive) || receive == 0.0) {
+            double value = starts[row] + times[sample];
+            if (!isfinite(times[sample]) || !isfinite(value) || value == 0.0) {
                 success = 0;
                 break;
             }
-            size_t slot = (size_t)clock_hash(receive) & (capacity - 1);
-            while (slots[slot] && values[slots[slot]-1].value != receive)
-                slot = (slot + 1) & (capacity - 1);
-            if (!slots[slot]) {
-                values[unique_count].value = receive;
-                values[unique_count].original = (uint32_t)unique_count;
-                slots[slot] = (uint32_t)(++unique_count);
+            if (sample && receive[current[sample-1]] == value) {
+                current[sample] = current[sample-1];
+                continue;
             }
-            inverse[row * samples + sample] = (Py_ssize_t)(slots[slot] - 1);
+            if (row) {
+                while (next < samples && receive[previous[next]] < value) ++next;
+                if (next < samples && receive[previous[next]] == value) {
+                    current[sample] = previous[next];
+                    continue;
+                }
+            }
+            receive[used] = value;
+            current[sample] = (Py_ssize_t)used++;
         }
-    }
-    if (success) {
-        qsort(values, unique_count, sizeof(*values), clock_compare);
-        /* The hash is no longer needed: reuse its bounded storage for the
-         * insertion-order-to-sorted-order permutation. */
-        for (size_t i = 0; i < unique_count; ++i)
-            slots[values[i].original] = (uint32_t)i;
-        for (size_t i = 0; i < count; ++i)
-            inverse[i] = (Py_ssize_t)slots[(size_t)inverse[i]];
     }
     if (fesetenv(&previous_environment) != 0) success = 0;
     Py_END_ALLOW_THREADS
-    if (!success) goto done;
-    unique_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(unique_count * sizeof(double)));
-    if (unique_bytes == NULL) { success = 0; goto done; }
-    double *unique = (double *)PyBytes_AS_STRING(unique_bytes);
-    for (size_t i = 0; i < unique_count; ++i) unique[i] = values[i].value;
-    result = PyTuple_Pack(2, unique_bytes, inverse_bytes);
+    if (success && _PyBytes_Resize(&time_bytes, (Py_ssize_t)(used * sizeof(double))) == 0)
+        result = PyTuple_Pack(2, time_bytes, inverse_bytes);
 done:
-    PyMem_Free(values);
-    PyMem_Free(slots);
     for (int i = 0; i < 2; ++i) if (views[i].obj) PyBuffer_Release(views+i);
-    Py_XDECREF(unique_bytes);
+    Py_XDECREF(time_bytes);
     Py_XDECREF(inverse_bytes);
     if (result != NULL) return result;
     /* Unsupported buffers/arithmetic and bounded allocation failures leave
@@ -355,8 +325,8 @@ done:
 static PyMethodDef methods[] = {
     {"solve", solve, METH_VARARGS, "Solve a canonical float64 acoustic batch."},
     {"successful_calls", successful_calls, METH_NOARGS, "Count successful native numerical solves."},
-    {"unique_receive_grid", unique_receive_grid, METH_VARARGS,
-     "Return exact sorted receive times and a full-grid inverse, or None."},
+    {"receive_grid", receive_grid, METH_VARARGS,
+     "Return the exact receive times to solve and a full-grid inverse, or None."},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef module = {
