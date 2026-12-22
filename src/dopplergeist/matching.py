@@ -612,8 +612,8 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_s
     instead, and the call raises only when no usable group remains.
 
     ``leave_out_fragments`` drops the groups named by :func:`_fragment_groups` and
-    records them in ``shape_exclusions``. ``inside_group`` names the kept group
-    that covers most of the fragment's time, or is None when no kept group does.
+    records them in ``shape_exclusions``. ``inside_group`` names the longer kept group
+    that covers most of the fragment's time, or is None when there is none.
     """
     from .ridge_overlap import reused_ridge_observations
 
@@ -683,9 +683,10 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_s
         kept = [i for i in range(len(settings)) if i not in fragments]
         for index, reason in fragments.items():
             span = (settings[index]["start_s"], settings[index]["end_s"])
+            longer = [k for k in kept if settings[k]["end_s"] - settings[k]["start_s"] > span[1] - span[0]]
             shape_exclusions.append({
                 "group_id": retained_groups[index][0], "kind": "fragment", "reason": reason,
-                "inside_group": next((retained_groups[k][0] for k in kept if _mostly_inside(
+                "inside_group": next((retained_groups[k][0] for k in longer if _mostly_inside(
                     span, (settings[k]["start_s"], settings[k]["end_s"]))), None),
                 "invalid_ridges": sorted(settings[index]["event_ids"])})
         settings, measurements, retained_groups = (

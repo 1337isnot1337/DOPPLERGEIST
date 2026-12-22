@@ -61,8 +61,11 @@ def distinct_places(candidates, limit=6):
 
 
 def aircraft_label(flight_id):
-    """"N2933A (a30361)" for "a30361:7": the registration, where the address gives it."""
-    address = flight_id.split(":")[0]
+    """"N2933A (a30361)" for "a30361:7": the registration, where the address gives it.
+
+    Flights of a downloaded archive also name their release, "a30361@v2026.05.17-...:7".
+    """
+    address = flight_id.split(":")[0].split("@")[0]
     registration = us_registration(address)
     return f"{registration} ({address})" if registration else address
 

@@ -365,7 +365,7 @@ function stageLabel(value) {
 // The aircraft of a candidate by registration, each with its track of that day.
 function aircraftLinks(candidate, names = {}) {
   const list = node('span');
-  const flights = new Map(candidate.flight_ids.map(flight => [flight.split(':')[0], names[flight] || flight]));
+  const flights = new Map(candidate.flight_ids.map(flight => [flight.split(/[@:]/)[0], names[flight] || flight]));
   for (const [address, name] of flights) {
     const link = node('a', name);
     link.href = `https://adsb.lol/?icao=${encodeURIComponent(address)}&showTrace=${candidate.recording_start_utc.slice(0, 10)}`;

@@ -26,6 +26,7 @@ def test_us_addresses_give_the_registration(address, registration):
 def test_labels_keep_the_address():
     assert aircraft_label("a30361:7") == "N2933A (a30361)"
     assert aircraft_label("3c65ae:0") == "3c65ae"
+    assert aircraft_label("a4bdd5@v2026.05.17-planes-readsb-staging-0:12") == "N4040 (a4bdd5)"
 
 
 def test_the_list_names_other_aircraft_and_the_terminal_shows_it():
