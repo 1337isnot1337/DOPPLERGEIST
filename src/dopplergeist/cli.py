@@ -373,6 +373,8 @@ def run_command():
     run=sub.add_parser("run",help="Measure events, filter geometry, rank and refine locations")
     run.add_argument("config")
     run.add_argument("--output",required=True)
+    run.add_argument("--types",metavar="FILE",help="Aircraft types to use instead of the configured table, "
+        "for example icao_aircraft_types.json")
     measure=sub.add_parser("measure",help="Measure one Doppler event without locating it")
     measure.add_argument("audio")
     measure.add_argument("--start",type=float,required=True)
@@ -448,7 +450,7 @@ def run_command():
     if args.command=="run":
         from .pipeline import run
         try:
-            run(args.config,args.output)
+            run(args.config,args.output,type_database=args.types)
         except KeyError as exc:
             parser.error(f"The configuration has no setting {exc}")
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:

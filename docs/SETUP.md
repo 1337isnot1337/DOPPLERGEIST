@@ -91,8 +91,12 @@ reference replay (which is not independently timed field validation):
 
 ```bash
 python scripts/restore_artifacts.py --bundle data-source --bundle data-adsb-derived --bundle data-terrain
-.venv/bin/dopplergeist run data/source/reproduce-local.json --output results/new-reference-replay
+.venv/bin/dopplergeist run data/source/reproduce-local.json \
+  --types data/source/icao_aircraft_types.json --output results/new-reference-replay
 ```
+
+The type table named in this configuration marks only jets. Searches now leave out aircraft of
+unknown type, so the replay needs `--types` with the full ICAO list from the same bundle.
 
 Use `--cache PATH` to reuse a downloaded asset cache, and `--destination PATH` to
 restore into another clean checkout. `--all` downloads/restores the full checkpoint,

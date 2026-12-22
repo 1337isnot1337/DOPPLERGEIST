@@ -169,10 +169,12 @@ Install as in the README and restore release assets using [ARTIFACTS.md](ARTIFAC
 The real regional replay requires source, ADS-B-derived and terrain bundles:
 
 ```bash
-.venv/bin/dopplergeist run data/source/reproduce-local.json --output results/replay-reference
-.venv/bin/dopplergeist run data/source/reproduce-faint-alltypes-local.json --output results/replay-faint
+.venv/bin/dopplergeist run data/source/reproduce-local.json --types data/source/icao_aircraft_types.json --output results/replay-reference
 .venv/bin/python scripts/benchmark_real_features.py
 ```
+
+The faint case, `reproduce-faint-alltypes-local.json`, needs the version of the November checkpoint. Its best
+track is a jet, and the current version leaves jets out, so it finds no match there.
 
 The benchmark script currently uses its fixed `results/real-feature-benchmark`
 output path. Preserve/move that restored directory before rerunning the benchmark.
