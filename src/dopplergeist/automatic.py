@@ -86,7 +86,10 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     provenance = {"request": request, "operator_configuration_sha256": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
                   "source_sha256": _digest(request["audio_path"]), "implementation_files": sources,
                   "ground_truth_used_by_search": False, "event_selection": "automatic_whole_recording"}
-    if resume:
+    if resume and request.get("reviewed_groups"):
+        # The groups are measured again below. Finished search tiles are still used.
+        provenance["resumed_from"] = "reviewed_groups"
+    elif resume:
         recording, events = _load_audio_checkpoint(output, request, config)
         provenance["resumed_from"] = "audio_complete"
     write_json(output / "request.json", request)
@@ -223,15 +226,18 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     state["recording"] = recording.metadata
     provenance["discovered_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
     provenance["discovered_ridges"] = len(events)
+    # Remove duplicates before the user's exclusions. Otherwise the hidden copy
+    # of a rejected curve would take its place.
+    discovered = events
+    events, duplicate_event_ids = _deduplicate_events(events)
+    provenance["duplicate_event_ids"] = duplicate_event_ids
     if excluded_event_ids and not reviewed_groups:
-        known = {event["event_id"] for event in events}
+        known = {event["event_id"] for event in discovered}
         missing = sorted(set(excluded_event_ids) - known)
         if missing:
             return finish("failed", "invalid_configuration",
                           f"Excluded event IDs were not discovered: {', '.join(missing)}")
         events = [event for event in events if event["event_id"] not in set(excluded_event_ids)]
-    events, duplicate_event_ids = _deduplicate_events(events)
-    provenance["duplicate_event_ids"] = duplicate_event_ids
     if not resume and not reviewed_groups:
         _save_audio_checkpoint(output, request, config)
     provenance["searched_events"] = len({event.get("harmonic_group_id", event["event_id"]) for event in events})
