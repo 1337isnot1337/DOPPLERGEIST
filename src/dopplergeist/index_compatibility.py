@@ -81,6 +81,13 @@ PREPARED_DATA_ACCESS_EQUIVALENCE = {
 # #329 adds a CPA-only support method without changing Track initialization,
 # decoded observations, velocities, or prepared payload construction.
 PREPARED_GEOMETRY_EQUIVALENCE = {
+    # Recovering emission times that Newton's method misses changes propagation
+    # only, not the prepared observation payload or track geometry.
+    "9dae044fe887f3b8c1c0286427cd406c62af6783d8756039003dbaf80c945b61": (
+        "36b0cb62e11c2d50d40b5b5ac5c54ada06b7120aa9f11766bc6346c388816bf7",
+        "aff5eb70f00766a1a3ab890d1ba33f1a4989af9cf1c4b628770a8d2a7767fd13",
+        "85336bd0e3739f890386e9f93965cefb78c4477ae2e8a4fe489353501c5e26a2",
+    ),
     # Time-scoped CPA exclusion changes the proof's query scope, not the
     # prepared observation payload, interpolation, or track geometry.
     "36b0cb62e11c2d50d40b5b5ac5c54ada06b7120aa9f11766bc6346c388816bf7": (
