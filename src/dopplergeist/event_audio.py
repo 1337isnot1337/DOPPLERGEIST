@@ -21,6 +21,8 @@ import numpy as np
 from .discovery import DiscoverySettings, _plot_event, _write_event_audio
 
 _LOCK = threading.RLock()
+# Drawing takes a second or more. It has its own lock, so audio excerpts need not wait for it.
+_DRAW_LOCK = threading.Lock()
 _RAW_SUFFIX = "-audio.wav"
 _BAND_SUFFIX = "-band.wav"
 _REQUIRED_AUDIO_FIELDS = ("start_s", "end_s", "truncated", "sample_rate_hz")
@@ -265,26 +267,29 @@ def generate_event_image(job_dir, event_id, *, samples_dir=None):
     discovery = job_dir / "discovery"
     image = discovery / f"{event_id}.png"
     media_path = discovery / "event-media.json"
-    with _LOCK:
+    event = _validated_event(job_dir, event_id)
+    if image.is_file():
+        return image
+    with _DRAW_LOCK:
         if image.is_file():
             return image
-        event = _validated_event(job_dir, event_id)
         points = np.array([[point["time_s"], point["frequency_hz"]] for point in event.get("ridge", [])])
         if not len(points):
             raise ValueError(f"Event {event_id} has no measured ridge")
-        media = _read_media(media_path)
         recording = _load_high_rate((Path(samples_dir) if samples_dir is not None else job_dir) / "discovery")
         discovery.mkdir(parents=True, exist_ok=True)
         temporary = discovery / f".{event_id}.png.tmp"
         try:
             plot = _plot_event(recording, [points], event, DiscoverySettings(), temporary)
-            os.replace(temporary, image)
+            with _LOCK:
+                media = _read_media(media_path)
+                entry = media["events"].setdefault(event_id, {})
+                if isinstance(entry, dict):
+                    entry.update(image=image.name, plot=plot)
+                    _write_media_atomic(media_path, media)
+                os.replace(temporary, image)
         finally:
             temporary.unlink(missing_ok=True)
-        entry = media["events"].setdefault(event_id, {})
-        if isinstance(entry, dict):
-            entry.update(image=image.name, plot=plot)
-            _write_media_atomic(media_path, media)
         return image
 
 

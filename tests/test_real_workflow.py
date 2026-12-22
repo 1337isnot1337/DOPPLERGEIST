@@ -16,9 +16,11 @@ import threading
 
 import pytest
 
+from dopplergeist.cli import operator_config
 from dopplergeist.discovery import DiscoverySettings, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
-from dopplergeist.job_summary import clean_filename, list_jobs, result_lines
+from dopplergeist.event_reviews import apply_review, read_reviews
+from dopplergeist.job_summary import clean_filename, describe_job, list_jobs, result_lines
 from dopplergeist.jobs import JobManager
 from dopplergeist.service import JobServer
 
@@ -162,6 +164,7 @@ def test_reviewed_groups_can_be_searched_again(service):
     (None, {"time_window": {"start_utc": "yesterday", "end_utc": "today", "source": "user"}}, 400),
     (None, {"search": {"country": "US", "bounds_wsen": [0, 0, 1, 1]}}, 400),
     (None, {"audio_path": "/etc/hostname"}, 400),
+    (None, {"search": None}, 400),
 ])
 def test_invalid_search_requests_create_no_job(service, job_id, body, status):
     server, first = service
@@ -193,7 +196,104 @@ def test_cli_measures_again_when_the_saved_audio_cannot_be_verified(service, tmp
     assert saved(directory, "request.json")["search"] == {"coverage": "conus", "bounds_wsen": [-100.0, 40.0, -99.0, 41.0]}
     assert [event["ridge"] for event in result["events"]] == [event["ridge"] for event in first["events"]]
     # Progress goes to stderr, so the piped JSON stays clean.
-    assert "Discovering acoustic events." in run.stderr
+    assert "%  Discover" in run.stderr
+    assert "is measured again" in run.stderr and "is measured again" in describe_job(directory)["note"]
+
+
+def test_searched_job_keeps_reviews_and_exclusions_and_can_drop_its_time(service, tmp_path):
+    server, first = service
+    manager = JobManager(tmp_path / "jobs", {"search_workers": 1})
+    try:
+        copy = manager.root / first["job_id"]
+        shutil.copytree(server.manager.directory(first["job_id"]), copy)
+        rejected = first["events"][0]["event_id"]
+        apply_review(copy, [rejected], "false_positive", [rejected], None)
+        excluded = manager.wait(manager.reanalyze(first["job_id"])["job_id"])
+        timed = manager.wait(manager.search_again(excluded["job_id"], time_window=WINDOW)["job_id"])
+        assert timed["recording"]["time_window"] == saved(manager.directory(timed["job_id"]), "request.json")["time_window"]
+        assert rejected not in {event["event_id"] for event in timed["events"]}
+        untimed = manager.wait(manager.search_again(timed["job_id"], time_window=None)["job_id"])
+        assert (untimed["status"], untimed["recording"]["time_window"]) == ("needs_input", None)
+        assert untimed["events"] == timed["events"]
+
+        # Reviews of the source are copied, and a searched job can itself be analyzed again.
+        second = manager.wait(manager.search_again(first["job_id"], time_window=WINDOW)["job_id"])
+        assert read_reviews(manager.directory(second["job_id"])) == read_reviews(copy)
+        again = manager.wait(manager.reanalyze(second["job_id"])["job_id"])
+        assert "audio_source_job_id" not in saved(manager.directory(again["job_id"]), "request.json")
+    finally:
+        manager.close()
+
+
+def test_running_job_is_not_searched_and_cancelled_jobs_leave_the_queue(tmp_path):
+    manager = JobManager(tmp_path / "jobs", max_pending=2)
+    submit = lambda: manager.submit({"schema_version": 1}, io.BytesIO(RECORDING), len(RECORDING), suffix=".wav")
+    manager._serial.acquire()  # Stands in for a long analysis that runs before these jobs.
+    try:
+        waiting = [submit()["job_id"] for _ in range(2)]
+        with pytest.raises(OverflowError):
+            submit()
+        with pytest.raises(ValueError, match="Wait for this job"):
+            manager.search_again(waiting[0], time_window=WINDOW)
+        for job_id in waiting:
+            assert manager.cancel(job_id)["status"] == "cancelled"
+        assert [manager.wait(job_id)["status"] for job_id in waiting] == ["cancelled"] * 2
+        manager.cancel(submit()["job_id"])
+    finally:
+        manager._serial.release()
+        manager.close()
+
+
+def test_interrupted_upload_is_recorded(tmp_path):
+    class Dropped(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise ConnectionResetError("connection lost")
+            return super().read(1000)
+
+    manager = JobManager(tmp_path / "jobs")
+    try:
+        with pytest.raises(ConnectionResetError):
+            manager.submit({"schema_version": 1}, Dropped(RECORDING), len(RECORDING), suffix=".wav", filename=NAME)
+        (job,) = list_jobs(manager.root)
+        assert (job["status"], job["reason_code"]) == ("failed", "incomplete_upload")
+    finally:
+        manager.close()
+
+
+def test_online_search_keeps_the_saved_configuration(tmp_path):
+    kept = {"cache_root": "/data/cache", "search_workers": 3, "offline": True}
+    assert operator_config(None, True, kept) == {**kept, "offline": False}
+    assert operator_config(None, False, kept) == kept
+    replacement = tmp_path / "operator.json"
+    replacement.write_text('{"cache_root": "/other"}')
+    assert operator_config(replacement, False, kept) == {"cache_root": "/other"}
+
+
+def test_unchanged_curves_are_not_sent_again(service):
+    server, first = service
+    path = f"/api/jobs/{first['job_id']}"
+    full = json.loads(call(server, "GET", path)[2])
+    assert full["events"] == first["events"]
+    short = json.loads(call(server, "GET", f"{path}?known_events={full['events_version']}")[2])
+    assert short == {key: value for key, value in full.items() if key != "events"}
+    assert json.loads(call(server, "GET", f"{path}?known_events=other")[2]) == full
+
+
+def test_link_from_another_site_opens_only_the_page(service):
+    server, first = service
+    link = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+    assert call(server, "GET", f"/?job={first['job_id']}", headers=link)[0] == 200
+    assert call(server, "GET", "/", headers={**link, "Sec-Fetch-Dest": "iframe"})[0] == 403
+    assert call(server, "GET", f"/api/jobs/{first['job_id']}", headers=link)[0] == 403
+    assert call(server, "POST", f"/api/jobs/{first['job_id']}/search", {}, headers=link)[0] == 403
+
+
+def test_wrongly_typed_review_gets_an_answer(service):
+    server, first = service
+    status, _, body = call(server, "POST", f"/api/jobs/{first['job_id']}/reviews",
+                           {"label": "confirmed", "event_ids": [{}]})
+    assert status >= 400 and json.loads(body)["error"]
 
 
 def test_jobs_are_listed_by_their_file_name(service):

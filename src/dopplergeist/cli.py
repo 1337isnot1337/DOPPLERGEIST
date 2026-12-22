@@ -12,8 +12,8 @@ from urllib.request import Request, urlopen
 import uuid
 
 
-def operator_config(path, online):
-    config = json.loads(Path(path).read_text()) if path else {}
+def operator_config(path, online, saved=None):
+    config = json.loads(Path(path).read_text()) if path else dict(saved or {})
     if not isinstance(config, dict):
         raise ValueError("Operator configuration must be a JSON object")
     if online:
@@ -58,9 +58,10 @@ def job_identifier(value):
     return value
 
 
-def post_job_action(server_url, job_id, action, parser):
+def post_job_action(server_url, job_id, action, parser, body=None):
     url=server_url.rstrip("/")+f"/api/jobs/{job_id}/{action}"
-    request=Request(url,data=b"",method="POST")
+    request=Request(url,data=b"" if body is None else json.dumps(body).encode(),method="POST",
+                    headers={} if body is None else {"Content-Type":"application/json"})
     try:
         with urlopen(request,timeout=10) as response:
             body=response.read()
@@ -123,6 +124,11 @@ def add_json_argument(command):
                          help="Print the complete result as JSON; this is the default when the output is not a terminal")
 
 
+STAGE_TEXT={"queued":"Waiting for earlier jobs","intake":"Reading the audio","discovery":"Finding curves",
+            "review":"Measuring reviewed curves","acquisition":"Loading flight data","search":"Searching the area",
+            "refinement":"Refining the best places","decision":"Checking the result"}
+
+
 def progress_reporter():
     """Return a callback that shows a job's progress on stderr.
 
@@ -140,7 +146,8 @@ def progress_reporter():
                 shown["text"]=None
             return
         now=time.monotonic()
-        text=value.get("message") or value.get("stage") or value["status"]
+        stage=value.get("stage") or value["status"]
+        text=value.get("message") or STAGE_TEXT.get(stage,stage)
         if value["status"]=="running" and "progress" in value:
             text=f"{value['progress']:4.0%}  {text}"
         if live:
@@ -156,6 +163,10 @@ def progress_reporter():
 
 
 def finish_job(manager, job_id, args):
+    from .job_summary import input_info
+    note=input_info(Path(args.jobs)/job_id).get("note")
+    if note:
+        print(note,file=sys.stderr,flush=True)
     print(f"Job {job_id} started. Monitor: dopplergeist job {job_id} "
           f"--jobs {shlex.quote(str(args.jobs))} --watch",file=sys.stderr,flush=True)
     print_terminal_result(manager.wait(job_id,on_status=progress_reporter()),args)
@@ -210,9 +221,11 @@ def main():
     search=sub.add_parser("search",help="Search a saved analysis again with another recording time or area",
                           description="Search a stopped job's recording again without repeating the audio analysis. "
                                       "A new job is created and the original is kept. Omitted options keep the "
-                                      "saved time, area and operator configuration.")
+                                      "saved time, area and operator configuration. If this version cannot use "
+                                      "the saved audio analysis, the recording is measured again.")
     search.add_argument("job_id",type=job_identifier)
     add_search_arguments(search)
+    search.add_argument("--server-url",help="Base URL of the running service that manages this job")
     add_json_argument(search)
     listing=sub.add_parser("jobs",help="List saved analyses, newest first")
     listing.add_argument("--jobs",default="jobs",help="Persistent job directory")
@@ -324,15 +337,25 @@ def main():
         window=requested_time_window(args,parser)
         try:
             saved=read_json(directory/"request.json")
-            if not args.config and not args.online:
-                config=read_json(directory/"operator.json")
+            config=operator_config(args.config,args.online,read_json(directory/"operator.json"))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read job {args.job_id}: {exc}")
+        changes={"search":requested_area(args,saved["search"])}
+        if window:
+            changes["time_window"]=window
+        if args.server_url:
+            if args.config or args.online:
+                parser.error("The running service uses its own configuration; --config and --online cannot be combined with --server-url")
+            print(json.dumps(post_job_action(args.server_url,args.job_id,"search",parser,changes),indent=2))
+            return
+        try:
             # The saved upload already passed the limit it was submitted with.
             manager=JobManager(args.jobs,config,max_runtime_s=args.max_runtime,max_upload_bytes=sys.maxsize)
         except (OSError, ValueError) as exc:
-            parser.error(f"Could not read job {args.job_id}: {exc}")
+            parser.error(f"Could not open job store: {exc}. If the web interface is running, add --server-url http://127.0.0.1:8765")
         try:
             try:
-                queued=manager.search_again(args.job_id,time_window=window,search=requested_area(args,saved["search"]))
+                queued=manager.search_again(args.job_id,**changes)
             except (KeyError, OSError, OverflowError, ValueError) as exc:
                 parser.error(f"Could not search job {args.job_id} again: {exc}")
             finish_job(manager,queued["job_id"],args)

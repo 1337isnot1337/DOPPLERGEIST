@@ -31,10 +31,10 @@ def _read(path):
 
 
 def input_info(directory):
-    """Return the saved file name and submission time of one job, where known."""
+    """Return the saved file name, submission time and note of one job, where known."""
     path = Path(directory) / "input.json"
     saved = _read(path)
-    known = {key: saved[key] for key in ("filename", "submitted_at") if isinstance(saved.get(key), str)}
+    known = {key: saved[key] for key in ("filename", "submitted_at", "note") if isinstance(saved.get(key), str)}
     if saved and "submitted_at" not in known:
         # Older jobs did not save this, but the file is written once, on submission.
         known["submitted_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")

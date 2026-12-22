@@ -38,8 +38,8 @@ To try another recording time or area, use **Add the recording time** or
 creates a new job that reuses the saved upload, curves and reviews, so nothing is
 uploaded or measured again. The original job does not change. Options that you
 leave out keep their saved values. If the saved audio analysis cannot be verified,
-for example because an upgrade changed the detector, the new job measures the
-saved upload again.
+for example because an upgrade changed the detector, the new job says so and
+measures the saved upload again. Review marks then stay with the original job.
 
 Completed scored fine-grid pieces are also saved and reused when their scoring and
 retention evidence match. Fine-stage checkpoint reuse currently requires the
@@ -332,12 +332,14 @@ available for saved jobs and API clients: it starts a new job with
   `Content-Length`, optional `X-Filename` (percent-encoded; saved as the job's display name), and `X-Dopplergeist-Request` containing
   the shared request JSON **without** `audio_path`. The server saves the upload
   and sets that path. Returns HTTP 202 and a shared queued `JobResult`.
-- `GET /api/jobs/{id}`: the current shared `JobResult`, with the saved `filename` and
-  `submitted_at` added for display.
+- `GET /api/jobs/{id}`: the current shared `JobResult`, with the saved `filename`,
+  `submitted_at` and `events_version` added for display. Send that version back as
+  `?known_events=VERSION` to leave out `events` while they are unchanged.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
 - `POST /api/jobs/{id}/search`: search a stopped job's recording again in a new job.
   JSON body with optional `time_window` and `search`, in the same form as the
-  upload request; omitted fields keep the saved values. Returns HTTP 202 and the
+  upload request; omitted fields keep the saved values, and `"time_window": null`
+  removes the saved time. Returns HTTP 202 and the
   new queued job. The source job does not change.
 - `POST /api/jobs/{id}/resume`: explicitly continue a stopped job with a valid completed audio checkpoint.
 - `GET /api/jobs/{id}/artifacts`: relative file paths, byte counts and
@@ -358,6 +360,7 @@ available for saved jobs and API clients: it starts a new job with
   rejected. This changes annotations only, never the result file.
 - `GET /api/jobs/{id}/review-export?format=json|csv`: read-only review summary
   with event/group metadata, labels, quality, flags and media paths.
+  An image path is empty until that curve's image has been drawn.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.

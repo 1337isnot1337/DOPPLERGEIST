@@ -164,6 +164,31 @@ async function api(path, options) {
   if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
   return value;
 }
+// The service draws one missing curve image at a time, and a browser opens only about six
+// connections to a host. Asking for one at a time keeps the page responsive.
+const waitingImages = [];
+let imageRequested = false;
+const drawnImages = new IntersectionObserver(entries => {
+  for (const {isIntersecting, target} of entries) {
+    if (!isIntersecting) continue;
+    drawnImages.unobserve(target);
+    waitingImages.push(target);
+  }
+  requestNextImage();
+}, {rootMargin: '200px'});
+
+function requestNextImage() {
+  if (imageRequested) return;
+  let image;
+  do { image = waitingImages.shift(); } while (image && !image.isConnected);
+  if (!image) return;
+  imageRequested = true;
+  const finished = () => { imageRequested = false; requestNextImage(); };
+  image.addEventListener('load', finished, {once: true});
+  image.addEventListener('error', finished, {once: true});
+  image.src = image.dataset.src;
+}
+
 const STATUS_TEXT = {queued: 'Waiting in queue', running: 'Running', needs_input: 'Needs input', succeeded: 'Location supported',
   inconclusive: 'Inconclusive', failed: 'Failed', cancelled: 'Cancelled', unreadable: 'Unreadable'};
 
@@ -449,12 +474,34 @@ function hypothesisMapPanel(candidates, jobId) {
 
 // While this is set, the upload form edits the time and area of a saved job.
 let searchAgainJob = null;
+let ownFormValues = null;
+
+function readForm() {
+  return Object.fromEntries(['start', 'end', 'time-source', 'country', ...BOUND_INPUTS].map(id => [id, $(id).value]));
+}
+
+function restoreForm(values) {
+  $('country').value = values.country;
+  areaControl?.refreshCountry(true);
+  for (const [id, value] of Object.entries(values)) $(id).value = value;
+  try { areaControl?.setBounds(readSearchBounds(), true, false); }
+  catch (_) { /* The user had not finished typing the area. */ }
+}
 
 async function startSearchAgain(id) {
-  let saved = {};
-  try { saved = await api(artifactUrl(id, 'request.json')); }
-  catch (_) { /* The form still works without the saved values. */ }
+  let saved, profile;
+  try {
+    saved = await api(artifactUrl(id, 'request.json'));
+    const {country, coverage} = saved.search;
+    profile = countryProfiles.find(item => (country ? item.country === country : item.coverage === coverage));
+    if (!profile) throw new Error('its search area is not offered by this service');
+  } catch (error) {
+    if (id === activeJob) $('connection').textContent = `The saved time and area cannot be used: ${error.message}.`;
+    return;
+  }
   if (id !== activeJob) return;
+  // The next upload must not inherit the time and area of this job.
+  ownFormValues ??= readForm();
   searchAgainJob = id;
   setSearchAgainForm(true);
   setJobMode(true);
@@ -466,13 +513,9 @@ async function startSearchAgain(id) {
   $('end').value = savedWindow && /\.\d*[1-9]/.test(savedWindow.end_utc)
     ? new Date(Date.parse(`${time(savedWindow.end_utc)}Z`) + 1000).toISOString().slice(0, 19) : time(savedWindow?.end_utc);
   $('time-source').value = savedWindow?.source_detail || '';
-  const area = saved.search || {};
-  const profile = countryProfiles.find(item => (area.country ? item.country === area.country : item.coverage === area.coverage));
-  if (profile) {
-    $('country').value = profile.country;
-    areaControl?.refreshCountry(true);
-    if (area.bounds_wsen) areaControl?.setBounds(area.bounds_wsen, true);
-  }
+  $('country').value = profile.country;
+  areaControl?.refreshCountry(true);
+  if (saved.search.bounds_wsen) areaControl?.setBounds(saved.search.bounds_wsen, true);
   $('upload-heading').scrollIntoView({block: 'start'});
   $('start').focus({preventScroll: true});
 }
@@ -490,6 +533,8 @@ function stopSearchAgain() {
   if (!searchAgainJob) return;
   searchAgainJob = null;
   setSearchAgainForm(false);
+  if (ownFormValues) restoreForm(ownFormValues);
+  ownFormValues = null;
   setJobMode(Boolean(activeJob));
 }
 
@@ -579,7 +624,7 @@ function render(value) {
   const message = value.progress_stale
     ? `${value.message || 'The saved percentage is stale and hidden.'}${staleAge}`
     : (value.message || 'Analysis is running. You can return to this job using its saved link.');
-  $('message').textContent = message;
+  $('message').textContent = value.note ? `${message} ${value.note}` : message;
   $('message').title = message;
   renderRequired(value);
   $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
@@ -2888,9 +2933,9 @@ function eventCard(value, event) {
       : `/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/image`;
     link.target = '_blank'; link.rel = 'noopener noreferrer';
     const image = node('img');
-    image.src = link.href;
     image.alt = `Spectrogram crop with the measured ridge for ${id}`;
-    image.loading = 'lazy';
+    if (savedImage) { image.loading = 'lazy'; image.src = link.href; }
+    else { image.dataset.src = link.href; drawnImages.observe(image); }
     image.addEventListener('error', () => {
       figure.replaceChildren(node('p', 'The spectrogram crop could not be drawn. The measured ridge above is complete.', 'help'));
     });
@@ -3233,7 +3278,10 @@ async function readGuidance(value) {
 async function poll(id) {
   clearTimeout(timer);
   try {
-    const value = await api(`/api/jobs/${id}`);
+    // Curves are the largest part of the answer, so ask for them again only when they changed.
+    const known = renderedJob?.job_id === id && renderedJob.events ? renderedJob : null;
+    const value = await api(`/api/jobs/${id}${known?.events_version ? `?known_events=${known.events_version}` : ''}`);
+    if (known && value.events_version === known.events_version) value.events ??= known.events;
     if (id !== activeJob) return;
     $('connection').textContent = ''; render(value);
     if (terminal.has(value.status)) {
@@ -3271,6 +3319,7 @@ $('upload-form').addEventListener('submit', async event => {
   const file = $('audio').files[0], source = searchAgainJob;
   if (!source && (!file || file.size <= 0 || file.size > maxBytes)) { $('upload-error').textContent = `Choose a nonempty recording up to ${(maxBytes / 1024 / 1024).toFixed(0)} MB.`; return; }
   const start = $('start').value, end = $('end').value;
+  if (source && !start && renderedJob?.required_fields?.includes('time_window')) { $('upload-error').textContent = 'Enter the earliest recording start.'; return; }
   if (end && !start) { $('upload-error').textContent = 'Enter the earliest recording start as well.'; return; }
   if (start && end && end < start) { $('upload-error').textContent = 'The latest start must be at or after the earliest start.'; return; }
   let bounds;
@@ -3285,6 +3334,8 @@ $('upload-form').addEventListener('submit', async event => {
   }
   if (source) {
     delete request.schema_version;
+    // An omitted time would keep the saved one.
+    request.time_window ??= null;
     $('submit').disabled = true;
     try {
       const value = await api(`/api/jobs/${source}/search`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});

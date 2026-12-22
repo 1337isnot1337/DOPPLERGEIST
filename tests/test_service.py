@@ -17,7 +17,7 @@ from dopplergeist.service import JobServer
 @contextmanager
 def running_server(tmp_path, monkeypatch):
     # Hold queued analyses to test HTTP and persistence independently of DSP.
-    monkeypatch.setattr(JobManager, "_run", lambda self, directory: None)
+    monkeypatch.setattr(JobManager, "_run", lambda self, *args: None)
     manager = JobManager(tmp_path)
     server = JobServer(("127.0.0.1", 0), manager)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -79,7 +79,7 @@ def test_internal_control_lock_is_not_a_downloadable_artifact(tmp_path, monkeypa
 
 
 def test_terminal_result_survives_restart_and_interrupted_job_is_explicit(tmp_path, monkeypatch):
-    monkeypatch.setattr(JobManager, "_run", lambda self, directory: None)
+    monkeypatch.setattr(JobManager, "_run", lambda self, *args: None)
     manager = JobManager(tmp_path)
     complete = manager.submit({"schema_version": 1}, io.BytesIO(b"first"), 5)
     result(manager.directory(complete["job_id"]), "inconclusive", reason_code="no_events", message="No events.")

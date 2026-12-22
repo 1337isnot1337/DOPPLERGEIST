@@ -119,7 +119,7 @@ def test_reviewed_merge_round_trip_preserves_only_selected_groups(tmp_path, monk
     from dopplergeist.service import _crop_sample_source, _group_bounds, _high_rate_job
 
     # Exercise the queue and all persisted inputs, stopping before flight acquisition.
-    monkeypatch.setattr(JobManager, "_run", lambda self, directory: None)
+    monkeypatch.setattr(JobManager, "_run", lambda self, *args: None)
     audio = FIXTURES.parents[1] / "docs/site-media/livermore-r04.mp3"
     manager = JobManager(tmp_path)
     try:

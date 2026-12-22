@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -33,6 +34,9 @@ _RESTRICTED_RESULT_CODES = {"restricted_location", "region_policy_unavailable"}
 _INLINE_SUFFIXES = {".png", ".svg", ".wav", ".mp3", ".flac", ".m4a", ".ogg"}
 _JSON_BODY_LIMIT = 64 * 1024
 _CROP_LOCK = threading.Lock()
+# The Windows registry can map these suffixes to types that browsers refuse to run.
+_CONTENT_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png",
+                  ".svg": "image/svg+xml", ".json": "application/json"}
 
 
 def _raw_groups(events):
@@ -198,7 +202,29 @@ class JobServer(ThreadingHTTPServer):
             raise ValueError("Bind host must be 127.0.0.1, localhost or 0.0.0.0")
         self.public_origin, self.credentials = hosted_settings()
         self.manager = manager
+        self._snapshots = {}
         super().__init__(address, Handler)
+
+    def snapshot(self, directory):
+        """Return a job's saved result and a version of its events.
+
+        The page asks once a second, but a running job is saved much less often,
+        and an hour of audio can have megabytes of events.
+        """
+        path = directory / "result.json"
+        info = path.stat()
+        key = info.st_mtime_ns, info.st_size, info.st_ino
+        saved = self._snapshots.get(directory.name)
+        if saved is None or saved[0] != key:
+            value = json.loads(path.read_text())
+            if not isinstance(value, dict):
+                raise ValueError("The saved result of this job is damaged")
+            events = json.dumps(value.get("events")).encode()
+            saved = key, value, hashlib.sha256(events).hexdigest()[:16]
+            while len(self._snapshots) >= 4:
+                self._snapshots.pop(next(iter(self._snapshots)), None)
+            self._snapshots[directory.name] = saved
+        return saved[1:]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -236,11 +262,17 @@ class Handler(BaseHTTPRequestHandler):
             allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
             origins = {"http://" + host for host in allowed}
         if len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host") not in allowed:
-            raise PermissionError("Invalid Host header")
+            raise PermissionError(f"Invalid Host header. Open this interface at {sorted(origins)[0]}")
         origin = self.headers.get("Origin")
         if (len(self.headers.get_all("Origin", [])) > 1 or (origin and origin not in origins)
-                or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+                or (self.headers.get("Sec-Fetch-Site") == "cross-site" and not self._opens_page())):
             raise PermissionError("Requests must originate from this interface")
+
+    def _opens_page(self):
+        """Allow a followed link to open the page itself, which only reads its own address."""
+        return (self.command == "GET" and urlsplit(self.path).path == "/"
+                and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") == "document")
 
     def _authenticate(self):
         if self.server.credentials is None:
@@ -257,19 +289,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self):
         if self.headers.get_content_type() != "application/json":
-            raise ValueError("Send review data as application/json")
+            raise ValueError("Send the request body as application/json")
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("Invalid Content-Length") from None
         if length <= 0 or length > _JSON_BODY_LIMIT:
-            raise ValueError(f"Review body must contain 1..{_JSON_BODY_LIMIT} bytes")
+            raise ValueError(f"The request body must contain 1..{_JSON_BODY_LIMIT} bytes")
         try:
             value = json.loads(self.rfile.read(length))
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid review JSON: {exc}") from exc
+            raise ValueError(f"Invalid JSON: {exc}") from exc
         if not isinstance(value, dict):
-            raise ValueError("Review body must be a JSON object")
+            raise ValueError("The request body must be a JSON object")
         return value
 
     def _route(self):
@@ -308,7 +340,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and len(parts) == 3:
                 from .jobs import status_for_display
                 directory = manager.directory(job_id)
-                return self._reply(status_for_display(directory, manager.get(job_id)))
+                value, version = self.server.snapshot(directory)
+                shown = dict(status_for_display(directory, value), events_version=version)
+                if (parse_qs(urlsplit(self.path).query).get("known_events") or [None])[0] == version:
+                    shown.pop("events", None)
+                return self._reply(shown)
             if self.command == "GET" and parts[3:] == ["reviews"]:
                 return self._reply(read_reviews(manager.directory(job_id)))
             if self.command == "GET" and parts[3:] == ["review-export"]:
@@ -482,6 +518,8 @@ class Handler(BaseHTTPRequestHandler):
             if (self.command == "GET" and len(parts) == 6
                     and parts[3] == "events" and parts[5] == "image"):
                 from .event_audio import generate_event_image
+                if manager.get(job_id).get("reason_code") in _RESTRICTED_RESULT_CODES:
+                    raise PermissionError("Location artifacts are unavailable for this result.")
                 directory = manager.directory(job_id)
                 return self._file(generate_event_image(
                     directory, parts[4], samples_dir=_high_rate_job(directory, manager)))
@@ -548,7 +586,12 @@ class Handler(BaseHTTPRequestHandler):
         return int(first), min(size, int(last) + 1) if last else size
 
     def _file(self, path, download=False):
-        size = path.stat().st_size
+        # A running job replaces its files, so measure the file that is sent.
+        with path.open("rb") as source:
+            self._send_file(source, path, download)
+
+    def _send_file(self, source, path, download):
+        size = os.fstat(source.fileno()).st_size
         requested = self._byte_range(size)
         start, end = requested or (0, size)
         if requested and start >= end:
@@ -560,7 +603,8 @@ class Handler(BaseHTTPRequestHandler):
         if requested:
             self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Type", mimetypes.guess_type(str(path))[0] or "application/octet-stream")
+        self.send_header("Content-Type", _CONTENT_TYPES.get(path.suffix.lower())
+                         or mimetypes.guess_type(str(path))[0] or "application/octet-stream")
         self.send_header("Content-Length", str(end - start))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
@@ -568,11 +612,10 @@ class Handler(BaseHTTPRequestHandler):
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{path.name.replace(chr(34), "")}"')
         self.end_headers()
-        with path.open("rb") as source:
-            source.seek(start)
-            while block := source.read(min(1024*1024, end - start)):
-                self.wfile.write(block)
-                start += len(block)
+        source.seek(start)
+        while block := source.read(min(1024*1024, end - start)):
+            self.wfile.write(block)
+            start += len(block)
 
     def _handle(self):
         try:
@@ -590,6 +633,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except OSError as exc:
             self._reply({"error": str(exc)}, 500)
+        except Exception as exc:
+            traceback.print_exc()
+            self._reply({"error": f"The service could not handle this request ({type(exc).__name__}). "
+                                  "Its log has the details."}, 500)
 
     do_GET = _handle
     do_POST = _handle
