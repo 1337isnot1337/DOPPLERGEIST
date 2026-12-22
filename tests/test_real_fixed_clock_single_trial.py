@@ -10,8 +10,7 @@ from dopplergeist.geometry import ecef
 from dopplergeist.matching import association_score, prepare_events, score_ridges
 from dopplergeist.tiled_search import SearchBudget, _score
 from dopplergeist.tracks import load_tracks
-
-AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 def test_real_fixed_clock_is_scored_once_without_changing_fit():
@@ -26,10 +25,25 @@ def test_real_fixed_clock_is_scored_once_without_changing_fit():
     tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     points = pd.DataFrame([{key: seed[key] for key in ("point_id", "lat", "lon", "elev_m", "x", "y")}])
-    ranked, counts = _score(points, tracks, events, measurements, SearchBudget(top_k=100),
-                            {"mode": "robust_ridge", "time_origin": clock, "time_sweep_s": 0}, {})
+    args = (points, tracks, events, measurements, SearchBudget(top_k=100),
+            {"mode": "robust_ridge", "time_origin": clock, "time_sweep_s": 0}, {})
+    ranked, counts = _score(*args)
     assert ranked and counts["candidates"] > 1
-    assert counts["evaluated_trials"] + counts["rejected_trials"] + counts["unknown_trials"] == counts["candidates"]
+    # Every association gets one trial, except those whose passages allow only other
+    # recording starts within the default five-second tolerance. Those stay unresolved.
+    trials = counts["evaluated_trials"] + counts["rejected_trials"] + counts["unknown_trials"]
+    unresolved = counts["unclassified_candidate_assessments"]
+    outside = [item for item in unresolved
+               if not item["recording_start_bounds_s"][0] <= clock <= item["recording_start_bounds_s"][1]]
+    assert trials + len(outside) == counts["candidates"]
+    assert trials == len(ranked) + counts["evaluated_rejections"] + len(unresolved) - len(outside)
+    assert all(item["scoring_assessment"]["reasons"] == ["no_clock_trials"] for item in outside)
+    # An upload with a known start also passes it as the allowed window, which leaves them out.
+    windowed, windowed_counts = _score(*args, (clock, clock))
+    # The same start is then given relative to each association's first event.
+    assert [{**row, "time_adjustment_s": None} for row in windowed] == [
+        {**row, "time_adjustment_s": None} for row in ranked]
+    assert windowed_counts["unclassified_score_candidates"] == len(unresolved) - len(outside)
     best = ranked[0]
     assert best["scoring_assessment"]["scheduled_trials"] == 1
     lookup = {track.id: track for track in tracks}
