@@ -165,7 +165,12 @@ that no service currently owns its lock.
 The UTC window bounds the recording start, not the event occurrence or upload.
 Missing time is a required-input result. Scores are ranking statistics, not
 probabilities. Sensitivity radii must not be described as calibrated confidence.
-An inconclusive result may retain candidate hypotheses for inspection.
+An inconclusive result may retain candidate hypotheses for inspection. The first
+ranks often hold neighbouring points of one flyover, so the browser and the
+terminal also list the best place of other aircraft, and places of the same
+aircraft that are more than 1 km apart. US aircraft are named by registration,
+worked out from the transponder address. In the browser an aircraft links to its
+track of that day on adsb.lol, which is contacted only when the link is opened.
 
 ## Curve evidence and local review
 
@@ -335,7 +340,7 @@ available for saved jobs and API clients: it starts a new job with
   the shared request JSON **without** `audio_path`. The server saves the upload
   and sets that path. Returns HTTP 202 and a shared queued `JobResult`.
 - `GET /api/jobs/{id}`: the current shared `JobResult`, with the saved `filename`,
-  `submitted_at` and `events_version` added for display. Send that version back as
+  `submitted_at`, `places`, `aircraft` and `events_version` added for display. Send that version back as
   `?known_events=VERSION` to leave out `events` while they are unchanged.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
 - `DELETE /api/jobs/{id}`: delete a stopped job with its recording, results and reviews.
