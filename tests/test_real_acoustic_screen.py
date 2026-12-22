@@ -97,7 +97,7 @@ def test_real_candidate_scores_match_full_fits_with_screening(monkeypatch):
     events, measurements = prepare_events(fixture["events"])
     candidates, _ = matching.association_candidates(pd.DataFrame(fixture["cpa_rows"]), events,
                                                      max_candidates=20000, **clock_options(fixture))
-    chosen = sorted(random.Random(20261103).sample(range(len(candidates)), 20))
+    chosen = sorted(random.Random(20261103).sample(range(len(candidates)), 100))
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).query(
         fixture["query_bounds"], fixture["query_time_s"])}
     point = SimpleNamespace(**{"x": 0., "y": 0., **fixture["point"]})
