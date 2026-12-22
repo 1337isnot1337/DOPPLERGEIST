@@ -19,6 +19,20 @@ and frequency bins; this changes memory use without changing the verification ru
 
 `discovery/discovery.json` contains the input hash, detector settings, canonical proposal intervals and measured child tracks. Tracks belonging to a proposal share a `harmonic_group_id`; downstream association should count the group once while retaining its measured tracks. Times are relative to the first decoded sample. `--plot-summary` renders a track overview and `--plot-event-details` renders individual track plots. Use a new output directory for each run.
 
+The tracks of a proposal are combined before export. Every harmonic of one pass
+follows the same curve in log frequency, shifted by a constant, so discovery fits
+that free curve to the group's measured tracks. It exports one ridge per harmonic
+with its measured `quality.episode_frequency_scale` and drops samples that leave the
+curve, such as jumps to a neighbouring harmonic. If less than half of the group's
+samples fit one curve, the original tracks are exported unchanged. The combined
+harmonics are then followed past both ends of the curve, for at most 60 s each way.
+A half-second frame is added only when at least two harmonics have a measured peak
+at the same frequency shift, and following stops after 5 s without such a frame. A
+proposal's `shared_curve` lists which tracks each ridge combines, the unused tracks,
+the number of kept samples and the number of followed frames. The proposal's
+`raw_event_ids` still names the original tracks. Agreement between harmonics does not show
+that the source is an aircraft.
+
 If legacy harmonic preparation rejects a previously unscaled group, export can
 carry scales from the existing shared-shape model after it accepts every original
 member. A proposal's `frequency_scale_model` records the full fit, its application

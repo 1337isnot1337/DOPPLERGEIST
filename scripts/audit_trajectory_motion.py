@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from dopplergeist import geometry, tracks
-from dopplergeist.data_access import SplitReader, _frame_track
+from dopplergeist.data_access import SplitReader
 
 
 def digest(path):
@@ -77,7 +77,10 @@ def audit_frame(frame, sound_speed, gap=30.0, interval_window=None):
             report["short_segments"].append({"id": identity, "rows": len(chunk),
                                             "reason": "Production requires at least three knots"})
             continue
-        track = _frame_track(identity, chunk)
+        # Audit the reported samples, not the motion estimated from them.
+        reported, inferred = tracks._segment_velocity(chunk)
+        track = geometry.Track(identity, chunk.time_s.to_numpy(), chunk.lat.to_numpy(), chunk.lon.to_numpy(),
+                               chunk.alt_m.to_numpy(), str(chunk.typecode.iloc[0]), reported)
         velocity = track.speed_vector(track.time)
         intervals = []
         for i, dt in enumerate(np.diff(track.time)):
@@ -92,7 +95,7 @@ def audit_frame(frame, sound_speed, gap=30.0, interval_window=None):
         if not intervals:
             continue
         report["segments"].append({"id": identity, "typecode": track.typecode,
-            "velocity_inferred_components": track.velocity_inferred_components,
+            "velocity_inferred_components": inferred,
             "max_knot_speed_mps": max(max(p["endpoint_speeds_mps"]) for p in intervals),
             "max_continuous_speed_mps": max(p["speed_mps"] for p in intervals),
             "unsupported_intervals": sum(p["exceeds_subsonic_speed"] for p in intervals),
