@@ -1391,6 +1391,7 @@ class CachedTerrain:
         self.files, self.ocean_tiles, self.failures = {}, set(), []
         self._tile_cache = OrderedDict()
         self._tile_cache_bytes = 0
+        self._window = None
         self.adopt_existing = adopt_existing
         catalog = self.root / "tileList.txt"
         self._file(self.base + "/tileList.txt", catalog, raster=False)
@@ -1476,6 +1477,17 @@ class CachedTerrain:
                 if np.ma.getmaskarray(values).any() or not np.isfinite(values).all():
                     raise DataUnavailable(f"Raster nodata at candidate points: {path}")
                 return np.asarray(values, dtype=float)
+            window = self._window
+            if window is not None and window[0] == (path, signature):
+                # A refinement asks for thousands of single points within a few geoid pixels.
+                _, data, left, top, crs, inverse = window
+                x, y = _terrain_transformer(crs).transform(lon, lat)
+                col, row = inverse @ (np.asarray(x), np.asarray(y))
+                col, row = np.floor(col).astype(int) - left, np.floor(row).astype(int) - top
+                if np.all((col >= 0) & (col < data.shape[1]) & (row >= 0) & (row < data.shape[0])):
+                    values = data[row, col]
+                    if not np.ma.getmaskarray(values).any() and np.isfinite(values).all():
+                        return np.asarray(values, dtype=float)
             with rasterio.open(path) as raster:
                 x, y = _terrain_transformer(raster.crs).transform(lon, lat)
                 col, row = (~raster.transform) @ (np.asarray(x), np.asarray(y))
@@ -1502,8 +1514,14 @@ class CachedTerrain:
                     values = np.ma.array(entry[1][row, col], mask=entry[2][row, col])
                 else:
                     left, top, right, bottom = int(col.min()), int(row.min()), int(col.max()), int(row.max())
+                    if right - left < 64 and bottom - top < 64:
+                        # Read a margin too, so that the next points need no file access.
+                        left, top = max(left - 8, 0), max(top - 8, 0)
+                        right, bottom = min(right + 8, raster.width - 1), min(bottom + 8, raster.height - 1)
                     data = raster.read(1, window=Window(left, top, right-left+1, bottom-top+1), masked=True)
                     values = data[row-top, col-left]
+                    if data.size <= 80 * 80:
+                        self._window = (path, signature), data, left, top, raster.crs, ~raster.transform
                 if np.ma.getmaskarray(values).any() or not np.isfinite(values).all():
                     raise DataUnavailable(f"Raster nodata at candidate points: {path}")
                 return np.asarray(values, dtype=float)
