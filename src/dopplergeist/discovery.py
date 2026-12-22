@@ -771,7 +771,7 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
     ``plot_event_details`` draws one spectrogram per ridge, which can take longer
     than detection. ``plot_group_curves`` draws only the ridges of each group.
     """
-    from .advanced_discovery import discover
+    from .advanced_discovery import discover, reconcile_group
     from .intake import intake_recording
 
     settings = settings or DiscoverySettings()
@@ -801,11 +801,18 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
         events, groups = [], []
         for proposal in result["events"]:
             group = []
-            for event_id in proposal["raw_event_ids"]:
-                track = tracks[event_id]
-                event = {key: track[key] for key in ("event_id", "start_s", "end_s", "band_hz", "ridge", "quality") if key in track}
+            members = [{key: tracks[event_id][key] for key in ("event_id", "start_s", "end_s", "band_hz", "ridge", "quality")}
+                       for event_id in proposal["raw_event_ids"]]
+            reconciled = reconcile_group(members) if len(members) > 1 else None
+            if reconciled is not None:
+                members, proposal["shared_curve"] = reconciled
+                proposal.update(start_s=min(event["start_s"] for event in members),
+                                end_s=max(event["end_s"] for event in members),
+                                band_hz=[min(event["band_hz"][0] for event in members),
+                                         max(event["band_hz"][1] for event in members)])
+            for event in members:
                 event["harmonic_group_id"] = proposal["event_id"]
-                event["quality"] = dict(event.get("quality") or {})
+                event["quality"] = dict(event["quality"])
                 event["quality"].setdefault("harmonic_count", float(len(proposal["raw_event_ids"])))
                 frequencies = [point["frequency_hz"] for point in event["ridge"]]
                 event["band_hz"] = [min(event["band_hz"][0], min(frequencies)),
