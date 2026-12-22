@@ -31,7 +31,7 @@ def cache_stats():
 def _canonical():
     # Import inside the call so direct imports of the helper introduce no
     # search/matching initialization cycle. Originals live in their providers.
-    from . import acoustic_screen, batch_ridge, geometry, matching, native_acoustic, search
+    from . import acoustic_screen, batch_ridge, geometry, matching, native_acoustic, native_screen, search
 
     current = (matching.fit_ridge, matching._fit_ridge_uncached,
                matching._iter_acoustic_trials, matching._source_fit,
@@ -45,7 +45,9 @@ def _canonical():
              batch_ridge._fit_ridge_uncached)
     screen = (acoustic_screen.ridge_trial_rejections, acoustic_screen._cached_loss_lower_bounds,
               acoustic_screen._validated_loss_lower_bounds, acoustic_screen._loss_lower_bounds,
-              acoustic_screen._frequency_scale)
+              acoustic_screen._frequency_scale, acoustic_screen._loss_lower_bounds_numpy,
+              native_screen.try_loss_lower_bounds, native_screen._native,
+              getattr(native_screen._native, "loss_lower_bounds", None))
     track = tuple(getattr(geometry.Track, name) for name in _TRACK_METHODS)
     track += (geometry._try_native_acoustic, geometry._packed_kinematics)
     ceiling = (search._association_event_ceiling, search._association_event_ceiling_uncached,
