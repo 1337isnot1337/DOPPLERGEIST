@@ -13,6 +13,7 @@ from dopplergeist.finite_search import bounded_assessment
 from dopplergeist.matching import association_candidates, prepare_events
 from dopplergeist import matching
 from dopplergeist.search import score_candidate
+from test_real_batch_ridge import clock_options
 
 
 def test_real_score_ceiling_rejects_malformed_support_claims():
@@ -21,9 +22,10 @@ def test_real_score_ceiling_rejects_malformed_support_claims():
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     singleton = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 1)
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     row = score_candidate(singleton, point, {}, events, measurements, mode="robust_ridge", score_floor=2.0)
     assert bounded_assessment(row)
 
@@ -46,11 +48,12 @@ def test_real_singleton_retains_source_drift_parameter_errors():
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     singleton = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 1)
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(
         [singleton["passes"][0]["flight_id"]])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     index = singleton["event_indices"][0]
     for fraction in (-0.1, 0.2, float("nan")):
         configured = list(events)
@@ -68,11 +71,12 @@ def test_real_partial_residual_ceiling_skips_fits_without_claiming_support(monke
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     pair = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 2)
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(
         [entry["flight_id"] for entry in pair["passes"]])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     original = matching._fit_ridge_uncached
     calls = []
 
