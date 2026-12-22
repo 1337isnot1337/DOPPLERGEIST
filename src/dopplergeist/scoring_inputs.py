@@ -216,51 +216,6 @@ def _prepare_score_inputs(events, measurements):
     return copied_events, copied_measurements
 
 
-def _prepare_refinement_inputs(events, measurements):
-    """Prepare one refinement call's inputs; also return what to release afterwards.
-
-    Refinement scores the same events at every optimizer evaluation, so one
-    snapshot per call lets each fit reuse the prepared digest and selected
-    samples. Inputs that already carry a valid snapshot are kept, and without an
-    enclosing fit cache nothing changes. The caller owns the returned snapshots
-    only for its own call; releasing them returns their bytes to the cache budget.
-    """
-    from . import matching
-
-    cache = matching._ridge_fit_cache.get()
-    if (cache is None or type(events) not in (list, tuple, matching.PreparedEvents)
-            or type(measurements) not in (list, tuple)
-            or len(events) != len(measurements)):
-        return events, measurements, None
-    pending = [index for index, (event, measurement) in enumerate(zip(events, measurements))
-               if _prepared_score_input(measurement, event) is None]
-    if not pending:
-        return events, measurements, None
-    before = set(cache.score_inputs)
-    if len(pending) == len(events):
-        prepared_events, prepared_measurements = _prepare_score_inputs(events, measurements)
-    else:
-        subset_events, subset_measurements = _prepare_score_inputs(
-            [events[index] for index in pending], [measurements[index] for index in pending])
-        prepared_events, prepared_measurements = list(events), list(measurements)
-        for index, event, measurement in zip(pending, subset_events, subset_measurements):
-            prepared_events[index], prepared_measurements[index] = event, measurement
-    owned = tuple(key for key in map(id, prepared_measurements)
-                  if key in cache.score_inputs and key not in before)
-    return prepared_events, prepared_measurements, (cache, owned) if owned else None
-
-
-def _release_score_inputs(owned):
-    """Drop the snapshots made by :func:`_prepare_refinement_inputs`."""
-    if owned is None:
-        return
-    cache, keys = owned
-    for key in keys:
-        prepared = cache.score_inputs.pop(key, None)
-        if prepared is not None:
-            cache.score_input_bytes -= prepared.size
-
-
 def _prepared_score_input(measurement, event=None):
     from . import matching
 

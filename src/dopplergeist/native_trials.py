@@ -6,7 +6,6 @@ from itertools import chain
 import math
 import os
 from pathlib import Path
-import sys
 
 import numpy as np
 
@@ -49,12 +48,12 @@ _CANONICAL_NATIVE = (_native, *(getattr(_native, name, None)
 
 
 def runtime_supported():
-    """Only CPython with compensated float sum() (3.12 and later) enters this kernel.
+    """Whether the built-in sum() adds floats the way the kernel does.
 
-    CPython 3.12 changed builtins.sum() for floats to Neumaier summation, which
-    the kernel reproduces; test_native_trials passes unchanged on 3.12 and 3.14.
+    The kernel tracks the rounding error of each addition, as recent Python
+    versions do. An older sum() loses the 1 here, and its results would differ.
     """
-    return sys.implementation.name == "cpython" and sys.version_info[:2] >= (3, 12)
+    return builtins.sum((1e16, 1.0, -1e16)) == 1.0
 
 
 def canonical_backend():

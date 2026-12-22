@@ -236,8 +236,7 @@ def _first_event_fits_uncached(measurement, event, factors, emissions, *, legacy
                 batch = matching._native_fit_irls_batch
                 if batch is not None and native is matching._CANONICAL_NATIVE_FIT_IRLS:
                     output = np.empty((len(factors), 5), dtype=float)
-                    accepted = batch(factors, u, y, w, cap, low, high, sigma, independent, output)
-                    if accepted:
+                    if batch(factors, u, y, w, cap, low, high, sigma, independent, output):
                         native_rows = output
                 else:
                     # Preserve custom scalar hooks and older installed binaries.
