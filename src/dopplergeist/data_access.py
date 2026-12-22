@@ -1130,9 +1130,37 @@ class FlightCache:
         self.root, self.offline = Path(root), offline
         self.session = session or requests.Session()
 
-    def acquire_day(self, day, *, provider="staging-0", prepare_scope=None, progress_callback=None):
+    def _find_release(self, day, providers):
+        """Return the provider and metadata of the first public archive of one day."""
+        # The archive of 31 December can be in the next year's repository.
+        years = (day.year, day.year + 1) if (day.month, day.day) == (12, 31) else (day.year,)
+        for provider in providers:
+            for year in years:
+                tag = f"v{day:%Y.%m.%d}-planes-readsb-{provider}"
+                try:
+                    response = self.session.get(
+                        f"https://api.github.com/repos/adsblol/globe_history_{year}/releases/tags/{tag}", timeout=60)
+                    if response.status_code == 404:
+                        continue
+                    response.raise_for_status()
+                    return provider, response.json()
+                except requests.RequestException as error:
+                    raise DataUnavailable(f"Could not read the list of public flight archives for {day}: {error}") from error
+        raise DataUnavailable(f"No public flight archive was found for {day}. A day's archive appears on the following day.")
+
+    def acquire_day(self, day, *, provider=None, prepare_scope=None, progress_callback=None):
         from . import tracks as normalizer
         day = date.fromisoformat(day)
+        # Some days have only the second archive. Prefer the one that is already saved.
+        providers = (provider,) if provider else ("staging-0", "prod-0")
+        saved = [name for name in providers for folder in [self.root / day.isoformat() / name]
+                 if (folder / "release.json").exists() or any(folder.glob("nonjet-v*.sqlite"))]
+        provider = saved[0] if saved else providers[0]
+        if not saved and not self.offline:
+            provider, release = self._find_release(day, providers)
+            folder = self.root / day.isoformat() / provider
+            folder.mkdir(parents=True, exist_ok=True)
+            write_json(folder / "release.json", release)
         tag = f"v{day:%Y.%m.%d}-planes-readsb-{provider}"
         directory = self.root / day.isoformat() / provider
         directory.mkdir(parents=True, exist_ok=True)
@@ -1170,12 +1198,7 @@ class FlightCache:
         if not release_path.exists():
             if self.offline:
                 raise DataUnavailable(f"Offline release metadata missing: {day}")
-            try:
-                response = self.session.get(f"https://api.github.com/repos/adsblol/globe_history_{day.year}/releases/tags/{tag}", timeout=60)
-                response.raise_for_status()
-                write_json(release_path, response.json())
-            except requests.RequestException as error:
-                raise DataUnavailable(f"Historical release unavailable: {day}") from error
+            write_json(release_path, self._find_release(day, (provider,))[1])
         try:
             release = json.loads(release_path.read_text())
         except (OSError, json.JSONDecodeError) as error:
