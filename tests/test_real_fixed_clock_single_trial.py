@@ -11,6 +11,8 @@ from dopplergeist.matching import association_score, prepare_events, score_ridge
 from dopplergeist.tiled_search import SearchBudget, _score
 from dopplergeist.tracks import load_tracks
 
+AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+
 
 def test_real_fixed_clock_is_scored_once_without_changing_fit():
     root = os.environ.get("DOPPLERGEIST_REAL_REFERENCE_ROOT")
@@ -21,7 +23,7 @@ def test_real_fixed_clock_is_scored_once_without_changing_fit():
     seed = json.loads((root / "results/reference-local/ranked.json").read_text())[0]
     events, measurements = prepare_events(json.loads(Path(discovery).read_text())["events"])
     clock = seed["recording_start_time_s"]
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     points = pd.DataFrame([{key: seed[key] for key in ("point_id", "lat", "lon", "elev_m", "x", "y")}])
     ranked, counts = _score(points, tracks, events, measurements, SearchBudget(top_k=100),

@@ -120,6 +120,7 @@ jobs:
           DOPPLERGEIST_REAL_CPA_FIXTURE: benchmark-inputs/point-120.json
           DOPPLERGEIST_REAL_DENSE_QUERY: benchmark-inputs/dense-query.json
           DOPPLERGEIST_REAL_DEVELOPMENT_INDEX: benchmark-inputs/reference-region.sqlite
+          DOPPLERGEIST_REAL_FLIGHT_INDEX: benchmark-inputs/reference-region.sqlite
           DOPPLERGEIST_REAL_REFERENCE_ROOT: benchmark-inputs/reference-checkout
           DOPPLERGEIST_REAL_REFERENCE_DISCOVERY: evidence/audio/w1-sensitivity-20261102/reference/discovery.json
         run: >-
@@ -161,6 +162,18 @@ jobs:
           tests/test_real_discovery_normalization.py
           tests/test_real_association_budget.py
           tests/test_real_association_clock_window.py
+          tests/test_real_acoustic_batch_cache.py
+          tests/test_real_acoustic_screen.py
+          tests/test_real_batch_ridge.py
+          tests/test_real_clock_batch.py
+          tests/test_real_cpa_edge.py
+          tests/test_real_dual_provenance.py
+          tests/test_real_fixed_clock_pair_screen.py
+          tests/test_real_fixed_clock_single_trial.py
+          tests/test_real_motion_interval_cpa.py
+          tests/test_real_score_ceiling_validation.py
+          tests/test_real_shared_ridge_scoring.py
+          tests/test_real_tiled_cpa_edge.py
       - name: Verify the explicit Python fallback on recorded arithmetic
         env:
           DOPPLERGEIST_REAL_CPA_FIXTURE: benchmark-inputs/point-120.json

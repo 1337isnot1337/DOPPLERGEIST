@@ -12,6 +12,8 @@ from dopplergeist.geometry import ecef
 from dopplergeist.search import cpa_table
 from dopplergeist.tracks import load_tracks
 
+AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+
 
 def test_real_flight_cpa_inside_final_sample_interval():
     source = os.environ.get("DOPPLERGEIST_REAL_REFERENCE_ROOT")
@@ -23,7 +25,7 @@ def test_real_flight_cpa_inside_final_sample_interval():
     point = candidates[5153]
     assert point["point_id"] == 4904
     clock = base["recording_start_time_s"]
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     track = next(track for track in tracks if track.id == "a52fe1:1")
     observer = ecef(point["lat"], point["lon"], point["elev_m"])
@@ -55,7 +57,7 @@ def test_real_national_cpa_table_keeps_the_final_interval_pass():
     point = json.loads((root / "results/reference-faint-alltypes-local/ranked.json").read_text())[5153]
     assert point["point_id"] == 4904
     clock = seed["recording_start_time_s"]
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     track = next(track for track in tracks if track.id == "a52fe1:1")
     observer = ecef(point["lat"], point["lon"], point["elev_m"])

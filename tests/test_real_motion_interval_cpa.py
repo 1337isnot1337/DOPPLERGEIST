@@ -32,7 +32,7 @@ def real_intervals():
     if not source.is_file():
         pytest.skip("restore the real reference archive or set DOPPLERGEIST_REAL_REFERENCE_ROOT")
     workload = json.loads((ROOT / "tests/data/real-search-workloads.json").read_text())
-    tracks, _ = load_tracks(source)
+    tracks, _ = load_tracks(source, type_database=ROOT / "tests/data/flight-archive-2026-05-17/icao_aircraft_types.js")
     cases = []
     for name, case in workload["cases"].items():
         points = pd.DataFrame([case["point"]])

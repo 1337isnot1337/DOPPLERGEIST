@@ -14,9 +14,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from dopplergeist.aircraft_types import load_classes
 from dopplergeist.data_access import FlightIndex
 from dopplergeist.matching import association_candidates, prepare_events
 from dopplergeist.tiled_search import _partition_query_time_range
+
+AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
 
 
 @pytest.fixture
@@ -135,7 +138,9 @@ def test_recorded_partition_driver_queries_before_scoring(dense_recorded_input, 
     from dopplergeist.native_cpa import CPA_BACKEND
 
     fixture, index, events, measurements = dense_recorded_input
-    parameters, filters = fixture["scoring"], {"association": "subsets"}
+    parameters = fixture["scoring"]
+    filters = {"association": "subsets", "aircraft_type_database": str(AIRCRAFT_TYPES),
+               "_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]}
     start_window = fixture["anchor_window_s"]
     budget = tiled.SearchBudget(**fixture["budget"])
     bounds = fixture["query_bounds"]

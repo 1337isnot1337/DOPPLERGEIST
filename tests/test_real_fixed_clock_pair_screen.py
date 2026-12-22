@@ -11,6 +11,8 @@ from dopplergeist.finite_search import RetentionLedger
 from dopplergeist.matching import prepare_events
 from dopplergeist.tracks import load_tracks
 
+AIRCRAFT_TYPES = Path(__file__).parent / "data/flight-archive-2026-05-17/icao_aircraft_types.js"
+
 
 def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path):
     root = os.environ.get("DOPPLERGEIST_REAL_REFERENCE_ROOT")
@@ -22,7 +24,7 @@ def test_real_fixed_clock_screen_preserves_retained_modes(monkeypatch, tmp_path)
     clock = reference["recording_start_time_s"]
     detected = json.loads(discovery_path.read_text())["events"]
     events, measurements = prepare_events(detected)
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     points = pd.DataFrame([{key: reference[key] for key in
                             ("point_id", "lat", "lon", "elev_m", "x", "y")}])
