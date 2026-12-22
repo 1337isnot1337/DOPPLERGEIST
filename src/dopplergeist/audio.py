@@ -38,6 +38,29 @@ class Spectrum:
         return values.reshape(ti.shape)
 
 
+def band_power(data, sample_rate, window_samples, hop_samples, low_hz, high_hz, *, frames_per_block=16):
+    """``scipy.signal.spectrogram`` power between two frequencies, Hann window.
+
+    SciPy keeps the complex transform of every frame at every frequency, about
+    ten times the memory of the band that is read. A few frames at a time give
+    the same values. Returns frequencies, frame centres in seconds, and power.
+    """
+    frequency = np.fft.rfftfreq(window_samples, 1 / sample_rate)
+    band = slice(np.searchsorted(frequency, low_hz), np.searchsorted(frequency, high_hz, side="right"))
+    frequency, window = frequency[band], signal.get_window("hann", window_samples)
+    time = np.arange(window_samples / 2, len(data) - window_samples / 2 + 1, hop_samples) / float(sample_rate)
+    power = None
+    for first in range(0, len(time), frames_per_block):
+        last = min(first + frames_per_block, len(time))
+        _, _, block = signal.spectrogram(
+            data[first * hop_samples:(last - 1) * hop_samples + window_samples], fs=sample_rate, window=window,
+            nperseg=window_samples, noverlap=window_samples - hop_samples, scaling="density")
+        if power is None:
+            power = np.empty((len(frequency), len(time)), block.dtype)
+        power[:, first:last] = block[band]
+    return frequency, time, power
+
+
 def spectrogram(data, sample_rate, band, start=0.0, window_s=2.0, hop_s=0.25):
     n = int(sample_rate * window_s)
     hop = int(sample_rate * hop_s)

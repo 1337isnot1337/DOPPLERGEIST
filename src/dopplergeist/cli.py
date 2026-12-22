@@ -371,15 +371,15 @@ def run_command():
             parser.error(f"Could not measure this event: {exc}")
         print(json.dumps(result[-1],indent=2))
     elif args.command=="discover":
-        from .intake import intake_recording
+        from .intake import intake_pair
         from .discovery import discover_events
         output=Path(args.output)
         created=False
         try:
             output.mkdir(parents=True,exist_ok=False)
             created=True
-            recording=intake_recording(args.audio,output/"intake")
-            events=discover_events(recording,output_dir=output/"discovery",
+            recording,high_rate=intake_pair(args.audio,output/"intake",output/"discovery/intake_high")
+            events=discover_events(recording,output_dir=output/"discovery",auxiliary=high_rate,
                                    plot_summary=args.plot_summary,plot_event_details=args.plot_event_details)
             summary={"recording":recording.metadata,"time_status":recording.time_status,
                      "events_found":len(events),

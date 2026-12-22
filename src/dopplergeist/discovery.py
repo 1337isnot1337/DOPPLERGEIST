@@ -3,6 +3,7 @@
 Only decoded audio is read. Proposals are acoustic evidence, not proof of an
 aircraft identity. No straight-pass speed/slant fit is required for acceptance.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy import ndimage, optimize, signal
 
-from .audio import Spectrum
+from .audio import Spectrum, band_power
 from .contracts import validate_event
 from .doppler_shape import classify_event, classify_group
 
@@ -57,15 +58,12 @@ def _spectrum(data, sr, start, settings, *, source_nyquist_hz=None):
     n, hop = round(sr * settings.window_s), round(sr * settings.hop_s)
     if len(data) < n:
         return None
-    f, t, power = signal.spectrogram(data, fs=sr, window="hann", nperseg=n,
-                                    noverlap=n - hop, nfft=n, scaling="density")
     upper = min(settings.max_frequency_hz, sr * 0.48)
     if source_nyquist_hz is not None:
         upper = min(upper, source_nyquist_hz)
-    keep = (f >= settings.min_frequency_hz) & (f <= upper)
-    if np.count_nonzero(keep) < 2:
+    f, t, power = band_power(data, sr, n, hop, settings.min_frequency_hz, upper)
+    if len(f) < 2:
         return None
-    f, power = f[keep], power[keep]
     db = 10 * np.log10(power + np.finfo(np.float32).tiny)
     whitened = db - np.median(db, axis=1, keepdims=True)
     contiguous_columns = (
@@ -765,8 +763,11 @@ def _export_group_frequency_scales(events):
 
 
 def discover_events(recording, *, output_dir=None, settings=None, plot_summary=True, plot_event_details=False,
-                    plot_group_curves=False, event_audio=False, progress_callback=None):
+                    plot_group_curves=False, event_audio=False, progress_callback=None, auxiliary=None):
     """Discover acoustic proposals; ``progress_callback(phase=..., **counts)`` reports activity only.
+
+    ``auxiliary`` is the 24 kHz copy of the same source from ``intake_pair``;
+    without it the source is decoded again.
 
     ``plot_event_details`` draws one spectrogram per ridge, which can take longer
     than detection. ``plot_group_curves`` draws only the ridges of each group.
@@ -779,6 +780,8 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
         raise ValueError("Custom discovery settings are not supported")
     if recording.metadata["sample_rate_hz"] != 4000 or recording.source_path is None:
         raise ValueError("Discovery requires a 4000 Hz intake recording with its original audio source")
+    if auxiliary is not None and auxiliary.metadata["sample_rate_hz"] != 24000:
+        raise ValueError("The auxiliary recording must have a 24000 Hz sample rate")
 
     def run(output):
         output.mkdir(parents=True, exist_ok=True)
@@ -788,13 +791,13 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
             if progress_callback:
                 progress_callback(phase=phase, **fields)
 
-        auxiliary = intake_recording(
+        high_rate = auxiliary or intake_recording(
             recording.source_path, output / "intake_high", sample_rate_hz=24000,
             progress_callback=(lambda **fields: report("decoding_high_rate", **fields)) if progress_callback else None)
-        if auxiliary.metadata["source_sha256"] != recording.metadata["source_sha256"]:
+        if high_rate.metadata["source_sha256"] != recording.metadata["source_sha256"]:
             raise ValueError("Audio source changed between intake and discovery")
         report("tracking_ridges")
-        result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=auxiliary)
+        result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=high_rate)
         report("grouping_proposals")
         tracks = {event["event_id"]: event for event in result["raw_events"]}
         tracks.update({event["event_id"]: event for event in result["verified_tracks"]})
@@ -836,13 +839,14 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
                 "harmonic_ridges": [[points.tolist() for points in group] for group in groups],
                 "scope": "automatic acoustic proposals; aircraft identity unconfirmed"}, indent=2, allow_nan=False) + "\n")
             report("writing_plots")
-            if plot_summary:
-                _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
-            _write_event_media(auxiliary, events, output, settings,
-                               plot_event_details=plot_event_details, plot_group_curves=plot_group_curves,
-                               event_audio=event_audio,
-                               group_metadata={proposal["event_id"]: proposal
-                                               for proposal in result["events"]})
+            with _bundled_plot_fonts():
+                if plot_summary:
+                    _plot_groups(groups, output / "discovery.png", recording.metadata["duration_s"], settings.max_gap_s)
+                _write_event_media(high_rate, events, output, settings,
+                                   plot_event_details=plot_event_details, plot_group_curves=plot_group_curves,
+                                   event_audio=event_audio,
+                                   group_metadata={proposal["event_id"]: proposal
+                                                   for proposal in result["events"]})
         return events
 
     if output_dir is not None:
@@ -925,6 +929,25 @@ def _event_gap_threshold(event, settings):
     if not math.isfinite(hop) or hop <= 0:
         hop = settings.hop_s
     return max(0.5, min(1.5, 2.0 * hop))
+
+
+@contextmanager
+def _bundled_plot_fonts():
+    """Look for plot fonts only among those shipped with Matplotlib.
+
+    The plots use Matplotlib's default font. Each new text style is otherwise
+    compared with every font on the computer, a second or more per job.
+    """
+    import matplotlib
+    from matplotlib import font_manager
+
+    manager, installed = font_manager.fontManager, font_manager.fontManager.ttflist
+    bundled = [font for font in installed if font.fname.startswith(matplotlib.get_data_path())]
+    manager.ttflist = bundled or installed
+    try:
+        yield
+    finally:
+        manager.ttflist = installed
 
 
 def _group_plot_name(group_id):

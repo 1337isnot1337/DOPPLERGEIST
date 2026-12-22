@@ -7,13 +7,20 @@ from scipy import ndimage, signal, optimize
 from scipy.fft import rfft
 from scipy.interpolate import PchipInterpolator
 from dopplergeist import discovery as baseline
+from dopplergeist.audio import band_power
 
 
 def local_median(image):
     """Frequency-axis background filter, with an explicitly selected CUDA backend."""
     backend = os.environ.get('DOPPLERGEIST_MEDIAN_BACKEND', 'cpu')
     if backend == 'cpu':
-        return median_filter(image, size=(31, 1), mode='nearest')
+        # SciPy's one-dimensional filter is about ten times faster than its
+        # two-dimensional one. Join the columns, each with its own edge padding;
+        # an odd-window median is always one of the samples, so nothing changes.
+        half = 15
+        columns = np.pad(image.T, ((0, 0), (half, half)), mode='edge')
+        filtered = median_filter(columns.ravel(), size=2 * half + 1, mode='nearest')
+        return np.ascontiguousarray(filtered.reshape(columns.shape)[:, half:-half].T)
     if backend != 'cuda':
         raise ValueError('DOPPLERGEIST_MEDIAN_BACKEND must be cpu or cuda')
     try:
@@ -230,45 +237,75 @@ def dp_front(recording, variant):
     source_limit = recording.source_nyquist_hz
     if source_limit <= 20.0:
         return events, diagnostics
+    dense, broad = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')), 'broad' in variant
+
+    def levels(data, n, step, window):
+        """Frequencies, level in dB, and level above the low and high band backgrounds."""
+        # The low band and its peak search end below low_top. The broad high band
+        # has its own background and, in dense variants, reads only 0.5 s windows.
+        top, low_top = min(8200.0, source_limit), 1.01 * 1600.0 + 4 / window
+        high_band = broad and not (dense and window != 0.5)
+        if dense and broad and window != 0.5:
+            top = min(top, low_top + 16 / window)
+        if 'reassigned' in variant:
+            f, _, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+            keep = (f >= 10) & (f <= top)
+            f, p = f[keep], p[keep]
+        else:
+            f, _, p = band_power(data, recording.metadata['sample_rate_hz'], n, step, 10, top)
+        if len(f) < 2:
+            return f, p, p, p
+        db = 10 * np.log10(np.maximum(p, 1e-30))
+        low_rows = int(np.searchsorted(f, low_top)) if broad else len(f)
+        local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
+        high_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest') if high_band else db[:0]
+        return f, db, local, high_local
+
+    carried = {}
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
         profiles = [(0.5, 0.125), (2.0, 0.5)]
-        if variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')):
+        if dense and not broad:
             profiles.append((1.0, 0.25))
         for window, hop in profiles:
             n = round(window * recording.metadata['sample_rate_hz'])
             step = round(hop * recording.metadata['sample_rate_hz'])
             if len(data) < n:
                 continue
-            if 'reassigned' in variant:
-                f, t, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+            # Chunks overlap by half: carry over the frames that are already measured.
+            overlap = round(60.0 * recording.metadata['sample_rate_hz']) // step
+            f, *images = carried.get(window, (None,))
+            earlier = [image[:, overlap:] for image in images]
+            fresh = data[earlier[0].shape[1] * step:] if earlier else data
+            if len(fresh) >= n:
+                f, *images = levels(fresh, n, step, window)
+                if len(f) < 2:
+                    continue
+                if earlier:
+                    images = [np.hstack(pair) for pair in zip(earlier, images)]
             else:
-                f, t, p = signal.spectrogram(data, fs=recording.metadata['sample_rate_hz'], nperseg=n, noverlap=n - step, window='hann', scaling='density')
-            keep = (f >= 10) & (f <= min(8200.0, source_limit))
-            if np.count_nonzero(keep) < 2:
-                continue
-            f = f[keep]
-            db = 10 * np.log10(np.maximum(p[keep], 1e-30))
-            t = t + start
-            local = db - local_median(db)
+                images = earlier
+            carried[window] = f, *images
+            db, local, high_local = images
+            t = np.arange(n / 2, len(data) - n / 2 + 1, step) / float(recording.metadata['sample_rate_hz']) + start
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
                 high = min(high, source_limit)
                 if high <= low:
                     continue
-                dense = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel'))
-                high_window = 0.5 if 'broad' in variant else 1.0
+                high_window = 0.5 if broad else 1.0
                 if dense and (band == 1 and window != high_window or (band == 0 and window == 1.0)):
                     continue
                 bins_per_octave = 576 if dense and band == 1 else 144
                 band_local = local
-                if 'broad' in variant and band == 1:
-                    band_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest')
-                centres, image = log_image(f, band_local, low, high, bins_per_octave=bins_per_octave)
+                if broad and band == 1:
+                    band_local = high_local
+                centres, image = log_image(f[:len(band_local)], band_local, low, high, bins_per_octave=bins_per_octave)
                 accepted = 0
                 rejected = {}
                 last_score = None
+                image = np.asfortranarray(image)  # One frame after another, as the path search reads it.
+                sequences = _CurvedSequences(image.T, hop, bins_per_octave) if variant.startswith('ridge_dp_accel') else None
                 for iteration in range(32):
-                    solver = best_sequence_curved if variant.startswith('ridge_dp_accel') else best_sequence
-                    score, path = solver(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
+                    score, path = sequences.best() if sequences else best_sequence(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
                     last_score = score
                     if score < 25.0:
                         break
@@ -276,6 +313,8 @@ def dp_front(recording, variant):
                     z = image[rows, cols].copy()
                     for off in range(-2, 3):
                         image[np.clip(rows + off, 0, len(centres) - 1), cols] = -4.0
+                    if sequences:
+                        sequences.changed(cols, rows - 2, rows + 2)
                     strong = np.flatnonzero(z > 1.0)
                     if len(strong) < 6:
                         rejected['few_observations'] = rejected.get('few_observations', 0) + 1
@@ -338,6 +377,7 @@ def dp_front(recording, variant):
                         eid = f'dp-{chunk}-{window}-{band}-{iteration}-{len(events)}'
                         events.append(dict(event_id=eid, start_s=max(0.0, float(tt[0] - window / 2)), end_s=min(recording.metadata['duration_s'], float(tt[-1] + window / 2)), band_hz=[float(max(0.01, ff.min() - 2 / window)), float(ff.max() + 2 / window)], ridge=[dict(time_s=float(x), frequency_hz=float(y), weight=float(z)) for x, y, z in a], quality=dict(sequence_score=score, mean_foreground=float(np.mean(ww)), median_local_snr_db=float(np.median(snrs)), moving_vs_flat_db=float(np.mean(flat)), frequency_resolution_hz=1 / window, window_s=window, hop_s=hop, fractional_excursion=excursion, variation_ratio=variation, moving_fraction=moving, support_fraction=support)))
                         accepted += 1
+                sequences = None  # Free the states before the next band needs its own.
                 diagnostics.append(dict(chunk_start_s=start, window_s=window, band_hz=[low, high], accepted_tracks=accepted, rejections=rejected, last_sequence_score=last_score, iteration_limit=32, budget_reached=iteration == 31 and last_score >= 25.0))
     return (events, diagnostics)
 
@@ -529,6 +569,130 @@ def best_sequence_curved(image, hop, bins_per_octave=144, bias=1.5):
         v += change
         t -= 1
     return (float(score), np.asarray(path[::-1], dtype=int))
+
+@njit(cache=True, fastmath={'nnan', 'nsz'})
+def _update_curved_states(image, maximum_velocity, bias, state, peak, changed_from, changed_to):
+    """Bring every ``_curved_forward`` state up to date after image cells changed.
+
+    Frame ``t`` changed in rows ``changed_from[t]:changed_to[t]``. A state depends
+    on the image cell and three states of the frame before, so only rows in reach
+    of a change are recomputed, with the same double precision subtractions. The
+    two flags allow vector maxima; they never reorder or fuse the arithmetic.
+    """
+    nt, nf = image.shape
+    nv = 2 * maximum_velocity + 1
+    before_start = np.zeros((nv, nf), np.float32)
+    fresh = np.empty(nf, np.float32)
+    first_changed, last_changed = nf, 0
+    for t in range(nt):
+        low, high = changed_from[t], changed_to[t]
+        if first_changed < last_changed:
+            low = min(low, max(0, first_changed - maximum_velocity))
+            high = max(high, min(nf, last_changed + maximum_velocity))
+        first_changed, last_changed = nf, 0
+        if low >= high:
+            continue
+        previous = state[t - 1] if t else before_start
+        for v in range(nv):
+            velocity = v - maximum_velocity
+            first = max(low, velocity)
+            last = min(high, nf + velocity)
+            count = last - first
+            if count <= 0:
+                continue
+            penalty = 0.03 * abs(velocity)
+            kept = previous[v, first - velocity:last - velocity]
+            slower = previous[v - 1 if v else 1, first - velocity:last - velocity]
+            faster = previous[v + 1 if v + 1 < nv else nv - 2, first - velocity:last - velocity]
+            cells = image[t, first:last]
+            stored = state[t, v, first:last]
+            for i in range(count):
+                turned = max(slower[i], faster[i]) - 0.8 - penalty
+                straight = kept[i] - 0.0 - penalty
+                fresh[i] = cells[i] - bias + max(max(turned, straight), 0.0)
+            start, stop = 0, count
+            while start < stop and fresh[start] == stored[start]:
+                start += 1
+            if start == stop:
+                continue
+            while fresh[stop - 1] == stored[stop - 1]:
+                stop -= 1
+            for i in range(start, stop):
+                stored[i] = fresh[i]
+            first_changed = min(first_changed, first + start)
+            last_changed = max(last_changed, first + stop)
+        if first_changed < last_changed:
+            top = np.float32(-np.inf)
+            for v in range(nv):
+                for value in state[t, v]:
+                    top = max(top, value)
+            peak[t] = top
+
+
+@njit(cache=True)
+def _trace_curved_states(state, maximum_velocity, peak):
+    """Follow the best path back, reading each transition from the stored states."""
+    nt, nv, nf = state.shape
+    t = 0
+    for candidate in range(1, nt):
+        if peak[candidate] > peak[t]:
+            t = candidate
+    score = peak[t]
+    j, v = 0, 0
+    while state[t, v, j] != score:
+        v += 1
+        if v == nv:
+            j, v = j + 1, 0
+    path = np.empty((t + 1, 2), np.int64)
+    length = 0
+    while True:
+        path[length] = t, j
+        length += 1
+        velocity = v - maximum_velocity
+        k = j - velocity
+        if t == 0 or k < 0 or k >= nf:
+            break
+        penalty = 0.03 * abs(velocity)
+        best, choice = 0.0, 127
+        for change in (-1, 0, 1):
+            if 0 <= v + change < nv:
+                value = state[t - 1, v + change, k] - 0.8 * abs(change) - penalty
+                if value > best:
+                    best, choice = value, change
+        if choice == 127:
+            break
+        t, j, v = t - 1, k, v + choice
+    return score, path[:length][::-1].copy()
+
+
+class _CurvedSequences:
+    """``best_sequence_curved`` for one image whose best path is erased and searched again.
+
+    The states of the previous search are kept (about 60 MB for a 120 s chunk), so
+    each further search recomputes only what the erased cells could influence.
+    ``frames`` is read again on every search; report its changes with ``changed``.
+    """
+
+    def __init__(self, frames, hop, bins_per_octave=144, bias=1.5):
+        rate = 0.05 if bins_per_octave > 144 else 0.3
+        self.frames, self.bias = frames, bias
+        self.velocity = max(2, int(np.ceil(rate * hop * bins_per_octave / np.log(2.0))))
+        nt, self.nf = frames.shape
+        self._state = np.full((nt, 2 * self.velocity + 1, self.nf), -np.inf, np.float32)
+        self._peak = np.full(nt, -np.inf, np.float32)
+        self._from, self._to = np.zeros(nt, np.int64), np.full(nt, self.nf, np.int64)
+
+    def best(self):
+        _update_curved_states(self.frames, self.velocity, self.bias, self._state, self._peak, self._from, self._to)
+        self._from[:], self._to[:] = self.nf, 0
+        score, path = _trace_curved_states(self._state, self.velocity, self._peak)
+        return float(score), path
+
+    def changed(self, frames, first_rows, last_rows):
+        """Record that ``first_rows..last_rows`` (inclusive) changed in each listed frame."""
+        self._from[frames] = np.maximum(first_rows, 0)
+        self._to[frames] = np.minimum(last_rows + 1, self.nf)
+
 
 class _VerificationSpectra:
     """The same independent windows, read on demand with four bounded blocks."""
@@ -871,28 +1035,29 @@ def joint_pass_evidence(events):
     start = min((a[0, 0] for a in paths))
     end = max((a[-1, 0] for a in paths))
     span = end - start
-    arrays = [((a[:, 0] - start) / span, a[:, 1]) for a in paths]
+    arrays = []
+    for a, e in zip(paths, events):
+        resolution = e['quality'].get('frequency_resolution_hz', 2.0)
+        arrays.append(((a[:, 0] - start) / span, a[:, 1], resolution, max(resolution, 0.005 * np.median(a[:, 1]))))
 
-    def residual(p, details=False):
-        values = []
-        stats = []
-        for (t, f), e in zip(arrays, events):
-            z = t - p[0]
-            shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
-            scale = np.dot(shape, f) / np.dot(shape, shape)
-            delta = scale * shape - f
-            resolution = e['quality'].get('frequency_resolution_hz', 2.0)
-            sigma = max(resolution, 0.005 * np.median(f))
-            values.extend((delta / sigma).tolist())
-            stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
-        return stats if details else np.asarray(values)
+    def fitted(p, t, f):
+        z = t - p[0]
+        shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
+        scale = np.dot(shape, f) / np.dot(shape, shape)
+        return scale, scale * shape - f
+
+    def residual(p):
+        return np.concatenate([fitted(p, t, f)[1] / sigma for t, f, _, sigma in arrays])
     best = None
     for center in [0.2, 0.5, 0.8]:
         fit = optimize.least_squares(residual, [center, 0.25, 0.2], bounds=([-0.5, 0.02, 0.01], [1.5, 3.0, 0.8]), loss='soft_l1', max_nfev=100)
         score = float(np.mean(np.minimum(residual(fit.x) ** 2, 25.0)))
         if best is None or score < best[0]:
             best = (score, fit.x)
-    stats = residual(best[1], True)
+    stats = []
+    for (t, f, resolution, _), e in zip(arrays, events):
+        scale, delta = fitted(best[1], t, f)
+        stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
     valid = all((s['residual_q90_hz'] <= max(2.0, 2 * s['resolution_hz'], 0.01 * s['scale_hz']) and s['residual_q90_hz'] <= max(2.0, s['resolution_hz'], 0.15 * s['excursion_hz']) for s in stats))
     return dict(compatible=bool(valid), center_s=float(start + best[1][0] * span), width_s=float(best[1][1] * span), fractional_shift=float(best[1][2]), track_residuals=stats)
 
