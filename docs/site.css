@@ -64,7 +64,7 @@ nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--s
 .text-link span, .action span { font-family: system-ui, sans-serif; text-decoration: none; }
 .text-link { text-decoration: underline; }
 .hero { display: grid; grid-template-columns: .83fr 1.17fr; align-items: center; gap: clamp(32px, 5vw, 86px); padding-block: clamp(64px, 6.3vw, 108px); }
-.hero-copy p, .method-preview > div > p, .setup-band p { margin-top: 22px; }
+.hero-copy p, .method-preview > div > p, .method-preview .split > div > p, .setup-band p { margin-top: 22px; }
 .hero-copy p { max-width: 42ch; color: var(--muted); font-size: clamp(1rem, 1.25vw, 1.19rem); }
 .mono, .clock, .time-ticks, .frequency-ticks { font: 12px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
 .recording { --rim: #383d43; color: #f8f4eb; background: #191d23; border-radius: 9px; min-width: 0; padding: 0 clamp(16px, 2vw, 29px); }
@@ -124,7 +124,8 @@ nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--s
 .method-preview { padding-block: clamp(64px, 7vw, 118px); }
 .method-preview .text-link { margin-top: 12px; }
 .method-preview + .method-preview { border-top: 1px solid var(--rule); }
-.method-preview > div > p { max-width: 40ch; }
+.method-preview > div > p, .method-preview .split > div > p { max-width: 40ch; }
+.method-preview > .evidence-figure { margin-top: clamp(34px, 4vw, 60px); }
 .setup-band { background: #232a26; color: var(--paper); padding-block: clamp(50px, 6.5vw, 100px); }
 .setup-band h2 em { color: #ffc398; }
 .setup-band p { color: #d1d5ca; }

@@ -9,7 +9,7 @@
     <title>DOPPLERGEIST — Aircraft Doppler Audio Geolocation</title>
     <meta
       name="description"
-      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how the sound was matched to flight tracks."
     />
     <meta name="robots" content="index,follow,max-image-preview:large" />
     <link rel="canonical" href="https://itsdavis.com/DOPPLERGEIST/" />
@@ -23,7 +23,7 @@
     <meta property="og:title" content="DOPPLERGEIST — Aircraft Doppler Audio Geolocation" />
     <meta
       property="og:description"
-      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how the sound was matched to flight tracks."
     />
   <meta property="og:image" content="https://itsdavis.com/DOPPLERGEIST/site-media/dopplergeist-preview-v1.jpg">
   <meta property="og:image:type" content="image/jpeg">
@@ -37,7 +37,7 @@
     <meta name="twitter:title" content="DOPPLERGEIST — Aircraft Doppler Audio Geolocation" />
     <meta
       name="twitter:description"
-      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks."
+      content="In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how the sound was matched to flight tracks."
     />
     <script type="application/ld+json">
 {
@@ -54,7 +54,7 @@
       "@id": "https://itsdavis.com/DOPPLERGEIST/#page",
       "url": "https://itsdavis.com/DOPPLERGEIST/",
       "name": "DOPPLERGEIST — Aircraft Doppler Audio Geolocation",
-      "description": "In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how DOPPLERGEIST matches sound to flight tracks.",
+      "description": "In a guided search, two passing planes placed an hour of audio on a pier in Oyster Bay, 44 m from the listed camera. See how the sound was matched to flight tracks.",
       "isPartOf": {
         "@id": "https://itsdavis.com/DOPPLERGEIST/#website"
       },
@@ -134,6 +134,10 @@
             A passing plane leaves a pitch curve in a recording. DOPPLERGEIST compares that curve with historical flight
             tracks to work out where the microphone could have been.
           </p>
+          <p>
+            Two planes in an hour of audio led a guided search to the end of a pier, 44 m from the listed position of an
+            osprey-nest camera.
+          </p>
           <div class="actions">
             <a class="action" href="examples.html">Explore the field notes <span aria-hidden="true">→</span></a
             ><a href="#run">Run locally</a>
@@ -142,7 +146,7 @@
         <figure class="recording two-passes" aria-labelledby="oyster-title">
           <div class="record-head">
             <span id="oyster-title"><i aria-hidden="true"></i>Oyster Bay, New York</span
-            ><span class="mono">SEP 8, 2026 / FROM 20:17:29 UTC</span>
+            ><span class="mono">SEP 8, 2026</span>
           </div>
           <div class="spectral-readout">
             <div class="plot-key">
@@ -210,20 +214,25 @@
           </div>
           <div class="case-spread">
             <figure class="evidence-figure">
-              <div class="figure-heading"><span>Where the two passes agree</span><span aria-hidden="true">↗</span></div>
+              <div class="figure-heading" id="oyster-map"><span>Where the two passes agree</span><span aria-hidden="true">↗</span></div>
               <a
                 aria-label="View full-size image: Map of Oyster Bay with both flight paths and the best point beside the listed camera position"
                 class="figure-link"
                 href="site-media/oyster-bay-map.webp"
-                ><img
+                ><picture
+                  ><source
+                    media="(max-width: 900px)"
+                    srcset="site-media/oyster-bay-map-small.webp"
+                    width="960"
+                    height="841" /><img
                   alt="Aerial map of Oyster Bay with the flight paths of a King Air 350 and a Pilatus PC-12. A star marks the best point at the end of a pier. An inset shows the listed camera position 44 meters away."
                   height="1266"
                   loading="lazy"
-                  sizes="(max-width: 700px) calc(100vw - 40px), (max-width: 900px) 62vw, min(1010px, 66vw)"
+                  sizes="min(1010px, 66vw)"
                   src="site-media/oyster-bay-map.webp"
                   srcset="site-media/oyster-bay-map-960.webp 960w, site-media/oyster-bay-map.webp 1820w"
                   width="1820"
-              /></a>
+                /></picture></a>
               <figcaption>
                 Star: best point. Circle: listed camera position. Dashed box: search area. Flight tracks from ADSB.lol,
                 imagery from USGS / USDA NAIP.
@@ -245,7 +254,8 @@
           </div>
         </div>
       </section>
-      <section id="livermore" class="wrap method-preview split">
+      <section id="livermore" class="wrap method-preview">
+        <div class="split">
         <div>
           <h2>One recording.<br /><em>466 aircraft.</em></h2>
           <p>
@@ -325,6 +335,30 @@
             Recorded by <a href="https://doi.org/10.5281/zenodo.23424278">Praveen Pathak</a> ·
             <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.
             <a href="site-media/livermore-r04-source.txt">Audio and figure credits</a>.
+          </figcaption>
+        </figure>
+        </div>
+        <figure class="evidence-figure">
+          <div class="figure-heading" id="livermore-map"><span>Automatic MP3 search</span><span aria-hidden="true">↗</span></div>
+          <a
+            aria-label="View full-size image: Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map"
+            class="figure-link"
+            href="site-media/livermore-automatic-mp3.png"
+            ><img
+              alt="Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map"
+              loading="lazy"
+              height="1278"
+              sizes="(max-width: 700px) calc(100vw - 62px), (max-width: 900px) calc(100vw - 98px), min(1166px, calc(100vw - 146px))"
+              src="site-media/livermore-automatic-mp3.webp"
+              srcset="
+                site-media/livermore-automatic-mp3-960.webp  960w,
+                site-media/livermore-automatic-mp3.webp     2610w
+              "
+              width="2610"
+          /></a>
+          <figcaption>
+            Recorded audio and the 105 ranked places. The search used a city-sized area and a clock window of about ten
+            seconds. The run remained inconclusive.
           </figcaption>
         </figure>
       </section>

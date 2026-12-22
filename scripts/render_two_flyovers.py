@@ -25,6 +25,7 @@ ZOOM = (-73.5277, 40.8748, -73.5221, 40.8790)
 REFERENCE = (40.8766, -73.5247)
 LABELS = [(-73.531, 40.8560), (-73.585, 40.8795)]  # Plane names on the map: longitude, latitude.
 NAVY, INK, MUTED = '#0b1422', '#eef3fa', '#a9b6c8'
+SMALL_LABELS = [(-73.565, 40.8475), (-73.594, 40.8795)]
 PLANES = [('Pilatus PC-12', '#d9780f'), ('King Air 350', '#d55fa3')]
 HEAT = LinearSegmentedColormap.from_list('heat', [NAVY, '#1c3f6e', '#5f9fd8', '#f2f8ff'])
 SITE_HEAT = LinearSegmentedColormap.from_list('site', ['#11151e', '#5b3d53', '#d0683f', '#ffb873', '#fff0c8'])
@@ -48,12 +49,12 @@ def scale_bar(ax, box, metres, label):
     ax.text(lon, lat + .015 * (box[3] - box[1]), label, color='white', fontsize=11, va='bottom')
 
 
-def draw_map(ax, args, report, passes, colors, inset, box=WIDE):
+def draw_map(ax, args, report, passes, colors, inset, box=WIDE, labels=LABELS):
     best, config = report['best'], report['config']
     distance = Geod(ellps='WGS84').inv(best['lon'], best['lat'], REFERENCE[1], REFERENCE[0])[2]
     aerial(ax, args.wide_imagery, WIDE)
     ax.set(xlim=(box[0], box[2]), ylim=(box[1], box[3]))
-    for (name, _), color, label, (_, track, _, heard) in zip(PLANES, colors, LABELS, passes):
+    for (name, _), color, label, (_, track, _, heard) in zip(PLANES, colors, labels, passes):
         ax.plot(track.lon, track.lat, color=color, lw=1.6, alpha=.9)
         ax.plot(track.lon[heard], track.lat[heard], color=NAVY, lw=7.5, solid_capstyle='round')
         ax.plot(track.lon[heard], track.lat[heard], color=color, lw=5, solid_capstyle='round')
@@ -89,13 +90,18 @@ def write_site(args, report, passes):
         y = np.interp(t, spec['time'], model)
         points = ' '.join(f'{1000 * (a - t[0]) / (t[-1] - t[0]):.1f},{300 * (high - b) / (high - low):.1f}' for a, b in zip(t, y))
         print(f'pass {i + 1}: {t[0]:.0f}-{t[-1]:.0f} s, {low:.0f}-{high:.0f} Hz\n{points}')
-    box = (WIDE[0], 40.825, WIDE[2], 40.925)
-    fig = plt.figure(figsize=(13, 13 * (box[3] - box[1]) / (box[2] - box[0]) / np.cos(np.deg2rad(40.875))))
-    ax = fig.add_axes([0, 0, 1, 1])
-    draw_map(ax, args, report, passes, ['#ffad77'] * 2, [.705, .02, .28, .405], box)
-    ax.spines[:].set_visible(False)
-    for name, dpi in (('oyster-bay-map.webp', 140), ('oyster-bay-map-960.webp', 960 / 13)):
-        fig.savefig(args.site / name, dpi=dpi)
+    # Phones and tablets get a smaller drawing with relatively larger labels.
+    for name, width, box, inset, labels in (
+            ('oyster-bay-map', 13, (WIDE[0], 40.825, WIDE[2], 40.925), [.705, .02, .28, .405], LABELS),
+            ('oyster-bay-map-small', 4.8, WIDE, [.555, .02, .43, .475], SMALL_LABELS)):
+        shape = (box[3] - box[1]) / (box[2] - box[0]) / np.cos(np.deg2rad((box[1] + box[3]) / 2))
+        fig = plt.figure(figsize=(width, width * shape))
+        ax = fig.add_axes([0, 0, 1, 1])
+        draw_map(ax, args, report, passes, ['#ffad77'] * 2, inset, box, labels)
+        ax.spines[:].set_visible(False)
+        for suffix, dpi in {13: (('', 140), ('-960', 960 / 13)), 4.8: (('', 200),)}[width]:
+            fig.savefig(args.site / f'{name}{suffix}.webp', dpi=dpi)
+        plt.close(fig)
 
 
 def main():

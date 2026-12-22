@@ -4,9 +4,11 @@
 
 A passing plane leaves a pitch curve in a recording. DOPPLERGEIST compares that curve with historical flight tracks to work out where the microphone could have been.
 
+Two planes in an hour of audio led a guided search to the end of a pier, 44 m from the listed position of an osprey-nest camera.
+
 [Explore the field notes →](https://itsdavis.com/DOPPLERGEIST/examples.html)[Run locally](https://itsdavis.com/DOPPLERGEIST/#run)
 
-Oyster Bay, New YorkSEP 8, 2026 / FROM 20:17:29 UTC
+Oyster Bay, New YorkSEP 8, 2026
 
 Pilatus PC-12 Show predicted pitch
 
@@ -67,6 +69,12 @@ Frequency (Hz) Show measured ridge
 Playback is unavailable. [Open the MP3](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-r04.mp3).
 
 Recorded by [Praveen Pathak](https://doi.org/10.5281/zenodo.23424278) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Audio and figure credits](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-r04-source.txt).
+
+Automatic MP3 search↗
+
+[![Automatic real MP3 analysis with the observed Doppler curve and ranked locations on a Livermore satellite map](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-automatic-mp3.webp)](https://itsdavis.com/DOPPLERGEIST/site-media/livermore-automatic-mp3.png)
+
+Recorded audio and the 105 ranked places. The search used a city-sized area and a clock window of about ten seconds. The run remained inconclusive.
 
 ## What makes the *pitch fall?*
 
