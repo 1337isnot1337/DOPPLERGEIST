@@ -120,6 +120,8 @@ def main():
     analyze.add_argument("--jobs",default="jobs",help="Persistent job directory")
     analyze.add_argument("--config",help="Operator provider/cache/search configuration JSON")
     analyze.add_argument("--online",action="store_true",help="Download public data to the local cache; this can require tens of gigabytes and hours")
+    analyze.add_argument("--plot-event-details",action="store_true",
+                         help="Also save a spectrogram image for every measured curve; the browser draws them on demand")
     analyze.add_argument("--max-runtime",type=positive_runtime,default=3600,help="Wall-time limit in seconds")
     analyze.add_argument("--max-upload-mb",type=positive_int,default=100,help="Maximum recording size in MiB (default: 100)")
     serve=sub.add_parser("serve",help="Launch the local MP3 upload interface and job API")
@@ -185,6 +187,8 @@ def main():
         except (OSError, ValueError, OverflowError) as exc:
             parser.error(f"Could not start local service: {exc}")
     elif args.command=="analyze":
+        if args.plot_event_details:
+            config["plot_event_details"]=True
         from .jobs import JobManager
         from .contracts import validate_request
         from .geography import profile_for_search

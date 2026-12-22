@@ -1,10 +1,10 @@
-"""Render per-event listening excerpts for an existing analysis job on demand.
+"""Render per-event images and listening excerpts for an existing job on demand.
 
 Whole-recording discovery can preserve the compact media index and the high-rate
-auxiliary recording without writing every per-event WAV. This module creates one
-event's raw and band-limited excerpts when a client requests them, then updates
-the existing media index atomically. It does not read or change detection,
-search or scoring state.
+auxiliary recording without writing every per-event image and WAV. This module
+creates one event's spectrogram, or its raw and band-limited excerpts, when a
+client requests them, then updates the existing media index atomically. It does
+not read or change detection, search or scoring state.
 """
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ import tempfile
 import threading
 from types import SimpleNamespace
 
-from .discovery import _write_event_audio
+import numpy as np
+
+from .discovery import DiscoverySettings, _plot_event, _write_event_audio
 
 _LOCK = threading.RLock()
 _RAW_SUFFIX = "-audio.wav"
@@ -250,4 +252,40 @@ def generate_event_audio(job_dir, event_id, *, overwrite=False, samples_dir=None
         return audio
 
 
-__all__ = ["generate_event_audio"]
+def generate_event_image(job_dir, event_id, *, samples_dir=None):
+    """Return the path of one event's spectrogram, drawing it on first use.
+
+    The image is the one discovery writes with ``plot_event_details``. The
+    arguments follow ``generate_event_audio``.
+    """
+    event_id = _safe_event_id(event_id)
+    job_dir = Path(job_dir)
+    if not job_dir.is_dir():
+        raise ValueError(f"Job directory is missing: {job_dir}")
+    discovery = job_dir / "discovery"
+    image = discovery / f"{event_id}.png"
+    media_path = discovery / "event-media.json"
+    with _LOCK:
+        if image.is_file():
+            return image
+        event = _validated_event(job_dir, event_id)
+        points = np.array([[point["time_s"], point["frequency_hz"]] for point in event.get("ridge", [])])
+        if not len(points):
+            raise ValueError(f"Event {event_id} has no measured ridge")
+        media = _read_media(media_path)
+        recording = _load_high_rate((Path(samples_dir) if samples_dir is not None else job_dir) / "discovery")
+        discovery.mkdir(parents=True, exist_ok=True)
+        temporary = discovery / f".{event_id}.png.tmp"
+        try:
+            plot = _plot_event(recording, [points], event, DiscoverySettings(), temporary)
+            os.replace(temporary, image)
+        finally:
+            temporary.unlink(missing_ok=True)
+        entry = media["events"].setdefault(event_id, {})
+        if isinstance(entry, dict):
+            entry.update(image=image.name, plot=plot)
+            _write_media_atomic(media_path, media)
+        return image
+
+
+__all__ = ["generate_event_audio", "generate_event_image"]

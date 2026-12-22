@@ -2792,15 +2792,21 @@ function eventCard(value, event) {
   const reviewedMatch = /^review-group-(\d+)$/.exec(id);
   const imagePath = reviewedMatch ? `reviewed-events/group-${reviewedMatch[1]}.png`
     : (media?.image ? `discovery/${media.image}` : `discovery/${id}.png`);
-  if (hasArtifact(value.job_id, imagePath)) {
+  const savedImage = hasArtifact(value.job_id, imagePath);
+  if (savedImage || !reviewedMatch) {
     const figure = node('figure', undefined, 'event-figure');
     const link = node('a');
-    link.href = mediaUrl(imagePath);
+    // The service draws a missing image from the preserved recording on first view.
+    link.href = savedImage ? mediaUrl(imagePath)
+      : `/api/jobs/${value.job_id}/events/${encodeURIComponent(id)}/image`;
     link.target = '_blank'; link.rel = 'noopener noreferrer';
     const image = node('img');
     image.src = link.href;
     image.alt = `Spectrogram crop with the measured ridge for ${id}`;
     image.loading = 'lazy';
+    image.addEventListener('error', () => {
+      figure.replaceChildren(node('p', 'The spectrogram crop could not be drawn. The measured ridge above is complete.', 'help'));
+    });
     link.append(image);
     link.addEventListener('click', click => {
       if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey) return;
