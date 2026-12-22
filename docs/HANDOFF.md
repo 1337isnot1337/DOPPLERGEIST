@@ -169,8 +169,8 @@ Install as in the README and restore release assets using [ARTIFACTS.md](ARTIFAC
 The real regional replay requires source, ADS-B-derived and terrain bundles:
 
 ```bash
-.venv/bin/dopplergeist run data/source/reproduce-local.json --output results/replay-reference
-.venv/bin/dopplergeist run data/source/reproduce-faint-alltypes-local.json --output results/replay-faint
+.venv/bin/dopplergeist run data/source/reproduce-local.json --types data/source/icao_aircraft_types.js --output results/replay-reference
+.venv/bin/dopplergeist run data/source/reproduce-faint-alltypes-local.json --types data/source/icao_aircraft_types.js --output results/replay-faint
 .venv/bin/python scripts/benchmark_real_features.py
 ```
 
