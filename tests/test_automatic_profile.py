@@ -32,7 +32,8 @@ def run_profile(tmp_path, monkeypatch):
               "alternative_modes_exhaustively_assessed": True, "ranked": raw}
     state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z",
                                             "end_utc": "2026-09-21T14:13:20Z", "source": "user"}},
-             "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+             "coverage": {"search_complete": True, "data_status": "available", "limitations": [],
+                          "requested_area": {"coverage": "conus"}}}
     tracks = [SimpleNamespace(id=identity, time=[0., 1.], altitude_basis=["ellipsoidal"])
               for identity in ("a", "b", "c", "d")]
     index = SimpleNamespace(query=lambda bounds, time_range: tracks)
@@ -64,7 +65,7 @@ def run_profile(tmp_path, monkeypatch):
             return dict(status=status, reason_code=reason_code, message=message, **fields)
 
         final = automatic._decide(search, events, events, [None] * 2, [index], None,
-                                  state, tmp_path, {"refine_finalists": 3}, finish, lambda: None)
+                                  state, tmp_path, {"refine_finalists": 3}, finish, lambda *_: None)
         receipt = read_json(tmp_path / "refined-candidates.json")
         assert search == before
         # Replacing validation evidence must not remove another retained mode.
