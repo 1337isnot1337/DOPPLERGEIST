@@ -60,7 +60,7 @@ after the image name in the `docker run` command above:
 serve --host 0.0.0.0 --port 8765 --jobs /data/jobs --online --max-runtime 14400
 ```
 
-Downloads can require hours and tens of gigabytes. The default upload limit is
+Each day of flights takes about 5 GB, and its first search can take an hour. The default upload limit is
 100 MiB; add `--max-upload-mb 250`, for example, when a larger recording is needed.
 The [local workflow](PRODUCT.md) explains timing evidence and search limits.
 

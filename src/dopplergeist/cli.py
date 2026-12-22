@@ -17,13 +17,15 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .contracts import MAX_RUNTIME_S
+from .geography import COUNTRIES_URL
+
 
 OPERATOR_SETTINGS = {
     "cache_root", "discovery", "filters", "flight_index_scope", "flight_indexes", "max_acquisition_days", "max_distance_m", "offline",
     "plot_event_details", "refine_finalists", "refine_radius_m", "resume_legacy_first_batch", "search_budget",
     "search_workers", "sound_speed_mps", "spectral_comparison", "terrain"}
 
-COUNTRIES_URL = "https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/COUNTRIES.md"
 
 
 def operator_config(path, online, saved=None):
@@ -141,8 +143,8 @@ def add_search_arguments(command):
                          help="Limit the selected country profile to a WGS84 rectangle in decimal degrees")
     command.add_argument("--jobs",default="jobs",help="Persistent job directory")
     command.add_argument("--config",help="Operator provider/cache/search configuration JSON")
-    command.add_argument("--online",action="store_true",help="Download public data to the local cache; this can require tens of gigabytes and hours")
-    command.add_argument("--max-runtime",type=positive_runtime,default=3600,help="Wall-time limit in seconds")
+    command.add_argument("--online",action="store_true",help="Download public flight and terrain data. Each day of flights takes about 5 GB of disk space, and its first search can take an hour")
+    command.add_argument("--max-runtime",type=positive_runtime,default=MAX_RUNTIME_S,help=f"Time limit in seconds (default: {MAX_RUNTIME_S}). A stopped job can be continued with: dopplergeist resume JOB_ID")
 
 
 def requested_time_window(args, parser, saved=None):
@@ -410,11 +412,12 @@ def run_command():
     serve=sub.add_parser("serve",help="Launch the local MP3 upload interface and job API")
     serve.add_argument("--jobs",default="jobs")
     serve.add_argument("--config",help="Operator provider/cache/search configuration JSON")
-    serve.add_argument("--online",action="store_true",help="Download public data to the local cache; this can require tens of gigabytes and hours")
+    serve.add_argument("--online",action="store_true",help="Download public flight and terrain data. Each day of flights takes about 5 GB of disk space, and its first search can take an hour")
     serve.add_argument("--host",choices=("127.0.0.1", "localhost", "0.0.0.0"),default="127.0.0.1",
                        help="Bind address; use 0.0.0.0 inside a container with a loopback-published port")
     serve.add_argument("--port",type=listen_port,default=8765)
-    serve.add_argument("--max-runtime",type=positive_runtime,default=3600)
+    serve.add_argument("--max-runtime",type=positive_runtime,default=MAX_RUNTIME_S,
+                       help=f"Time limit of each job in seconds (default: {MAX_RUNTIME_S})")
     serve.add_argument("--max-upload-mb",type=positive_int,default=100)
     job=sub.add_parser("job",help="Read a persisted job result without rerunning it")
     job.add_argument("job_id",type=job_identifier)
@@ -437,7 +440,8 @@ def run_command():
     resume.add_argument("job_id",type=job_identifier)
     resume.add_argument("--jobs",default="jobs")
     resume.add_argument("--server-url",help="Base URL of the service managing this job")
-    resume.add_argument("--max-runtime",type=positive_runtime,default=3600)
+    resume.add_argument("--max-runtime",type=positive_runtime,default=MAX_RUNTIME_S,
+                        help=f"Time limit in seconds (default: {MAX_RUNTIME_S})")
     add_json_argument(resume)
     args=parser.parse_args()
     if "job_id" in args:
