@@ -99,18 +99,23 @@ truth or complete aircraft coverage.
 The second receiver is chosen by a rule: the first in a sample of the archived
 ranking where two aircraft with unsupported motion are recovered and another stays
 unresolved. The motion estimate of December 2026 and the restriction to confirmed
-non-jets leave 11 such flights on the recorded day. The proof admits one and two
+non-jets leave 16 such flights on the recorded day. The proof admits one and two
 track/receiver pairs at the two receivers; one and two remain unsupported. The
 resulting one and three CPA rows exactly match the unchanged sparse proposer with
 only the whole-track validator bypassed for this diagnostic comparison. That
 bypass supplies no physical support; the spatial inequalities supply the narrower
 CPA support. In the measured-ridge search at the second receiver the proof adds
 three CPA rows from two previously excluded tracks. The 100 ranked candidates,
-their scores and the 182 retained modes stay the same, and so does the assessment
+their scores and the 375 retained modes stay the same, and so does the assessment
 of every association without a recovered track. Associations with a recovered track
-add their own unknown clock trials (26,646 instead of 25,510). The first- and
-final-interval checks use 33 and 85 recorded passages. Acoustic arrivals from
+add their own unknown clock trials (124,480 instead of 123,226). The first- and
+final-interval checks use 83 and 168 recorded passages. Acoustic arrivals from
 invalid native intervals remain unknown, including the arrival-envelope endpoints.
+
+The archived receivers reach only these two recovered flights. A further check
+therefore places receivers at ellipsoid height zero below points of every flight with
+unsupported motion. The proof recovers four of the 16 flights at 20 of these
+receivers, again with exactly the proposals of the unchanged proposer.
 
 A separate component check calls `Track.acoustic` at all four recovered CPA receive
 times and obtains finite supported output. The two recovered tracks also reach the

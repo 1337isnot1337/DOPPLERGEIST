@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from dopplergeist.aircraft_types import load_classes
+from dopplergeist.data_access import _ecef_to_geographic
 from dopplergeist.geometry import AcousticSupportError, Track, ecef
 from dopplergeist.matching import prepare_events
 from dopplergeist.search import _PreparedCPATrack, _ordered_cpa_rows, cpa_table_dense
@@ -26,6 +27,16 @@ from test_real_cpa_edge import AIRCRAFT_TYPES, edge_passages, recorded_receivers
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def unsupported_flights(tracks):
+    found = []
+    for track in tracks:
+        try:
+            track.validate_motion_support(343.)
+        except AcousticSupportError:
+            found.append(track)
+    return found
+
+
 @pytest.fixture(scope="module")
 def real_intervals():
     root = Path(os.environ.get("DOPPLERGEIST_REAL_REFERENCE_ROOT", ROOT))
@@ -34,12 +45,7 @@ def real_intervals():
         pytest.skip("restore the real reference archive or set DOPPLERGEIST_REAL_REFERENCE_ROOT")
     workload = json.loads((ROOT / "tests/data/real-search-workloads.json").read_text())
     tracks, _ = load_tracks(source, type_database=AIRCRAFT_TYPES)
-    unsupported = []
-    for track in tracks:
-        try:
-            track.validate_motion_support(343.)
-        except AcousticSupportError:
-            unsupported.append(track)
+    unsupported = unsupported_flights(tracks)
 
     def case(name, points):
         observers = ecef(points.lat.to_numpy(), points.lon.to_numpy(), points.elev_m.to_numpy())
@@ -117,6 +123,28 @@ def test_real_local_cpa_preserves_original_lattice_and_every_proposal(real_inter
             break
     assert clean_checked == 5
     print(json.dumps({"exact_sparse_cpa": summary, "clean_controls": clean_checked}))
+
+
+def test_real_receivers_below_every_unsupported_flight_keep_each_proposal(real_intervals):
+    _, tracks, cases = real_intervals
+    recovered = {}
+    for track in unsupported_flights(tracks):
+        lon, lat, _ = _ecef_to_geographic().transform(*track.xyz.T)
+        for index in range(0, len(track.time), max(1, len(track.time)//20)):
+            observers = ecef(lat[index:index+1], lon[index:index+1], np.zeros(1))
+            try:
+                prepared = _PreparedCPATrack(track, 343., 2., motion_observers=observers, max_distance=20000.)
+            except AcousticSupportError:
+                continue
+            assert prepared.motion_support["emission_intervals_s"]
+            with patch.object(Track, "validate_motion_support", lambda *args: None):
+                expected = rows(_PreparedCPATrack(track, 343., 2.), observers)
+            assert rows(prepared, observers) == expected
+            if expected:
+                recovered[track.id] = recovered.get(track.id, 0)+1
+    # These receivers must reach flights that the two archived receivers do not.
+    assert set(recovered) - {prepared.track.id for case in cases for prepared in case[3]}
+    print(json.dumps({"receivers_below_flights": recovered}))
 
 
 def test_real_dense_comparison_keeps_existing_sampling_limits_visible(real_intervals):
