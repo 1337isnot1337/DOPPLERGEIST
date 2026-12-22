@@ -95,7 +95,7 @@ def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTE
     shown["progress_stale"] = False
     shown.update(input_info(job_dir))
     if shown.get("candidates"):
-        shown["places"] = distinct_places(shown["candidates"], 12)
+        shown["places"] = distinct_places(shown["candidates"], 12, shown.get("events", ()))
         shown["aircraft"] = {flight: aircraft_label(flight) for item in shown["candidates"] for flight in item["flight_ids"]}
     if shown.get("status") in {"queued", "running"}:
         now = time.time()

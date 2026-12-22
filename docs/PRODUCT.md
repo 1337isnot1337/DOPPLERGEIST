@@ -172,6 +172,16 @@ aircraft that are more than 1 km apart. US aircraft are named by registration,
 worked out from the transponder address. In the browser an aircraft links to its
 track of that day on adsb.lol, which is contacted only when the link is opened.
 
+The form shows the time window in your local time zone under the UTC fields.
+Changing the time zone on your computer changes this preview only.
+
+The numbers on the map match the list of places. Colours compare each score
+with the highest score. For jobs that report support per matched group, the
+page also gives an average score per flyover. It counts curves from the same
+harmonic group once. A displayed average below 0.50 for the first place turns
+every point red. This warning affects only the display. It changes neither
+the ranking nor the decision.
+
 ## Curve evidence and local review
 
 Automatic jobs write one media record per discovered ridge in `discovery/`:

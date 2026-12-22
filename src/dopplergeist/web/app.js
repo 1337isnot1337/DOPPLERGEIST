@@ -117,24 +117,19 @@ function setCountryProfiles(values, defaultCountry = 'US') {
 }
 
 function renderCoverage(coverage, status) {
-  const container = $('coverage');
-  container.replaceChildren();
-  if (!coverage) {
-    const card = node('div', undefined, 'coverage-card');
-    card.append(node('p', 'Search and data coverage are not established.', 'coverage-line'));
-    container.append(card);
-    return;
+  const limitations = $('limitations'), container = $('coverage');
+  limitations.replaceChildren(); container.replaceChildren();
+  if (!coverage || !terminal.has(status)) return;
+  // Jobs saved before technical_details existed mix both kinds in limitations.
+  const plain = coverage.technical_details ? coverage.limitations || [] : [];
+  if (plain.length) {
+    const list = node('ul');
+    list.append(...plain.map(text => node('li', text)));
+    limitations.append(node('h3', 'Limits of this result'), list);
   }
-  const card = node('div', undefined, 'coverage-card');
-  const running = status === 'queued' || status === 'running';
-  const line = node('p', undefined, 'coverage-line');
-  line.append(node('strong', 'Coverage'));
-  line.append(document.createTextNode(running
-    ? ` · search ${status === 'queued' ? 'queued' : 'in progress'} · data coverage assessed when processing finishes`
-    : ` · search ${coverage.search_complete ? 'complete' : 'incomplete'} · data ${coverage.data_status}`));
-  card.append(line);
-  const details = node('details', undefined, 'coverage-details');
-  details.append(node('summary', 'Coverage details'));
+  const details = node('details');
+  details.append(node('summary', 'Technical details'),
+    node('p', `Search ${coverage.search_complete ? 'complete' : 'incomplete'} · flight data ${coverage.data_status}`, 'help'));
   const area = coverage.requested_area;
   if (area) {
     const profile = countryProfiles.find(item => (!area.country || item.country === area.country)
@@ -147,16 +142,9 @@ function renderCoverage(coverage, status) {
       ? `Requested ${name} bounds (west, south, east, north): ${bounds.map(value => typeof value === 'number' ? value.toFixed(6) : value).join(', ')}`
       : `Requested area: ${name}`, 'help'));
   }
-  if (running) {
-    details.append(node('p', status === 'queued'
-      ? 'Search queued · data coverage will be assessed after processing starts.'
-      : 'Search in progress · final data coverage will be reported when processing finishes.', 'help'));
-  } else {
-    for (const limitation of coverage.limitations || []) details.append(node('p', limitation, 'help'));
-    if (coverage.missing_data?.length) details.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`, 'help'));
-  }
-  card.append(details);
-  container.append(card);
+  for (const text of coverage.technical_details || coverage.limitations || []) details.append(node('p', text, 'help'));
+  if (coverage.missing_data?.length) details.append(node('p', `Missing: ${coverage.missing_data.join('; ')}`, 'help'));
+  container.append(details);
 }
 async function api(path, options) {
   let response;
@@ -176,7 +164,7 @@ function showError(message = '') {
 function uploadError(message, field) {
   $('upload-error').textContent = message;
   $('upload-error').scrollIntoView({block: 'nearest'});
-  if (field) $(field).focus();
+  if (field) $(field).focus({preventScroll: true});
 }
 
 // The service draws one missing curve image at a time, and a browser opens only about six
@@ -207,11 +195,22 @@ function requestNextImage() {
 const STATUS_TEXT = {queued: 'Waiting in queue', running: 'Running', needs_input: 'Needs input', succeeded: 'Location supported',
   inconclusive: 'Inconclusive', failed: 'Failed', cancelled: 'Cancelled', unreadable: 'Unreadable'};
 
+const RECENT_JOBS = 12, MOST_JOBS = 200;
+let recentLimit = RECENT_JOBS, recentTimer = null, recentShown = '';
+
 async function renderRecent() {
   let jobs;
-  try { ({jobs} = await api('/api/jobs?limit=12')); }
-  catch (_) { return; /* The list is optional. Other requests report a lost connection. */ }
-  $('recent').replaceChildren(...jobs.map(job => {
+  try { ({jobs} = await api(`/api/jobs?limit=${Math.min(recentLimit + 1, MOST_JOBS)}`)); }
+  catch (_) { jobs = null; /* The list is optional. Other requests report a lost connection. */ }
+  // Jobs change while another one is open, so look again as long as one is unfinished.
+  clearTimeout(recentTimer);
+  if (!jobs || jobs.some(job => ['queued', 'running'].includes(job.status))) recentTimer = setTimeout(updateRecent, 10000);
+  const shown = JSON.stringify([jobs, activeJob, recentLimit]);
+  if (!jobs || shown === recentShown) return;
+  recentShown = shown;
+  $('older-jobs').hidden = jobs.length <= recentLimit;
+  const focused = document.activeElement?.closest('#recent a')?.href;
+  $('recent').replaceChildren(...jobs.slice(0, recentLimit).map(job => {
     const item = node('li'), link = node('a', job.filename || `Job ${job.job_id.slice(0, 12)}`);
     link.href = `/?job=${job.job_id}`;
     if (job.job_id === activeJob) link.setAttribute('aria-current', 'page');
@@ -223,11 +222,16 @@ async function renderRecent() {
     return item;
   }));
   $('recent-panel').hidden = !jobs.length;
+  if (focused) [...$('recent').querySelectorAll('a')].find(link => link.href === focused)?.focus({preventScroll: true});
 }
-function renderArtifacts(id, items, status) {
+function updateRecent() { if (!document.hidden) void renderRecent(); }
+document.addEventListener('visibilitychange', updateRecent);
+function renderArtifacts(id, items, {status, reason_code: reason, coverage}) {
   artifactJob = id; artifactPaths = new Set(items.map(item => item.path));
   artifactMeta = new Map(items.map(item => [item.path, item]));
-  $('resume').hidden = !['cancelled', 'failed', 'inconclusive'].includes(status)
+  // A timed-out job can resume even when earlier stages reported full coverage.
+  const unfinished = status === 'inconclusive' && (reason === 'work_limit' || !coverage?.search_complete);
+  $('resume').hidden = !(['cancelled', 'failed'].includes(status) || unfinished)
     || !items.some(item => item.path === 'resume.json' || item.path.startsWith('reviewed-events/'));
   $('artifacts').replaceChildren(); $('diagnostics').replaceChildren();
   for (const item of items) {
@@ -275,7 +279,7 @@ async function refreshEvidence(id, value, force = false) {
     groupReviews = groupValue;
     groupMerges = mergeValue;
     manualLines = lineValue;
-    renderArtifacts(id, artifactValue.artifacts, value.status);
+    renderArtifacts(id, artifactValue.artifacts, value);
     await loadMediaIndex(id);
     await loadOverview(id);
     if (id !== activeJob) return;
@@ -383,46 +387,79 @@ function mapLink(candidate, text) {
   return link;
 }
 
-// Neighbouring points of one flyover fill the first ranks. List the best place of
-// other aircraft, and places of the same aircraft that are more than 1 km apart.
+// Neighbouring points of one flyover fill the first ranks. The service lists the first
+// place, the best place of other aircraft, and places of the same aircraft more than 1 km apart.
+function listedPlaces(value) {
+  const places = (value.places || [])
+    .map(place => ({...place, candidate: value.candidates[place.rank - 1]}))
+    .filter(place => place.candidate);
+  if (!places.length && value.candidates.length) places.push({rank: 1, candidate: value.candidates[0]});
+  return value.status === 'succeeded' ? places.slice(0, 1) : places;
+}
+
+// The fit is the score per matched flyover, at most 1. Jobs without one show only the score.
+function hasPoorFit(value) {
+  return (value.places?.[0]?.fit ?? 1) < 0.5;
+}
+
+// Green scores as well as the first place, red half as much or less. After a poor fit nothing is green.
+function scoreColor(score, value) {
+  const best = hasPoorFit(value) ? Infinity : value.candidates[0].score;
+  const share = best > 0 ? Math.max(0, Math.min(1, 2 * score / best - 1)) : 0;
+  return `hsl(${Math.round(120 * share)} 85% 50%)`;
+}
+
+function placeNumber(number, color) {
+  const label = node('span', String(number), 'place-number');
+  label.style.background = color;
+  return label;
+}
+
 function otherPlaces(value) {
-  const others = (value.places || []).filter(place => place.rank > 1);
-  if (!others.length || value.status === 'succeeded') return '';
+  const others = listedPlaces(value).slice(1);
+  if (!others.length) return '';
   const section = node('section', undefined, 'other-places');
   section.append(node('h3', 'Other possible places'),
     node('p', 'The best place of other aircraft, and other places for the same one. A wrong place can rank first.', 'help'));
   const table = node('table'), head = node('tr');
-  for (const title of ['Rank', 'Place', 'Aircraft', 'From the first', 'Score']) {
+  for (const title of ['No.', 'Place', 'Aircraft', 'From the first', 'Score']) {
     const cell = node('th', title); cell.scope = 'col'; head.append(cell);
   }
   const body = node('tbody');
-  for (const {rank, distance_m: distance} of others) {
-    const candidate = value.candidates[rank - 1], row = node('tr');
-    const cells = [String(rank), mapLink(candidate, `${candidate.lat.toFixed(5)}, ${candidate.lon.toFixed(5)}`),
+  others.forEach(({candidate, distance_m: distance}, index) => {
+    const row = node('tr');
+    const cells = [placeNumber(index + 2, scoreColor(candidate.score, value)),
+      mapLink(candidate, `${candidate.lat.toFixed(5)}, ${candidate.lon.toFixed(5)}`),
       aircraftLinks(candidate, value.aircraft), `${(distance / 1000).toFixed(1)} km`, candidate.score.toFixed(3)];
     for (const content of cells) { const cell = node('td'); cell.append(content); row.append(cell); }
     body.append(row);
-  }
+  });
   const top = node('thead'); top.append(head); table.append(top, body);
   section.append(table);
   return section;
 }
 
-function candidateCard(candidate, index, names) {
-  const card = node('div', undefined, `candidate${index === 0 ? ' top-candidate' : ''}`);
-  card.append(node('strong', `${index + 1}. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
+function bestPlaceCard(value) {
+  const candidate = value.candidates[0], fit = value.places?.[0]?.fit, poor = hasPoorFit(value);
+  const card = node('div', undefined, `candidate top-candidate${poor ? ' poor-fit' : ''}`);
+  card.append(node('strong', `1. ${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
   const facts = node('p', undefined, 'candidate-facts');
-  facts.append(node('span', `Score ${candidate.score.toPrecision(5)} (${candidate.score_kind.replaceAll('_', ' ')}; not a probability).`));
+  let score = `Score ${candidate.score.toFixed(3)} · ranking only`;
+  if (Number.isFinite(fit)) {
+    facts.append(node('span', poor ? 'Poor fit' : value.status === 'succeeded' ? 'Supported' : 'Unconfirmed', 'fit'));
+    score = `Score ${candidate.score.toFixed(3)} (${fit.toFixed(2)} per flyover) · ranking only`;
+  }
+  facts.append(node('span', score));
   if (candidate.uncertainty) {
     const u = candidate.uncertainty;
     facts.append(node('span', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
     if (u.coverage_probability !== undefined) facts.append(node('span', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
-  } else facts.append(node('span', 'Location uncertainty was not established.'));
+  } else facts.append(node('span', 'How far off the place may be is not known'));
   card.append(facts);
   const trip = node('p', undefined, 'candidate-trip');
-  const aircraft = node('span', 'Aircraft: '); aircraft.append(aircraftLinks(candidate, names));
+  const aircraft = node('span', 'Aircraft: '); aircraft.append(aircraftLinks(candidate, value.aircraft));
   trip.append(aircraft);
-  trip.append(node('span', `Recording start: ${candidate.recording_start_utc}`));
+  trip.append(node('span', `Estimated recording start: ${shortTime(candidate.recording_start_utc)} UTC`));
   card.append(trip);
   const links = node('div', undefined, 'candidate-links');
   links.append(mapLink(candidate, 'OpenStreetMap'));
@@ -430,85 +467,84 @@ function candidateCard(candidate, index, names) {
     links.append(coordinateCopyControl(candidate.lat, candidate.lon));
   }
   card.append(links);
+  const help = node('details');
+  help.append(node('summary', 'What the score means'),
+    node('p', 'The score ranks the possible places. Nearby points can score about the same, and the first place can be wrong. The colours compare each score with the highest score. They do not show the chance of finding the recording location.', 'help'));
+  if (Number.isFinite(fit)) {
+    help.append(node('p', 'Each matched flyover contributes up to one point. The page flags an average below 0.50 as a poor fit and shows every point in red. This display rule does not affect the decision.', 'help'));
+  }
+  card.append(help);
   return card;
 }
 
-function hypothesisColor(fraction) {
-  return `hsl(${Math.round(120 * (1 - Math.max(0, Math.min(1, fraction))))} 85% 50%)`;
-}
-
-function hypothesisPopup(candidate, rank, names = {}) {
+function pointPopup(title, candidate, names = {}) {
   const popup = node('div', undefined, 'hypothesis-popup');
-  popup.append(node('strong', `Rank ${rank + 1}`));
+  popup.append(node('strong', title));
   popup.append(node('p', `${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}`));
-  popup.append(node('p', `Score ${candidate.score.toPrecision(5)} (relative rank, not a probability)`));
+  popup.append(node('p', `Score ${candidate.score.toFixed(3)} · ranking only`));
   if (candidate.flight_ids?.length) {
     popup.append(node('p', `Aircraft: ${[...new Set(candidate.flight_ids.map(flight => names[flight] || flight))].join(', ')}`));
   }
   return popup;
 }
 
-function renderHypothesisMap(container, candidates, names) {
+function renderHypothesisMap(container, value) {
   if (hypothesisMap) {
     hypothesisMap.remove();
     hypothesisMap = null;
   }
-  const points = candidates
-    .filter(candidate => Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon))
-    .slice()
-    .sort((left, right) => right.score - left.score);
+  const mapped = candidate => Number.isFinite(candidate.lat) && Number.isFinite(candidate.lon);
+  const points = value.candidates.map((candidate, index) => ({candidate, rank: index + 1}))
+    .filter(({candidate}) => mapped(candidate));
   if (!points.length) {
     container.textContent = 'No finite candidate coordinates to map.';
     return;
   }
   if (typeof L === 'undefined') {
-    container.textContent = 'Map unavailable. Candidate coordinates are listed below.';
+    container.textContent = 'Map unavailable. Candidate coordinates are listed above.';
     return;
   }
   const map = L.map(container, {scrollWheelZoom: false, worldCopyJump: true});
   hypothesisMap = map;
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-  }).addTo(map);
-  const coordinates = [];
-  const ranked = points.map((candidate, index) => ({candidate, index}));
-  ranked.forEach(({candidate, index}) => {
-    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
-    const latlng = [candidate.lat, candidate.lon];
-    coordinates.push(latlng);
-    // A soft halo plus a small core reads as a density map while keeping every
-    // ranked hypothesis individually inspectable.
-    L.circleMarker(latlng, {
-      radius: 16, stroke: false, fillColor: hypothesisColor(fraction), fillOpacity: 0.07,
-      interactive: false,
-    }).addTo(map);
-  });
-  // Draw the lowest-ranked points first and the best last, so the green core
-  // remains visible when most hypotheses share almost the same coordinates.
-  ranked.slice().reverse().forEach(({candidate, index}) => {
-    const fraction = points.length <= 1 ? 0 : index / (points.length - 1);
-    const color = hypothesisColor(fraction);
-    const marker = L.circleMarker([candidate.lat, candidate.lon], {
-      radius: index === 0 ? 9 : 6 - 2.5 * fraction,
-      color: index === 0 ? '#ffffff' : color,
-      weight: index === 0 ? 2.5 : 1,
-      fillColor: color,
-      fillOpacity: 0.92,
-    });
-    marker.bindPopup(hypothesisPopup(candidate, index, names));
-    marker.addTo(map);
-  });
+  const coordinates = points.map(({candidate}) => [candidate.lat, candidate.lon]);
   if (coordinates.length === 1) {
     map.setView(coordinates[0], 13);
   } else {
     map.fitBounds(L.latLngBounds(coordinates).pad(0.14), {maxZoom: 13});
   }
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+  // A soft halo plus a small core reads as a density map while keeping every
+  // ranked point individually inspectable.
+  for (const {candidate} of points) {
+    L.circleMarker([candidate.lat, candidate.lon], {
+      radius: 16, stroke: false, fillColor: scoreColor(candidate.score, value), fillOpacity: 0.07,
+      interactive: false,
+    }).addTo(map);
+  }
+  // Draw the best last, so that it stays visible among points at almost the same place.
+  for (const {candidate, rank} of points.slice().reverse()) {
+    const color = scoreColor(candidate.score, value);
+    L.circleMarker([candidate.lat, candidate.lon], {radius: 4.5, color: '#33413a', weight: 1, fillColor: color, fillOpacity: 0.92})
+      .bindPopup(pointPopup(`Rank ${rank} of ${value.candidates.length}`, candidate, value.aircraft)).addTo(map);
+  }
+  listedPlaces(value).forEach(({candidate, rank}, index) => {
+    if (!mapped(candidate)) return;
+    const marker = L.marker([candidate.lat, candidate.lon], {
+      icon: L.divIcon({className: '', html: placeNumber(index + 1, scoreColor(candidate.score, value)), iconSize: [24, 24]}),
+      zIndexOffset: 1000 * (points.length - index),
+    }).bindPopup(pointPopup(`Place ${index + 1} (rank ${rank} of ${value.candidates.length})`, candidate, value.aircraft)).addTo(map);
+    marker.getElement().setAttribute('aria-label', `Place ${index + 1}`);
+  });
   const legend = L.control({position: 'bottomright'});
   legend.onAdd = () => {
     const box = L.DomUtil.create('div', 'hypothesis-legend');
-    box.append(node('strong', 'Rank'));
-    for (const [cls, label] of [['rank-best', 'best'], ['rank-mid', 'middle'], ['rank-low', 'lowest']]) {
+    box.append(node('strong', 'Score'));
+    const levels = hasPoorFit(value) ? [['rank-low', 'poor fit']]
+      : [['rank-best', 'like place 1'], ['rank-mid', 'three quarters'], ['rank-low', 'half or less']];
+    for (const [cls, label] of levels) {
       const row = node('span');
       row.append(node('i', undefined, cls), document.createTextNode(label));
       box.append(row);
@@ -518,18 +554,18 @@ function renderHypothesisMap(container, candidates, names) {
   legend.addTo(map);
 }
 
-function hypothesisMapPanel(candidates, jobId, names) {
+function hypothesisMapPanel(value) {
   const panel = node('section', undefined, 'hypothesis-map-panel');
   const head = node('div', undefined, 'hypothesis-map-head');
-  head.append(node('strong', 'Hypothesis map'),
-    node('span', 'Green is the highest-ranked candidate, yellow the middle and red the lowest. Relative rank, not a calibrated probability.', 'help'));
+  head.append(node('strong', 'Map of possible places'),
+    node('span', 'The numbers are the places listed above. The small dots are more points from the search.', 'help'));
   const mapElement = node('div', undefined, 'hypothesis-map');
-  mapElement.setAttribute('role', 'img');
-  mapElement.setAttribute('aria-label', 'Map of ranked location hypotheses colored from green to red');
+  mapElement.setAttribute('role', 'group');
+  mapElement.setAttribute('aria-label', 'Map of possible places, numbered as in the list and colored by score');
   panel.append(head, mapElement);
   setTimeout(() => {
-    if (renderedJob?.job_id !== jobId || !document.body.contains(mapElement)) return;
-    renderHypothesisMap(mapElement, candidates, names);
+    if (renderedJob?.job_id !== value.job_id || !document.body.contains(mapElement)) return;
+    renderHypothesisMap(mapElement, value);
   }, 0);
   return panel;
 }
@@ -546,6 +582,7 @@ function restoreForm(values) {
   $('country').value = values.country;
   areaControl?.refreshCountry(true);
   for (const [id, value] of Object.entries(values)) $(id).value = value;
+  showLocalTime();
   try { areaControl?.setBounds(readSearchBounds(), true, false); }
   catch (_) { /* The user had not finished typing the area. */ }
 }
@@ -577,6 +614,7 @@ async function startSearchAgain(id) {
   $('end').value = savedWindow && /\.\d*[1-9]/.test(savedWindow.end_utc)
     ? new Date(Date.parse(`${time(savedWindow.end_utc)}Z`) + 1000).toISOString().slice(0, 19) : time(savedWindow?.end_utc);
   $('time-source').value = savedWindow?.source_detail || '';
+  showLocalTime();
   $('country').value = profile.country;
   areaControl?.refreshCountry(true);
   if (saved.search.bounds_wsen) areaControl?.setBounds(saved.search.bounds_wsen, true);
@@ -668,6 +706,7 @@ function leaveJob() {
   $('group-review').replaceChildren();
   $('overview').hidden = true;
   $('candidates').replaceChildren();
+  $('limitations').replaceChildren();
   $('coverage').replaceChildren();
   $('review-assist').hidden = true;
   $('guidance-details').hidden = true;
@@ -721,15 +760,17 @@ function render(value) {
   renderRequired(value);
   $('guidance').replaceChildren(); $('guidance').hidden = true; $('guidance-details').hidden = true;
   renderCoverage(value.coverage, value.status);
-  const signature = `${value.status}|${JSON.stringify(value.candidates || [])}`;
+  const signature = JSON.stringify([value.status, value.candidates, value.places, value.aircraft]);
   if (signature !== candidateSignature) {
     candidateSignature = signature;
     if (hypothesisMap) { hypothesisMap.remove(); hypothesisMap = null; }
     $('candidates').replaceChildren();
     if (value.candidates?.length) {
-      $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Top location hypothesis · inconclusive'));
-      $('candidates').append(candidateCard(value.candidates[0], 0, value.aircraft));
-      $('candidates').append(otherPlaces(value), hypothesisMapPanel(value.candidates, value.job_id, value.aircraft));
+      if (hasPoorFit(value)) {
+        $('candidates').append(node('p', 'The flight track fits the measured curves poorly. Check the time and area before using these places. A jet or an aircraft missing from the data could also explain the mismatch.', 'notice'));
+      }
+      $('candidates').append(node('h3', value.status === 'succeeded' ? 'Supported location' : 'Best match'));
+      $('candidates').append(bestPlaceCard(value), otherPlaces(value), hypothesisMapPanel(value));
     }
   }
   const assist = $('review-assist');
@@ -3469,6 +3510,17 @@ const defaultFileLabel = $('file-label').textContent;
 $('audio').addEventListener('change', () => {
   $('file-label').textContent = $('audio').files[0]?.name || defaultFileLabel;
 });
+// Keep the submitted UTC window separate from the local preview.
+function localTimeText(start, end) {
+  const from = new Date(`${start}Z`), to = new Date(`${end}Z`);
+  if (Number.isNaN(from.getTime())) return '';
+  const format = new Intl.DateTimeFormat([], {dateStyle: 'medium', timeStyle: 'long'});
+  const range = () => typeof format.formatRange === 'function'
+    ? format.formatRange(from, to) : `${format.format(from)} – ${format.format(to)}`;
+  return `Your local time · ${to > from ? range() : format.format(from)}`;
+}
+function showLocalTime() { $('local-time').textContent = localTimeText($('start').value, $('end').value); }
+for (const id of ['start', 'end']) $(id).addEventListener('input', showLocalTime);
 $('upload-form').addEventListener('submit', async event => {
   event.preventDefault(); $('upload-error').textContent = '';
   const file = $('audio').files[0], source = searchAgainJob;
@@ -3476,6 +3528,8 @@ $('upload-form').addEventListener('submit', async event => {
   const start = $('start').value, end = $('end').value;
   if (source && !start && renderedJob?.required_fields?.includes('time_window')) { uploadError('Enter the earliest recording start.', 'start'); return; }
   if (end && !start) { uploadError('Enter the earliest recording start as well.', 'start'); return; }
+  // The service refuses this too, but only after the upload. Both allow for a clock that is an hour off.
+  if (Date.parse(`${start}Z`) > Date.now() + 3600000) { uploadError('The recording start is in the future. Check the date, and enter the time in UTC.', 'start'); return; }
   if (start && end && end < start) { uploadError('The latest start must be at or after the earliest start.', 'end'); return; }
   let bounds;
   try { bounds = readSearchBounds(); }
@@ -3591,6 +3645,12 @@ if (focusDialog) {
   }
 }
 $('new-analysis').addEventListener('click', leaveJob);
+$('older-jobs').addEventListener('click', async () => {
+  recentLimit = MOST_JOBS;
+  await renderRecent();
+  // The button is gone now, so continue at the first of the older jobs.
+  $('recent').querySelectorAll('a')[RECENT_JOBS]?.focus();
+});
 $('search-again').addEventListener('click', () => startSearchAgain(activeJob));
 $('search-again-cancel').addEventListener('click', () => { stopSearchAgain(); window.scrollTo({top: 0}); });
 $('overview-full-band').addEventListener('change', event => {
@@ -3693,8 +3753,9 @@ function initMap() {
   }};
   $('country').addEventListener('change', () => refreshCountry(true));
   BOUND_INPUTS.forEach(id => {
-    $(id).addEventListener('input', () => {
-      try { setBounds(readSearchBounds(), false, false); }
+    // The box follows every keystroke. The map moves only when a value is complete.
+    for (const type of ['input', 'change']) $(id).addEventListener(type, () => {
+      try { setBounds(readSearchBounds(), type === 'change', false); }
       catch (error) { boundsMessage(error.message); }
     });
   });

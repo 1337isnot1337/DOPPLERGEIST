@@ -1,6 +1,5 @@
 """Search-area input and packaged-map transport checks; no audio or tracks."""
 from copy import deepcopy
-from http.server import ThreadingHTTPServer
 from importlib.resources import files
 import threading
 from types import SimpleNamespace
@@ -9,7 +8,7 @@ from urllib.request import urlopen
 import pytest
 
 from dopplergeist.contracts import validate_request
-from dopplergeist.service import Handler
+from dopplergeist.service import JobServer
 
 
 def request_for(search):
@@ -47,9 +46,7 @@ def test_invalid_or_unsupported_bounds_are_rejected_without_repair(bounds):
 
 def test_map_assets_and_license_are_served_with_restricted_script_policy():
     # A static-only server avoids job submission, decoder work and test recordings.
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.manager = SimpleNamespace()
-        server.credentials = server.public_origin = None  # the settings of a server without a login
+    with JobServer(("127.0.0.1", 0), SimpleNamespace()) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

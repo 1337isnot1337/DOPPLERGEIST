@@ -48,16 +48,33 @@ def _distance_m(first, second):
     return 6371008.8 * math.hypot(north, east * math.cos(math.radians((first["lat"] + second["lat"]) / 2)))
 
 
-def distinct_places(candidates, limit=6):
+def distinct_places(candidates, limit=6, events=()):
     """The first candidate and the best others that name another place or aircraft.
 
     A flyover fits at many neighbouring points, so the next candidates by score
-    are usually within a few hundred metres of the first one.
+    are usually within a few hundred metres of the first one. ``fit`` needs the
+    events, and is left out where it is not known.
     """
     rows = [dict(rank=rank, lat=item["lat"], lon=item["lon"], flight_ids=sorted(set(item["flight_ids"])))
             for rank, item in enumerate(candidates, 1)]
-    return [dict(rank=row["rank"], distance_m=round(_distance_m(rows[0], row)))
-            for row in spread_rows(rows, limit, 1000.0)]
+    places = []
+    for row in spread_rows(rows, limit, 1000.0):
+        place = dict(rank=row["rank"], distance_m=round(_distance_m(rows[0], row)))
+        fit = flyover_fit(candidates[row["rank"] - 1], events)
+        places.append(place if fit is None else dict(place, fit=fit))
+    return places
+
+
+def flyover_fit(candidate, events):
+    """The score for each matched flyover, where 1 is a perfect fit. None if it is not known.
+
+    All curves with one harmonic group ID belong to one flyover and count once.
+    """
+    if candidate.get("score_kind") != "matched_group_support_minus_normalized_residual":
+        return None
+    groups = {event["event_id"]: event.get("harmonic_group_id") or event["event_id"] for event in events}
+    matched = {groups.get(event_id) for event_id in candidate.get("event_ids", ())}
+    return None if not matched or None in matched else round(candidate["score"] / len(matched), 2)
 
 
 def aircraft_label(flight_id):
