@@ -13,7 +13,13 @@ def local_median(image):
     """Frequency-axis background filter, with an explicitly selected CUDA backend."""
     backend = os.environ.get('DOPPLERGEIST_MEDIAN_BACKEND', 'cpu')
     if backend == 'cpu':
-        return median_filter(image, size=(31, 1), mode='nearest')
+        # SciPy's one-dimensional filter is about ten times faster than its
+        # two-dimensional one. Join the columns, each with its own edge padding;
+        # an odd-window median is always one of the samples, so nothing changes.
+        half = 15
+        columns = np.pad(image.T, ((0, 0), (half, half)), mode='edge')
+        filtered = median_filter(columns.ravel(), size=2 * half + 1, mode='nearest')
+        return np.ascontiguousarray(filtered.reshape(columns.shape)[:, half:-half].T)
     if backend != 'cuda':
         raise ValueError('DOPPLERGEIST_MEDIAN_BACKEND must be cpu or cuda')
     try:
@@ -230,9 +236,10 @@ def dp_front(recording, variant):
     source_limit = recording.source_nyquist_hz
     if source_limit <= 20.0:
         return events, diagnostics
+    dense, broad = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')), 'broad' in variant
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
         profiles = [(0.5, 0.125), (2.0, 0.5)]
-        if variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')):
+        if dense and not broad:
             profiles.append((1.0, 0.25))
         for window, hop in profiles:
             n = round(window * recording.metadata['sample_rate_hz'])
@@ -249,20 +256,21 @@ def dp_front(recording, variant):
             f = f[keep]
             db = 10 * np.log10(np.maximum(p[keep], 1e-30))
             t = t + start
-            local = db - local_median(db)
+            # The low band and its peak search end here; the broad high band has its own background.
+            low_rows = int(np.searchsorted(f, 1.01 * 1600.0 + 4 / window)) if broad else len(f)
+            local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
                 high = min(high, source_limit)
                 if high <= low:
                     continue
-                dense = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel'))
-                high_window = 0.5 if 'broad' in variant else 1.0
+                high_window = 0.5 if broad else 1.0
                 if dense and (band == 1 and window != high_window or (band == 0 and window == 1.0)):
                     continue
                 bins_per_octave = 576 if dense and band == 1 else 144
                 band_local = local
-                if 'broad' in variant and band == 1:
+                if broad and band == 1:
                     band_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest')
-                centres, image = log_image(f, band_local, low, high, bins_per_octave=bins_per_octave)
+                centres, image = log_image(f[:len(band_local)], band_local, low, high, bins_per_octave=bins_per_octave)
                 accepted = 0
                 rejected = {}
                 last_score = None
