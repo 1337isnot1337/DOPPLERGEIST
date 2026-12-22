@@ -11,6 +11,7 @@ from dopplergeist.matching import prepare_events
 from dopplergeist.search import cpa_table
 from dopplergeist.tiled_search import SearchBudget, _score
 from dopplergeist.tracks import load_tracks
+from test_real_cpa_edge import AIRCRAFT_TYPES
 
 
 def test_real_search_sieve_preserves_candidates_and_support(monkeypatch):
@@ -23,7 +24,7 @@ def test_real_search_sieve_preserves_candidates_and_support(monkeypatch):
     events = json.loads(Path(discovery).read_text())["events"]
     events, measurements = prepare_events(events)
     clock = seed["recording_start_time_s"]
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     points = pd.DataFrame([{key: seed[key] for key in ("point_id", "lat", "lon", "elev_m", "x", "y")}])
     options = dict(budget=SearchBudget(top_k=5),
@@ -72,7 +73,7 @@ def test_real_multi_point_sieve_does_not_discard_cpas():
     candidates = json.loads((root / "results/reference-faint-alltypes-local/ranked.json").read_text())[:64]
     points = pd.DataFrame(candidates).drop_duplicates("point_id")
     observers = ecef(points.lat.to_numpy(), points.lon.to_numpy(), points.elev_m.to_numpy())
-    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet",
+    tracks, _ = load_tracks(root / "data/adsb/2026-09-08/reference-region.parquet", type_database=AIRCRAFT_TYPES,
                             time_range=(clock - 120, clock + 3720))
     excluded, retained_rows, unsupported = 0, 0, 0
     for track in tracks:

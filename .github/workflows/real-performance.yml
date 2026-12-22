@@ -4,7 +4,7 @@ on:
     inputs:
       baseline:
         description: Exact baseline commit for both real-input comparisons
-        default: ae7721b7d3099980b884175cde1a3b07fc3fb1b5
+        default: 5743517013180d2ebec69154325e39042739147c
         required: true
       regional:
         description: Also compare the complete regional HTTP workflow
@@ -47,7 +47,7 @@ env:
   NUMEXPR_NUM_THREADS: '1'
   CC: gcc
   PYTHONPATH: src
-  BASELINE_REF: ${{ inputs.baseline || 'ae7721b7d3099980b884175cde1a3b07fc3fb1b5' }}
+  BASELINE_REF: ${{ inputs.baseline || '5743517013180d2ebec69154325e39042739147c' }}
 jobs:
   compare:
     if: github.event_name != 'push' || github.ref != 'refs/heads/perf/real-pipeline-throughput-20261103'
@@ -120,6 +120,7 @@ jobs:
           DOPPLERGEIST_REAL_CPA_FIXTURE: benchmark-inputs/point-120.json
           DOPPLERGEIST_REAL_DENSE_QUERY: benchmark-inputs/dense-query.json
           DOPPLERGEIST_REAL_DEVELOPMENT_INDEX: benchmark-inputs/reference-region.sqlite
+          DOPPLERGEIST_REAL_FLIGHT_INDEX: benchmark-inputs/reference-region.sqlite
           DOPPLERGEIST_REAL_REFERENCE_ROOT: benchmark-inputs/reference-checkout
           DOPPLERGEIST_REAL_REFERENCE_DISCOVERY: evidence/audio/w1-sensitivity-20261102/reference/discovery.json
         run: >-
@@ -161,6 +162,18 @@ jobs:
           tests/test_real_discovery_normalization.py
           tests/test_real_association_budget.py
           tests/test_real_association_clock_window.py
+          tests/test_real_acoustic_batch_cache.py
+          tests/test_real_fixed_clock_single_trial.py
+          tests/test_real_acoustic_screen.py
+          tests/test_real_score_ceiling_validation.py
+          tests/test_real_dual_provenance.py
+          tests/test_real_clock_batch.py
+          tests/test_real_batch_ridge.py
+          tests/test_real_cpa_edge.py
+          tests/test_real_tiled_cpa_edge.py
+          tests/test_real_fixed_clock_pair_screen.py
+          tests/test_real_shared_ridge_scoring.py
+          tests/test_real_motion_interval_cpa.py
       - name: Verify the explicit Python fallback on recorded arithmetic
         env:
           DOPPLERGEIST_REAL_CPA_FIXTURE: benchmark-inputs/point-120.json
@@ -189,12 +202,14 @@ jobs:
           taskset -c "$benchmark_cpu" python scripts/benchmark_prepared_measurements.py compare \
             --fixture benchmark-inputs/dense-query.json --include-track-query --clock-partition-query \
             --baseline-source "$RUNNER_TEMP/baseline/src" --current-source src \
+            --index benchmark-inputs/reference-region.sqlite \
+            --current-index benchmark-inputs/reference-region-prepared.sqlite \
             --repeats 3 --timeout-s 600 --output results/performance-dense-query \
             "${native_option[@]}"
           taskset -c "$benchmark_cpu" python scripts/benchmark_prepared_flight_search.py compare \
             --fixture benchmark-inputs/dense-query.json \
             --baseline-source "$RUNNER_TEMP/baseline/src" --current-source src \
-            --baseline-index benchmark-inputs/reference-region-prepared.sqlite \
+            --baseline-index benchmark-inputs/reference-region.sqlite \
             --current-index benchmark-inputs/reference-region-prepared.sqlite \
             --preparation-report results/flight-preparation.json \
             --repeats 3 --timeout-s 600 --output results/performance-prepared-flight-search \
