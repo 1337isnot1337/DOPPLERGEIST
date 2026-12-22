@@ -152,7 +152,9 @@ def test_recorded_empty_workers_preserve_payloads_and_order_across_processes(
              for tile in fixture["tiles"]]
     for tile, task in zip(fixture["tiles"], tasks):
         payload, descriptor, cache_keys = parallel_tiles.score_tile_with_cache_state(*task)
-        assert payload == tile["checkpoint"]["payload"]
+        # The saved checkpoints are older than the aircraft-type counts.
+        assert payload == {**tile["checkpoint"]["payload"], "counts": {
+            "aircraft_tracks_input": 0, "aircraft_known_jets_excluded": 0, "aircraft_unknown_excluded": 0}}
         assert descriptor == recorded_descriptor(tile, fixture["score_kind"])
         assert cache_keys == ()
         serial.append((payload, descriptor))

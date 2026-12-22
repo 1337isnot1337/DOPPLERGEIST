@@ -194,6 +194,7 @@ def test_baseline_discovery_adds_quality_fields_to_exported_events(tmp_path):
         assert all(name in event["quality"] for name in QUALITY_FIELDS)
         for name in ("continuity_score", "shape_score"):
             assert 0.0 <= event["quality"][name] <= 1.0
+        assert event["quality"]["frequency_sigma_hz"] == event["quality"]["frequency_uncertainty_hz"]
 
 
 def test_discover_events_enriches_advanced_events_and_passes_proposal_metadata(tmp_path, monkeypatch):

@@ -43,7 +43,9 @@ def real_query(tmp_path):
     window = [float(frame.time_s.min()), float(frame.time_s.max())]
     coverage = {"bounds": bounds, "time_range_s": window, "all_aircraft": False,
                 "source_note": "Archived real observations; incomplete excerpt"}
-    built = FlightIndex.build(tmp_path / "real.sqlite", [frame], sources=[], coverage=coverage)
+    # The search leaves out jets and unknown types.
+    built = FlightIndex.build(tmp_path / "real.sqlite", [frame], sources=[], coverage=coverage,
+                              class_map={"C172": "piston", "H500": "turbine"})
     index = FlightIndex(built.path, track_cache_bytes=0)
     complete = list(index.query(bounds, window))
     if len(complete) < 4:
