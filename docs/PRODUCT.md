@@ -552,7 +552,8 @@ Local overrides require prebuilt indexes and retain their actual coverage.
 
 Without `search_budget.spacing_m`, the first search grid has a point every
 1 km in areas up to 250,000 km² and every 2 km in larger ones, which would
-otherwise take four times as long. The finer grid finds the right place more often.
+otherwise take up to four times as long. A 2 km grid can miss a place where the
+flyover fits only over a small area.
 
 `search_budget.top_k` limits the list of candidates. Up to half of its places
 hold the best place found for each aircraft, so one aircraft that fits over a

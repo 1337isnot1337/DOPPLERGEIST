@@ -698,9 +698,10 @@ def _search_budget(config, bounds_wsen):
     """The operator's search limits, with a first grid that suits the area.
 
     Around the true receiver a flyover fits over a few square kilometres, but
-    under one for a close pass or a high tone. A 2 km grid often has no point
-    there. A 1 km grid takes four times as many points, so it is the default
-    only up to about the size of a large state.
+    under one for a close pass or a high tone, and a 2 km grid can have no point
+    there. A 1 km grid has four times as many points. Refinement covers one grid
+    step around each finalist, so in a small area the whole search still costs
+    less. In a very large one the first grid takes nearly all the time.
     """
     from .tiled_search import SearchBudget
     west, south, east, north = bounds_wsen
@@ -867,8 +868,9 @@ def _coverage(request, search, config, *, review_failures=()):
                        and search.get("all_event_groups_considered") is not False)
     if search.get("first_grid_spacing_m", 0) > 1000:
         limitations.append(
-            f"The points of the first search grid were {search['first_grid_spacing_m'] / 1000:g} km apart. "
-            "A 1 km grid, the default for smaller areas, finds the right place more often.")
+            f"The points of the first search grid were {search['first_grid_spacing_m'] / 1000:g} km apart, "
+            "so a place where the flyover fits only over a small area can be missed. "
+            "Areas up to 250,000 km2 are searched with points 1 km apart.")
     if review_failures:
         search_complete = False
         limitations.extend(review_failures)
