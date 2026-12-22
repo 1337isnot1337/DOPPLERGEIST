@@ -12,6 +12,9 @@ from typing import Literal, NotRequired, TypedDict
 
 from .geography import profile_for_search
 
+# The first search of a day downloads and indexes its flights, which can take an hour.
+MAX_RUNTIME_S = 4 * 3600
+
 
 class RecordingTimeWindow(TypedDict):
     start_utc: str

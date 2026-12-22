@@ -1,3 +1,4 @@
+import subprocess
 import sys
 
 import pytest
@@ -36,3 +37,17 @@ def test_analyze_rejects_nonpositive_upload_limit_before_startup(monkeypatch, ca
     assert error.value.code == 2
     assert "Value must be a positive integer" in capsys.readouterr().err
     assert not jobs.exists()
+
+
+def test_a_job_gets_the_same_time_limit_everywhere(tmp_path):
+    from inspect import signature
+
+    from dopplergeist.contracts import MAX_RUNTIME_S
+    from dopplergeist.jobs import JobManager
+    from dopplergeist.service import serve
+
+    assert MAX_RUNTIME_S == 4 * 3600
+    assert JobManager(tmp_path).max_runtime_s == signature(serve).parameters["max_runtime_s"].default == MAX_RUNTIME_S
+    for command in ("analyze", "search", "serve", "resume"):
+        done = subprocess.run([sys.executable, "-m", "dopplergeist.cli", command, "--help"], capture_output=True, text=True)
+        assert f"default: {MAX_RUNTIME_S}" in " ".join(done.stdout.split())
