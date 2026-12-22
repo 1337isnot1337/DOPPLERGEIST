@@ -9,8 +9,11 @@ def load_classes(path):
     raw = Path(path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     decoded = gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw
-    text = decoded.decode('utf-8')
-    data = json.loads(text[text.index('{'):text.rindex('}') + 1])
+    try:
+        text = decoded.decode('utf-8')
+        data = json.loads(text[text.index('{'):text.rindex('}') + 1])
+    except ValueError as exc:
+        raise ValueError(f"{path} is not a readable list of aircraft types") from exc
     result = {}
     for code, value in data.items():
         description = value.get('desc', '') if isinstance(value, dict) else (value[2] if len(value) > 2 else '')

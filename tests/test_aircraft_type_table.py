@@ -1,6 +1,7 @@
 """Real traces of propeller aircraft need a type table that names them."""
 
 import csv
+import gzip
 import json
 from pathlib import Path
 
@@ -47,3 +48,12 @@ def test_run_names_the_type_table_as_the_cause(tmp_path, monkeypatch, jets_only)
                                   "events": [{"start_s": 0, "end_s": 60}]}))
     with pytest.raises(ValueError, match="engine type of 1 aircraft is not known.*--types"):
         pipeline.run(config, tmp_path / "out", type_database=jets_only)
+
+
+def test_a_damaged_type_list_is_named(tmp_path):
+    damaged = tmp_path / "icao_aircraft_types.js"
+    # The checkpoint's copy of the compressed list was saved as text.
+    text = gzip.compress((DATA / "icao_aircraft_types.js").read_bytes() * 40).decode("utf-8", errors="replace")
+    damaged.write_text(text + "{}")
+    with pytest.raises(ValueError, match="icao_aircraft_types.js is not a readable list"):
+        load_tracks(TRACES[0], type_database=damaged)

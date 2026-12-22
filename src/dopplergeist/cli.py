@@ -374,7 +374,7 @@ def run_command():
     run.add_argument("config")
     run.add_argument("--output",required=True)
     run.add_argument("--types",metavar="FILE",help="Aircraft types to use instead of the configured table, "
-        "for example icao_aircraft_types.js")
+        "for example icao_aircraft_types.json")
     measure=sub.add_parser("measure",help="Measure one Doppler event without locating it")
     measure.add_argument("audio")
     measure.add_argument("--start",type=float,required=True)

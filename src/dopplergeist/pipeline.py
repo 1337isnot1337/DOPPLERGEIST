@@ -253,7 +253,7 @@ def run(config_path,output_dir,type_database=None):
     if not tracks:
         unknown=sum(len(report["unknown_types_excluded"]) for report in imports)
         raise ValueError("No usable flight trajectories"+(f": the engine type of {unknown} aircraft is not known. "
-            "The type table must name propeller aircraft. Use --types with icao_aircraft_types.js" if unknown else ""))
+            "The type table must name propeller aircraft. Use --types with icao_aircraft_types.json" if unknown else ""))
     ground=config["terrain"]
     geoid=local(ground["geoid_raster"]) if ground.get("geoid_raster") else None
     terrain=(CopernicusTerrain(local(ground["copernicus_cache"]),geoid) if ground.get("copernicus_cache") else

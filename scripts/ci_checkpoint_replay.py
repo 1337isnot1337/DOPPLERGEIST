@@ -224,7 +224,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New directory; existing paths are refused")
     parser.add_argument("--real-config", type=Path, help="Run only this restored source-informed regional config")
-    parser.add_argument("--types", type=Path, help="Aircraft types for the replay, such as icao_aircraft_types.js")
+    parser.add_argument("--types", type=Path, help="Aircraft types for the replay, such as icao_aircraft_types.json")
     parser.add_argument("--case-timeout-s", type=float, default=1800, help="Per CLI case timeout (default: 1800)")
     args = parser.parse_args(argv)
     if not math.isfinite(args.case_timeout_s) or args.case_timeout_s <= 0:
