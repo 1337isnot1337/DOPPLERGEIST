@@ -31,6 +31,16 @@ def test_rows_of_one_aircraft_keep_their_distance():
                    for other in everything) for row in ROWS)
 
 
+def test_start_times_and_flyovers_beyond_the_refinement_stay_separate():
+    best = dict(ROWS[0], recording_start_time_s=100.0, pass_emission_times_s=[130.0])
+    moved = dict(best, lat=best["lat"] + 0.002)
+    assert spread_rows([best, moved], 5, 500.0, clock_s=5.0) == [best]
+    for change in ({"recording_start_time_s": 110.0}, {"pass_emission_times_s": [190.0]}):
+        other = dict(moved, **change)
+        assert spread_rows([best, other], 5, 500.0, clock_s=5.0) == [best, other]
+        assert spread_rows([best, other], 5, 500.0) == [best]
+
+
 def test_small_limits():
     assert spread_rows(ROWS, 0, 500.0) == []
     assert spread_rows(ROWS, 1, 500.0) == [ROWS[0]]

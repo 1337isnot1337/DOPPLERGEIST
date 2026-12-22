@@ -1055,10 +1055,11 @@ def _decide(search, events, prepared_events, measurements, indexes, terrain, sta
     refined_keys = set()
     track_sets = {}
     best_refined_score = -math.inf
-    # Refinement moves a finalist by up to its radius, so closer rows of the same
-    # aircraft would end at the same place.
-    finalists = spread_rows(raw, max(0, int(config.get("refine_finalists", 5))),
-                            config.get("refine_radius_m", 500.0))
+    # Refinement moves a finalist by up to its radius and 5 s, so closer rows of
+    # the same flyover would end at the same place.
+    finalists = spread_rows(list({mode_key(row): row for row in raw}.values()),
+                            max(0, int(config.get("refine_finalists", 5))),
+                            config.get("refine_radius_m", 500.0), clock_s=5.0)
     finalist_total = len(finalists)
     for finalist_index, row in enumerate(finalists, 1):
         key = mode_key(row)

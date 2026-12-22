@@ -150,11 +150,13 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
     return kept
 
 
-def spread_rows(rows, limit, reach_m):
+def spread_rows(rows, limit, reach_m, clock_s=None):
     """Choose up to ``limit`` rows to refine, from different places and aircraft.
 
     ``rows`` are ordered best first. A row within ``reach_m`` of a chosen row of
     the same aircraft is left out, because refining that one covers its place.
+    With ``clock_s``, refinement also stays with one flyover and within that many
+    seconds of the row's start time, so rows that differ in either are kept.
     Half of the choices (rounded down) go to aircraft that have none yet. A
     flyover often fits a wrong aircraft over a wide area, whose rows would
     otherwise take every place before the right aircraft is refined at all.
@@ -163,7 +165,7 @@ def spread_rows(rows, limit, reach_m):
     for index, row in enumerate(rows):
         flights = tuple(row["flight_ids"])
         near = points.setdefault((flights, tuple(row.get("event_indices", ()))), [])
-        if any(_distance_m(row, other) <= reach_m for other in near):
+        if any(_covers(other, row, reach_m, clock_s) for other in near):
             continue
         near.append(row)
         places.append(index)
@@ -174,6 +176,17 @@ def spread_rows(rows, limit, reach_m):
     rest = sorted(set(places) - set(chosen))
     chosen += rest[:limit - len(chosen)]
     return [rows[index] for index in sorted(chosen)]
+
+
+def _covers(chosen, row, reach_m, clock_s):
+    distance = _distance_m(chosen, row)
+    if distance > reach_m or clock_s is None:
+        return distance <= reach_m
+    # Two rows at one point are different flyovers or start times. Moving the
+    # receiver shifts the closest approach by at most distance / aircraft speed.
+    return (distance > 0 and abs(chosen["recording_start_time_s"] - row["recording_start_time_s"]) <= clock_s
+            and all(abs(a - b) <= clock_s + distance / 30.0 for a, b in
+                    zip(chosen.get("pass_emission_times_s", ()), row.get("pass_emission_times_s", ()))))
 
 
 def _distance_m(first, second):
