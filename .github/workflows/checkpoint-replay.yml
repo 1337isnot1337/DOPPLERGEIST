@@ -118,7 +118,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/restore_ci_checkpoint.py --destination . --receipt results/ci-restore.json
       - name: Replay source-informed regional reference
-        run: python scripts/ci_checkpoint_replay.py --output results/ci-regional --real-config data/source/reproduce-local.json --case-timeout-s 900
+        run: python scripts/ci_checkpoint_replay.py --output results/ci-regional --real-config data/source/reproduce-local.json --types data/source/icao_aircraft_types.json --case-timeout-s 900
       - name: Upload regional evidence, including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

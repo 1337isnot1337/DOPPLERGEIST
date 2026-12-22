@@ -125,9 +125,10 @@ The listed position has four decimal places and is not surveyed, so the 20 m bet
 runs does not show which one is closer to the microphone.
 
 The published `type-database.csv` marks propeller aircraft as `Other/unknown`. The current
-version searches only aircraft known to have a propeller, so with that file it stops with
-`No usable flight trajectories`. This run used the same configuration with a table of
-`Jet`, `Turboprop` and `Piston` made from the ICAO type descriptions.
+version searches only aircraft known to have a propeller, so with that file it finds no usable
+flights. This run used the same configuration with a table of `Jet`, `Turboprop` and `Piston`
+made from the ICAO type descriptions. `--types data/source/icao_aircraft_types.json` now does the
+same with the list in the checkpoint. A second run with it gave the same point and start time.
 
 [`scripts/render_two_flyovers.py`](../../scripts/render_two_flyovers.py) draws the README figure
 from the frozen case.

@@ -92,7 +92,7 @@ reference replay (which is not independently timed field validation):
 ```bash
 python scripts/restore_artifacts.py --bundle data-source --bundle data-adsb-derived --bundle data-terrain
 .venv/bin/dopplergeist run data/source/reproduce-local.json \
-  --types data/source/icao_aircraft_types.js --output results/new-reference-replay
+  --types data/source/icao_aircraft_types.json --output results/new-reference-replay
 ```
 
 The type table named in this configuration marks only jets. Searches now leave out aircraft of

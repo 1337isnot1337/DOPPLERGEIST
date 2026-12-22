@@ -224,6 +224,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New directory; existing paths are refused")
     parser.add_argument("--real-config", type=Path, help="Run only this restored source-informed regional config")
+    parser.add_argument("--types", type=Path, help="Aircraft types for the replay, such as icao_aircraft_types.json")
     parser.add_argument("--case-timeout-s", type=float, default=1800, help="Per CLI case timeout (default: 1800)")
     args = parser.parse_args(argv)
     if not math.isfinite(args.case_timeout_s) or args.case_timeout_s <= 0:
@@ -278,7 +279,7 @@ def main(argv=None):
             case = {"case_id": name, "config": str(config), "passed": False}
             receipt["cases"].append(case)
             try:
-                case["inputs"] = config_inputs(config)
+                case["inputs"] = config_inputs(config) + ([file_record(args.types.resolve())] if args.types else [])
                 if read_json(config).get("terrain", {}).get("copernicus_cache"):
                     case["input_provenance_limitations"] = [
                         "Copernicus catalogue and configured geoid are hashed; actual sampled DEM tile identities and hashes are not captured by the legacy pipeline. Cache contents are not asserted to be used inputs."]
@@ -289,7 +290,8 @@ def main(argv=None):
                 case["report_path"] = str(case_output / "report.json")
                 case["execution"] = execute(
                     [sys.executable, "-m", "dopplergeist.cli", "run", str(config),
-                     "--output", str(case_output)], snapshot,
+                     "--output", str(case_output),
+                     *(["--types", str(args.types.resolve())] if args.types else [])], snapshot,
                     output / "logs" / f"{name}.log", env, args.case_timeout_s)
                 if case["execution"].get("returncode") != 0 or case["execution"].get("timed_out"):
                     case["error"] = "CLI execution failed; inspect the retained log"
