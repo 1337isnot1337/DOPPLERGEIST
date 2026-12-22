@@ -145,12 +145,13 @@ def catalog(events, variant):
 def decoded_sample_rate_hz(variant):
     return 4000
 
-def discover(recording, output, variant, aux_recording=None):
+def discover(recording, output, variant, aux_recording=None, progress=None):
+    """Find curves and group them. ``progress(done_s, duration_s)`` reports the slowest stage."""
     events = baseline._discover_baseline_events(recording, output_dir=output / 'baseline-tracks', plot_summary=False, plot_event_details=False)
     proposals, decisions = catalog(events, 'coherent_adaptive' if variant.startswith('ridge_dp') else variant)
     diagnostics = []
     if variant.startswith('ridge_dp'):
-        extra, diagnostics = dp_front(aux_recording, variant)
+        extra, diagnostics = dp_front(aux_recording, variant, progress)
         proposed, joins = group_coherent(extra, min_samples=5)
         lookup = {e['event_id']: e for e in events + extra}
         attachments = []
@@ -231,7 +232,7 @@ def best_sequence(image, hop, bins_per_octave=144, bias=1.5):
         t -= 1
     return (score, np.asarray(path[::-1], dtype=int))
 
-def dp_front(recording, variant):
+def dp_front(recording, variant, progress=None):
     events = []
     diagnostics = []
     source_limit = recording.source_nyquist_hz
@@ -263,6 +264,8 @@ def dp_front(recording, variant):
 
     carried = {}
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
+        if progress:
+            progress(start, recording.metadata['duration_s'])
         profiles = [(0.5, 0.125), (2.0, 0.5)]
         if dense and not broad:
             profiles.append((1.0, 0.25))

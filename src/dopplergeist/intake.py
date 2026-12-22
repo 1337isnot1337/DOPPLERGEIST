@@ -43,7 +43,7 @@ def probe_media(source):
             capture_output=True, check=True, text=True)
         probe = json.loads(result.stdout)
     except OSError as exc:
-        raise AudioIntakeError("decoder_unavailable", "ffprobe could not start; check executable and runtime dependencies") from exc
+        raise AudioIntakeError("decoder_unavailable", "FFmpeg is not installed or not on PATH (ffprobe could not start). Install FFmpeg, then try again") from exc
     except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (126, 127):
             raise AudioIntakeError("decoder_unavailable", "ffprobe could not start; check runtime dependencies") from exc
@@ -204,7 +204,7 @@ def _intake(source, targets, resample_filter_size, progress_callback):
             try:
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
             except OSError as exc:
-                raise AudioIntakeError("decoder_unavailable", "ffmpeg could not start; check executable and runtime dependencies") from exc
+                raise AudioIntakeError("decoder_unavailable", "FFmpeg is not installed or not on PATH (ffmpeg could not start). Install FFmpeg, then try again") from exc
             count, peak, remainder = 0, 0.0, b""
             expected_s = _container_duration_s(probe)
             last_report = time.monotonic()
