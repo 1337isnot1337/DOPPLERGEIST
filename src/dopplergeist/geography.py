@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -274,8 +275,16 @@ def receiver_mask_for_search(search, *, cache_root, offline=True):
         if offline:
             raise DataUnavailable(f"Germany receiver boundary is not cached at {path}; enable online acquisition once to obtain the pinned BKG land mask")
         request = Request(BKG_BOUNDARY_URL, headers={"User-Agent": "DOPPLERGEIST/0.1 country-boundary"})
-        with urlopen(request, timeout=60) as response:
-            raw = response.read(_MAX_BOUNDARY_BYTES + 1)
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=30) as response:
+                    raw = response.read(_MAX_BOUNDARY_BYTES + 1)
+                break
+            except OSError as error:
+                # The server sometimes times out. Refusals such as 404 are final.
+                if attempt == 2 or getattr(error, "code", 500) < 500:
+                    raise
+                time.sleep(2 * (attempt + 1))
         if len(raw) > _MAX_BOUNDARY_BYTES:
             raise ValueError("BKG Germany boundary exceeds the download limit")
         collection = json.loads(raw)
