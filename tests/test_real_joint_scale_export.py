@@ -137,6 +137,6 @@ def test_real_audio_resume_rejects_a_changed_preparation_contract(tmp_path, monk
     # Change only the preparation dependency identity, leaving all real samples,
     # measured ridges, request and checkpoint files untouched.
     monkeypatch.setattr(automatic, '_digest', changed_preparation_digest)
-    with pytest.raises(ValueError, match='detector changed'):
+    with pytest.raises(ValueError, match='program or its settings changed'):
         automatic._load_audio_checkpoint(output, request, {})
     assert (output / 'resume.json').read_bytes() == saved
