@@ -6,6 +6,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -19,6 +20,7 @@ from .group_merges import (
     read_group_merges, remove_group_merge,
 )
 from .group_reviews import apply_group_review, read_group_reviews
+from .job_summary import list_jobs
 from .jobs import JobManager, TERMINAL
 from .manual_lines import (
     read_manual_lines, remove_manual_line, set_manual_line,
@@ -282,6 +284,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "max_runtime_s": manager.max_runtime_s, "max_pending": manager.max_pending,
                                 "provider_configured": bool(manager.config.get("cache_root") or manager.config.get("flight_indexes")),
                                 "online_enabled": not bool(manager.config.get("offline", True))})
+        if self.command == "GET" and parts == ["api", "jobs"]:
+            limit = (parse_qs(urlsplit(self.path).query).get("limit") or ["20"])[0]
+            if not limit.isascii() or not limit.isdigit() or not 1 <= int(limit) <= 200:
+                raise ValueError("limit must be a whole number from 1 to 200")
+            return self._reply({"jobs": list_jobs(manager.root, int(limit))})
         if self.command == "POST" and parts == ["api", "jobs"]:
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Use a Content-Length upload")
@@ -291,9 +298,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(metadata, dict) or "audio_path" in metadata:
                 raise ValueError("Upload metadata must be a request object without audio_path")
             size = int(self.headers.get("Content-Length", "0"))
-            suffix = Path(self.headers.get("X-Filename", "input.mp3")).suffix
+            # Browsers percent-encode the name because header values are limited to Latin-1.
+            filename = unquote(self.headers.get("X-Filename", ""))
             self.connection.settimeout(30)
-            return self._reply(manager.submit(metadata, self.rfile, size, suffix=suffix), 202)
+            return self._reply(manager.submit(metadata, self.rfile, size, filename=filename,
+                                              suffix=Path(filename).suffix or ".mp3"), 202)
         if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
             job_id = parts[2]
             if self.command == "GET" and len(parts) == 3:
@@ -523,10 +532,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(files("dopplergeist.web").joinpath(asset))
         raise KeyError("Unknown endpoint")
 
+    def _byte_range(self, size):
+        """Return the one byte range that was requested, or None for the whole file.
+
+        Media players need ranges to seek. Other forms of the header may be ignored.
+        """
+        match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", self.headers.get("Range", "").strip())
+        if not match or "If-Range" in self.headers or not any(match.groups()):
+            return None
+        first, last = match.groups()
+        if not first:
+            return max(0, size - int(last)), size
+        if last and int(last) < int(first):
+            return None
+        return int(first), min(size, int(last) + 1) if last else size
+
     def _file(self, path, download=False):
-        self.send_response(200)
+        size = path.stat().st_size
+        requested = self._byte_range(size)
+        start, end = requested or (0, size)
+        if requested and start >= end:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        self.send_response(206 if requested else 200)
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Type", mimetypes.guess_type(str(path))[0] or "application/octet-stream")
-        self.send_header("Content-Length", str(path.stat().st_size))
+        self.send_header("Content-Length", str(end - start))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
@@ -534,8 +569,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{path.name.replace(chr(34), "")}"')
         self.end_headers()
         with path.open("rb") as source:
-            while block := source.read(1024*1024):
+            source.seek(start)
+            while block := source.read(min(1024*1024, end - start)):
                 self.wfile.write(block)
+                start += len(block)
 
     def _handle(self):
         try:
@@ -543,7 +580,8 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError as exc:
             self._reply({"error": str(exc)}, 403)
         except KeyError as exc:
-            self._reply({"error": str(exc)}, 404)
+            # str() of a KeyError adds quotation marks around the message.
+            self._reply({"error": str(exc.args[0] if exc.args else "Not found")}, 404)
         except OverflowError as exc:
             self._reply({"error": str(exc)}, 429)
         except (ValueError, TimeoutError) as exc:

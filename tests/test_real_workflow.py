@@ -18,16 +18,18 @@ import pytest
 
 from dopplergeist.discovery import DiscoverySettings, _write_event_media
 from dopplergeist.event_audio import _load_high_rate, generate_event_image
+from dopplergeist.job_summary import clean_filename, list_jobs, result_lines
 from dopplergeist.jobs import JobManager
 from dopplergeist.service import JobServer
 
 RECORDING = gzip.decompress(
     (Path(__file__).parent / "fixtures/real_lowrate_piston_1000hz.wav.gz").read_bytes())
+NAME = "Überflug am Morgen.wav"
 
 
 def analyze(manager, request=None):
     queued = manager.submit(request or {"schema_version": 1}, io.BytesIO(RECORDING),
-                            len(RECORDING), suffix=".wav")
+                            len(RECORDING), suffix=".wav", filename=NAME)
     return manager.wait(queued["job_id"])
 
 
@@ -190,3 +192,72 @@ def test_cli_measures_again_when_the_saved_audio_cannot_be_verified(service, tmp
     assert "resumed_from" not in saved(directory, "provenance.json")
     assert saved(directory, "request.json")["search"] == {"coverage": "conus", "bounds_wsen": [-100.0, 40.0, -99.0, 41.0]}
     assert [event["ridge"] for event in result["events"]] == [event["ridge"] for event in first["events"]]
+    # Progress goes to stderr, so the piped JSON stays clean.
+    assert "Discovering acoustic events." in run.stderr
+
+
+def test_jobs_are_listed_by_their_file_name(service):
+    server, first = service
+    status, _, body = call(server, "GET", "/api/jobs?limit=200")
+    listed = {job["job_id"]: job for job in json.loads(body)["jobs"]}
+    assert status == 200
+    job = listed[first["job_id"]]
+    assert (job["filename"], job["status"], job["duration_s"]) == (NAME, "needs_input", first["recording"]["duration_s"])
+    assert "time_window" not in job and "events" not in job
+    assert json.loads(call(server, "GET", f"/api/jobs/{first['job_id']}")[2])["filename"] == NAME
+    again = server.manager.wait(server.manager.search_again(first["job_id"], time_window=WINDOW)["job_id"])
+    newest = json.loads(call(server, "GET", "/api/jobs?limit=1")[2])["jobs"]
+    assert [(job["job_id"], job["filename"], job["source_job_id"]) for job in newest] == [
+        (again["job_id"], NAME, first["job_id"])]
+    assert call(server, "GET", "/api/jobs?limit=0")[0] == 400
+
+
+def test_terminal_summary_names_the_next_command(service):
+    _, first = service
+    text = "\n".join(result_lines(first, filename=NAME, jobs="my jobs"))
+    assert NAME in text and f"Curves: {len(first['events'])} in" in text
+    assert f"dopplergeist search {first['job_id']} --jobs 'my jobs' --start-utc" in text
+
+
+@pytest.mark.parametrize(("name", "shown"), [
+    ("C:\\sound\\flyover.wav", "flyover.wav"), ("../../etc/passwd", "passwd"),
+    ("a\r\nb\x1b[2J.mp3", "ab[2J.mp3"), ("Überflug 3.m4a", "Überflug 3.m4a"), ("dir/", None), (None, None),
+])
+def test_file_names_are_reduced_to_a_safe_label(name, shown):
+    assert clean_filename(name) == shown
+
+
+def test_audio_can_be_read_in_ranges(service):
+    server, first = service
+    path = f"/api/jobs/{first['job_id']}/artifacts/input.wav"
+    status, headers, whole = call(server, "GET", path)
+    assert (status, whole, headers["Accept-Ranges"]) == (200, RECORDING, "bytes")
+    size = len(RECORDING)
+    for requested, start, end in (("bytes=0-0", 0, 1), ("bytes=1000-", 1000, size), ("bytes=-44", size - 44, size),
+                                  (f"bytes=100-{size * 2}", 100, size)):
+        status, headers, body = call(server, "GET", path, headers={"Range": requested})
+        assert (status, body) == (206, RECORDING[start:end])
+        assert headers["Content-Range"] == f"bytes {start}-{end - 1}/{size}"
+    assert call(server, "GET", path, headers={"Range": f"bytes={size}-"})[0] == 416
+    assert call(server, "GET", path, headers={"Range": "bytes=5-2"})[0] == 200
+
+
+def test_unknown_job_message_has_no_extra_quotes(service):
+    server, _ = service
+    assert json.loads(call(server, "GET", f"/api/jobs/{'0' * 32}")[2]) == {"error": "Unknown job"}
+
+
+def test_one_damaged_job_does_not_hide_the_others(service, tmp_path):
+    server, first = service
+    jobs = tmp_path / "jobs"
+    shutil.copytree(server.manager.directory(first["job_id"]), jobs / first["job_id"])
+    damaged = jobs / ("1" * 32)
+    damaged.mkdir()
+    (damaged / "result.json").write_text('{"status": "needs_')
+    manager = JobManager(jobs)
+    try:
+        assert manager.get(first["job_id"])["status"] == "needs_input"
+        assert {job["job_id"]: job["status"] for job in list_jobs(jobs)} == {
+            first["job_id"]: "needs_input", damaged.name: "unreadable"}
+    finally:
+        manager.close()

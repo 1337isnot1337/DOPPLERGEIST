@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import shlex
+import shutil
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
@@ -117,14 +118,60 @@ def requested_area(args, saved):
     return area
 
 
-def finish_job(manager, queued, jobs):
-    print(f"Job {queued['job_id']} started. Monitor: dopplergeist job {queued['job_id']} "
-          f"--jobs {shlex.quote(str(jobs))} --watch",file=sys.stderr,flush=True)
-    print_terminal_result(manager.wait(queued["job_id"]))
+def add_json_argument(command):
+    command.add_argument("--json",action="store_true",
+                         help="Print the complete result as JSON; this is the default when the output is not a terminal")
 
 
-def print_terminal_result(result):
-    print(json.dumps(result, indent=2))
+def progress_reporter():
+    """Return a callback that shows a job's progress on stderr.
+
+    A terminal gets one line that is updated in place. A log gets a line for
+    each new stage, and every 30 seconds while the message changes.
+    """
+    started=time.monotonic()
+    shown={"stage":None,"text":None,"time":started}
+    live=sys.stderr.isatty()
+
+    def report(value):
+        if value["status"] not in {"queued","running"}:
+            if live and shown["text"]:
+                print("\r\x1b[K",end="",file=sys.stderr,flush=True)
+                shown["text"]=None
+            return
+        now=time.monotonic()
+        text=value.get("message") or value.get("stage") or value["status"]
+        if value["status"]=="running" and "progress" in value:
+            text=f"{value['progress']:4.0%}  {text}"
+        if live:
+            line=f"[{now-started:4.0f} s] {text}"
+            print("\r\x1b[K"+line[:shutil.get_terminal_size().columns-1],end="",file=sys.stderr,flush=True)
+        elif text!=shown["text"] and (value.get("stage")!=shown["stage"] or now-shown["time"]>=30):
+            print(f"[{now-started:4.0f} s] {text}",file=sys.stderr,flush=True)
+            shown["time"]=now
+        else:
+            return
+        shown.update(stage=value.get("stage"),text=text)
+    return report
+
+
+def finish_job(manager, job_id, args):
+    print(f"Job {job_id} started. Monitor: dopplergeist job {job_id} "
+          f"--jobs {shlex.quote(str(args.jobs))} --watch",file=sys.stderr,flush=True)
+    print_terminal_result(manager.wait(job_id,on_status=progress_reporter()),args)
+
+
+def print_result(result, args):
+    from .job_summary import input_info, result_lines
+    if args.json or not sys.stdout.isatty():
+        print(json.dumps(result, indent=2))
+    else:
+        saved=input_info(Path(args.jobs)/result["job_id"])
+        print("\n".join(result_lines(result,filename=saved.get("filename"),jobs=args.jobs)))
+
+
+def print_terminal_result(result, args):
+    print_result(result, args)
     if result.get("status") == "failed":
         raise SystemExit(1)
     if result.get("status") == "cancelled":
@@ -156,6 +203,7 @@ def main():
     analyze=sub.add_parser("analyze",help="Automatically locate aircraft audio, or explain insufficient evidence")
     analyze.add_argument("audio")
     add_search_arguments(analyze)
+    add_json_argument(analyze)
     analyze.add_argument("--plot-event-details",action="store_true",
                          help="Also save a spectrogram image for every measured curve; the browser draws them on demand")
     analyze.add_argument("--max-upload-mb",type=positive_int,default=100,help="Maximum recording size in MiB (default: 100)")
@@ -165,6 +213,11 @@ def main():
                                       "saved time, area and operator configuration.")
     search.add_argument("job_id",type=job_identifier)
     add_search_arguments(search)
+    add_json_argument(search)
+    listing=sub.add_parser("jobs",help="List saved analyses, newest first")
+    listing.add_argument("--jobs",default="jobs",help="Persistent job directory")
+    listing.add_argument("--limit",type=positive_int,default=20,help="Number of jobs to show (default: 20)")
+    add_json_argument(listing)
     serve=sub.add_parser("serve",help="Launch the local MP3 upload interface and job API")
     serve.add_argument("--jobs",default="jobs")
     serve.add_argument("--config",help="Operator provider/cache/search configuration JSON")
@@ -179,6 +232,7 @@ def main():
     job.add_argument("--jobs",default="jobs")
     job.add_argument("--watch",action="store_true",help="Watch local checkpoints until the job stops")
     job.add_argument("--interval",type=positive_runtime,default=10,help="Watch interval in seconds")
+    add_json_argument(job)
     cancel=sub.add_parser("cancel",help="Request cancellation of a managed job")
     cancel.add_argument("job_id",type=job_identifier)
     cancel_target=cancel.add_mutually_exclusive_group()
@@ -190,6 +244,7 @@ def main():
     resume.add_argument("--jobs",default="jobs")
     resume.add_argument("--server-url",help="Base URL of the service managing this job")
     resume.add_argument("--max-runtime",type=positive_runtime,default=3600)
+    add_json_argument(resume)
     args=parser.parse_args()
     if args.command in {"analyze", "search", "serve"}:
         try:
@@ -257,10 +312,10 @@ def main():
         try:
             try:
                 with audio.open("rb") as source:
-                    queued=manager.submit(request,source,audio_size,suffix=audio.suffix)
+                    queued=manager.submit(request,source,audio_size,suffix=audio.suffix,filename=audio.name)
             except (OSError, ValueError, OverflowError) as exc:
                 parser.error(f"Could not submit recording: {exc}")
-            finish_job(manager,queued,args.jobs)
+            finish_job(manager,queued["job_id"],args)
         finally:
             manager.close()
     elif args.command=="search":
@@ -280,9 +335,16 @@ def main():
                 queued=manager.search_again(args.job_id,time_window=window,search=requested_area(args,saved["search"]))
             except (KeyError, OSError, OverflowError, ValueError) as exc:
                 parser.error(f"Could not search job {args.job_id} again: {exc}")
-            finish_job(manager,queued,args.jobs)
+            finish_job(manager,queued["job_id"],args)
         finally:
             manager.close()
+    elif args.command=="jobs":
+        from .job_summary import job_table, list_jobs
+        listed=list_jobs(args.jobs,args.limit)
+        if args.json or not sys.stdout.isatty():
+            print(json.dumps({"jobs":listed},indent=2))
+        else:
+            print("\n".join(job_table(listed)) if listed else f"No saved jobs in {Path(args.jobs).resolve()}")
     elif args.command=="job":
         from .jobs import read_json, status_for_display
         directory=Path(args.jobs)/args.job_id
@@ -372,7 +434,7 @@ def main():
         except KeyboardInterrupt:
             print("Stopped watching; the job continues.",file=sys.stderr)
             raise SystemExit(130)
-        print(json.dumps(value,indent=2))
+        print_result(value,args)
     elif args.command=="cancel":
         if args.jobs is not None:
             from .jobs import request_local_cancel
@@ -395,7 +457,7 @@ def main():
             parser.error(f"Could not open job store: {exc}")
         try:
             manager.resume(args.job_id)
-            print_terminal_result(manager.wait(args.job_id))
+            finish_job(manager,args.job_id,args)
         except (KeyError, OSError, OverflowError, ValueError) as exc:
             parser.error(f"Could not resume job {args.job_id}: {exc}")
         finally:

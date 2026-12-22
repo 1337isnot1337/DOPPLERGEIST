@@ -164,24 +164,25 @@ async function api(path, options) {
   if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
   return value;
 }
-function remember(id) {
-  try {
-    const recent = JSON.parse(localStorage.getItem('dopplergeist-jobs') || '[]');
-    localStorage.setItem('dopplergeist-jobs', JSON.stringify([id, ...recent.filter(x => x !== id)].slice(0, 8)));
-    renderRecent();
-  } catch (_) { /* Private browser storage may be disabled. */ }
-}
-function renderRecent() {
-  try {
-    const ids = JSON.parse(localStorage.getItem('dopplergeist-jobs') || '[]');
-    $('recent').replaceChildren();
-    for (const id of ids) {
-      if (!/^[0-9a-f]{32}$/.test(id)) continue;
-      const li = node('li'); const a = node('a', id.slice(0, 12)); a.href = `/?job=${id}`;
-      li.append(a); $('recent').append(li);
-    }
-    $('recent-panel').hidden = !$('recent').children.length;
-  } catch (_) { /* Optional recent-job links. */ }
+const STATUS_TEXT = {queued: 'Waiting in queue', running: 'Running', needs_input: 'Needs input', succeeded: 'Location supported',
+  inconclusive: 'Inconclusive', failed: 'Failed', cancelled: 'Cancelled', unreadable: 'Unreadable'};
+
+async function renderRecent() {
+  let jobs;
+  try { ({jobs} = await api('/api/jobs?limit=12')); }
+  catch (_) { return; /* The list is optional. Other requests report a lost connection. */ }
+  $('recent').replaceChildren(...jobs.map(job => {
+    const item = node('li'), link = node('a', job.filename || `Job ${job.job_id.slice(0, 12)}`);
+    link.href = `/?job=${job.job_id}`;
+    if (job.job_id === activeJob) link.setAttribute('aria-current', 'page');
+    const details = [STATUS_TEXT[job.status] || job.status];
+    if (job.submitted_at) details.push(new Date(job.submitted_at).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}));
+    if (job.duration_s) details.push(formatDuration(job.duration_s));
+    details.push(job.time_window ? `recorded ${job.time_window.start_utc.slice(0, 16).replace('T', ' ')} UTC` : 'no recording time');
+    item.append(link, node('span', details.join(' · ')));
+    return item;
+  }));
+  $('recent-panel').hidden = !jobs.length;
 }
 function renderArtifacts(id, items, status) {
   artifactJob = id; artifactPaths = new Set(items.map(item => item.path));
@@ -553,11 +554,13 @@ function leaveJob() {
 }
 
 function render(value) {
+  const changed = renderedJob?.job_id !== value.job_id || renderedJob.status !== value.status;
   renderedJob = value;
+  if (changed) void renderRecent();
   setJobMode(true);
   $('empty').hidden = true; $('job').hidden = false;
-  $('job-id').textContent = `JOB ${value.job_id.slice(0, 12)}`;
-  $('job-id').title = value.job_id;
+  $('job-id').textContent = value.filename || `JOB ${value.job_id.slice(0, 12)}`;
+  $('job-id').title = `Job ${value.job_id}`;
   $('status').textContent = value.status.replaceAll('_', ' ');
   $('stage').textContent = stageLabel(value);
   const progress = $('progress');
@@ -3257,7 +3260,7 @@ function selectJob(id) {
   resetEvidence();
   eventsSignature = '';
   history.replaceState(null, '', `/?job=${encodeURIComponent(id)}`);
-  remember(id); poll(id);
+  poll(id);
 }
 const defaultFileLabel = $('file-label').textContent;
 $('audio').addEventListener('change', () => {
@@ -3294,7 +3297,7 @@ $('upload-form').addEventListener('submit', async event => {
   const requestMetadata = JSON.stringify(request).replace(/[^\x20-\x7e]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
   $('submit').disabled = true;
   try {
-    const value = await api('/api/jobs', {method: 'POST', headers: {'Content-Type': 'application/octet-stream', 'X-Dopplergeist-Request': requestMetadata, 'X-Filename': 'input.' + (file.name.split('.').pop() || 'mp3').replace(/[^a-z0-9]/gi, '')}, body: file});
+    const value = await api('/api/jobs', {method: 'POST', headers: {'Content-Type': 'application/octet-stream', 'X-Dopplergeist-Request': requestMetadata, 'X-Filename': encodeURIComponent(file.name)}, body: file});
     render(value); selectJob(value.job_id);
   } catch (error) { $('upload-error').textContent = error.message; }
   finally { $('submit').disabled = false; }
