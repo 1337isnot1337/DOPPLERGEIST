@@ -7,6 +7,7 @@ from scipy import ndimage, signal, optimize
 from scipy.fft import rfft
 from scipy.interpolate import PchipInterpolator
 from dopplergeist import discovery as baseline
+from dopplergeist.audio import band_power
 
 
 def local_median(image):
@@ -246,18 +247,22 @@ def dp_front(recording, variant):
             step = round(hop * recording.metadata['sample_rate_hz'])
             if len(data) < n:
                 continue
+            # The low band and its peak search end below low_top. The broad high band
+            # has its own background and, in dense variants, reads only 0.5 s windows.
+            top, low_top = min(8200.0, source_limit), 1.01 * 1600.0 + 4 / window
+            if dense and broad and window != 0.5:
+                top = min(top, low_top + 16 / window)
             if 'reassigned' in variant:
                 f, t, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+                keep = (f >= 10) & (f <= top)
+                f, p = f[keep], p[keep]
             else:
-                f, t, p = signal.spectrogram(data, fs=recording.metadata['sample_rate_hz'], nperseg=n, noverlap=n - step, window='hann', scaling='density')
-            keep = (f >= 10) & (f <= min(8200.0, source_limit))
-            if np.count_nonzero(keep) < 2:
+                f, t, p = band_power(data, recording.metadata['sample_rate_hz'], n, step, 10, top)
+            if len(f) < 2:
                 continue
-            f = f[keep]
-            db = 10 * np.log10(np.maximum(p[keep], 1e-30))
+            db = 10 * np.log10(np.maximum(p, 1e-30))
             t = t + start
-            # The low band and its peak search end here; the broad high band has its own background.
-            low_rows = int(np.searchsorted(f, 1.01 * 1600.0 + 4 / window)) if broad else len(f)
+            low_rows = int(np.searchsorted(f, low_top)) if broad else len(f)
             local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
                 high = min(high, source_limit)

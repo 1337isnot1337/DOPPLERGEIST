@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy import ndimage, optimize, signal
 
-from .audio import Spectrum
+from .audio import Spectrum, band_power
 from .contracts import validate_event
 from .doppler_shape import classify_event, classify_group
 
@@ -57,15 +57,12 @@ def _spectrum(data, sr, start, settings, *, source_nyquist_hz=None):
     n, hop = round(sr * settings.window_s), round(sr * settings.hop_s)
     if len(data) < n:
         return None
-    f, t, power = signal.spectrogram(data, fs=sr, window="hann", nperseg=n,
-                                    noverlap=n - hop, nfft=n, scaling="density")
     upper = min(settings.max_frequency_hz, sr * 0.48)
     if source_nyquist_hz is not None:
         upper = min(upper, source_nyquist_hz)
-    keep = (f >= settings.min_frequency_hz) & (f <= upper)
-    if np.count_nonzero(keep) < 2:
+    f, t, power = band_power(data, sr, n, hop, settings.min_frequency_hz, upper)
+    if len(f) < 2:
         return None
-    f, power = f[keep], power[keep]
     db = 10 * np.log10(power + np.finfo(np.float32).tiny)
     whitened = db - np.median(db, axis=1, keepdims=True)
     contiguous_columns = (
