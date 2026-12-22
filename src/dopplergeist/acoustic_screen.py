@@ -5,6 +5,7 @@ import sys
 import numpy as np
 
 from .matching import _frequency_scale, _ridge_fit_cache
+from . import native_screen
 
 
 def ridge_trial_rejections(measurement, event, factors, emissions, *, score_floor=None, group_count=None):
@@ -108,7 +109,9 @@ def _cached_loss_lower_bounds(times, ridge, weight, factors, emissions, sigma, f
     # Layout affects reduction order. Keys retain input bytes and layout, but
     # never the much larger propagation arrays themselves. Parameters have
     # already been converted to Python floats; misses validate their domain.
-    key = (_validated_loss_lower_bounds, _loss_lower_bounds,
+    key = (_validated_loss_lower_bounds, _loss_lower_bounds, _loss_lower_bounds_numpy,
+           native_screen.try_loss_lower_bounds, native_screen._native,
+           getattr(native_screen._native, "loss_lower_bounds", None),
            tuple(value.hex() for value in (sigma, fraction, low, high)),
            tuple((value.dtype.str, value.shape, value.strides, value.flags.aligned,
                   hashlib.sha256(value if value.flags.c_contiguous else value.tobytes()).digest()) for value in arrays))
@@ -151,6 +154,15 @@ def _cached_loss_lower_bounds(times, ridge, weight, factors, emissions, sigma, f
 
 def _loss_lower_bounds(times, ridge, weight, factors, emissions, sigma, fraction, high):
     """Compute the existing dual bound without any candidate retention floor."""
+    evidence = native_screen.try_loss_lower_bounds(
+        times, ridge, weight, factors, emissions, sigma, fraction, high)
+    if evidence is not None:
+        return evidence
+    return _loss_lower_bounds_numpy(times, ridge, weight, factors, emissions, sigma, fraction, high)
+
+
+def _loss_lower_bounds_numpy(times, ridge, weight, factors, emissions, sigma, fraction, high):
+    """Reference arithmetic for unsupported native inputs and regression checks."""
     _, first = np.unique(times, return_index=True)
     first = np.sort(first)
     count = min(48, len(first))
@@ -197,4 +209,7 @@ def _loss_lower_bounds(times, ridge, weight, factors, emissions, sigma, fraction
 
 
 _CANONICAL_SCREEN_FUNCTIONS = (ridge_trial_rejections, _cached_loss_lower_bounds,
-                             _validated_loss_lower_bounds, _loss_lower_bounds, _frequency_scale)
+                             _validated_loss_lower_bounds, _loss_lower_bounds, _frequency_scale,
+                             _loss_lower_bounds_numpy, native_screen.try_loss_lower_bounds,
+                             native_screen._native,
+                             getattr(native_screen._native, "loss_lower_bounds", None))

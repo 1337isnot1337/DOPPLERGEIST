@@ -797,7 +797,9 @@ def discover_events(recording, *, output_dir=None, settings=None, plot_summary=T
         if high_rate.metadata["source_sha256"] != recording.metadata["source_sha256"]:
             raise ValueError("Audio source changed between intake and discovery")
         report("tracking_ridges")
-        result = discover(recording, output, "ridge_dp_accel_broad_final_v25", aux_recording=high_rate)
+        result = discover(recording, output, "ridge_dp_accel_broad_final_v25",
+                          progress=lambda done, total: report("tracking_ridges", done_s=done, duration_s=total),
+                          aux_recording=high_rate)
         report("grouping_proposals")
         tracks = {event["event_id"]: event for event in result["raw_events"]}
         tracks.update({event["event_id"]: event for event in result["verified_tracks"]})

@@ -31,7 +31,8 @@ def cache_stats():
 def _canonical():
     # Import inside the call so direct imports of the helper introduce no
     # search/matching initialization cycle. Originals live in their providers.
-    from . import acoustic_screen, batch_ridge, geometry, matching, native_acoustic, search
+    from . import (acoustic_screen, batch_ridge, geometry, matching, native_acoustic, native_clock_grid,
+                   native_screen, search, unsupported_fits)
 
     current = (matching.fit_ridge, matching._fit_ridge_uncached,
                matching._iter_acoustic_trials, matching._source_fit,
@@ -45,14 +46,25 @@ def _canonical():
              batch_ridge._fit_ridge_uncached)
     screen = (acoustic_screen.ridge_trial_rejections, acoustic_screen._cached_loss_lower_bounds,
               acoustic_screen._validated_loss_lower_bounds, acoustic_screen._loss_lower_bounds,
-              acoustic_screen._frequency_scale)
+              acoustic_screen._frequency_scale, acoustic_screen._loss_lower_bounds_numpy,
+              native_screen.try_loss_lower_bounds, native_screen._native,
+              getattr(native_screen._native, "loss_lower_bounds", None))
+    decisions = (native_screen.try_trial_decisions, native_screen._native,
+                 getattr(native_screen._native, "loss_lower_bounds", None),
+                 getattr(native_screen._native, "apply_trial_decisions", None))
     track = tuple(getattr(geometry.Track, name) for name in _TRACK_METHODS)
     track += (geometry._try_native_acoustic, geometry._packed_kinematics)
     ceiling = (search._association_event_ceiling, search._association_event_ceiling_uncached,
                search._ridge_trial_classification)
+    incomplete = (unsupported_fits.incomplete_acoustic_rows, unsupported_fits.incomplete_ridge_fit)
+    grid = (native_clock_grid.canonical_backend, native_clock_grid.try_unique_receive_grid)
     groups = ((current, getattr(matching, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (batch, getattr(batch_ridge, "_CANONICAL_PREFIX_FUNCTIONS", ())),
               (screen, acoustic_screen._CANONICAL_SCREEN_FUNCTIONS),
+              (decisions, (native_screen._CANONICAL_DECISION_FUNCTIONS[0],
+                           *native_screen._CANONICAL_DECISION_NATIVE)),
+              (incomplete, unsupported_fits._CANONICAL_FUNCTIONS),
+              (grid, native_clock_grid._CANONICAL_FUNCTIONS),
               (track, geometry._CANONICAL_ACOUSTIC_FUNCTIONS),
               (ceiling, search._CANONICAL_CEILING_FUNCTIONS))
     return (all(len(now) == len(original) and all(a is b for a, b in zip(now, original))
@@ -67,6 +79,14 @@ def _canonical():
             and batch_ridge._fit_ridge_uncached is matching._CANONICAL_SCALAR_FITTER
             and matching._native_validate_ridge_events is matching._CANONICAL_NATIVE_EVENT_VALIDATOR
             and search._native_validate_ridge_events is matching._CANONICAL_NATIVE_EVENT_VALIDATOR
+            and matching.association_score is matching._CANONICAL_ASSOCIATION_SCORE
+            and matching._receive_grid is matching._CANONICAL_RECEIVE_GRID
+            and native_clock_grid._native is native_clock_grid._CANONICAL_NATIVE[0]
+            and getattr(native_clock_grid._native, "unique_receive_grid", None)
+                is native_clock_grid._CANONICAL_NATIVE[1]
+            and all(current is original for current, original in zip(
+                (search._ridge_result, search._association_trial_bound),
+                search._CANONICAL_PACKED_RESULT_FUNCTIONS))
             and getattr(matching._native_ridge_module, "valid_ridge_events", None)
                 is matching._CANONICAL_NATIVE_EVENT_VALIDATOR
             and native_acoustic._native is native_acoustic._CANONICAL_NATIVE
@@ -226,3 +246,43 @@ def request(tracks, events, measurements, observer, starts, c, acoustic_batches,
     common = (observer_key, starts_key, type(c), c, score_floor.hex(), len(events),
               use_dual, legacy_first_batch, arguments["max_samples"])
     return _Request(owner, common, tuple(pairs), tracks)
+
+
+def _fresh_request_functions(measurements):
+    """Recognize the private, callback-free request/lookup implementation.
+
+    A packed traversal can prepare and immediately consume this request inside
+    one function. Requests passed in from outside that function retain a full
+    revalidation, so changed hooks, policies or snapshots cannot reuse a proof.
+    """
+    from . import matching, scoring_inputs
+
+    current = (request, _canonical, _array_key, _Request, _Request.__init__, _Request.lookup,
+               _PrefixMemo, _PrefixMemo.__init__, _PrefixMemo.trim, _fresh_request_functions)
+    if any(now is not original for now, original in zip(current, _CANONICAL_REQUEST_FUNCTIONS)):
+        return False
+    proof = (scoring_inputs._prepared_score_tokens, scoring_inputs._prepared_score_input,
+             scoring_inputs._PreparedScoreInput.current, scoring_inputs._canonical_functions)
+    if (any(now is not original for now, original in zip(proof, scoring_inputs._CANONICAL_TOKEN_PROOF))
+            or matching._prepared_score_tokens is not scoring_inputs._CANONICAL_TOKEN_PROOF[0]
+            or matching._prepared_score_input is not scoring_inputs._CANONICAL_TOKEN_PROOF[1]
+            or type(measurements) not in (list, tuple)):
+        return False
+    owner = matching._ridge_fit_cache.get()
+    if (type(owner) is not matching._RidgeFitCache or type(owner.score_inputs) is not dict
+            or any(type(getattr(owner, name)) is not OrderedDict
+                   for name in ("acoustic_entries", "screen_entries"))
+            or any(type(getattr(owner, name)) is not int for name in
+                   ("max_entries", "acoustic_limit", "acoustic_bytes", "screen_limit", "screen_bytes"))):
+        return False
+    for measurement in measurements:
+        private = owner.score_inputs.get(id(measurement))
+        if type(private) is not scoring_inputs._PreparedScoreInput or "current" in private.__dict__:
+            return False
+    memo = getattr(owner, "prefix_memo", None)
+    return memo is None or (type(memo) is _PrefixMemo and type(memo.entries) is OrderedDict
+                            and type(memo.size) is int and "trim" not in memo.__dict__)
+
+
+_CANONICAL_REQUEST_FUNCTIONS = (request, _canonical, _array_key, _Request, _Request.__init__, _Request.lookup,
+                                _PrefixMemo, _PrefixMemo.__init__, _PrefixMemo.trim, _fresh_request_functions)

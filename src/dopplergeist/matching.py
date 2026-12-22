@@ -75,6 +75,8 @@ _native_validate_ridge_events = getattr(_native_ridge_module, "valid_ridge_event
 _CANONICAL_NATIVE_EVENT_VALIDATOR = _native_validate_ridge_events
 _native_fit_irls_batch = getattr(_native_ridge_module, "fit_irls_batch", None)
 _CANONICAL_NATIVE_FIT_IRLS = _native_fit_irls
+_native_fit_diagnostics = getattr(_native_ridge_module, "fit_diagnostics", None)
+_CANONICAL_NATIVE_DIAGNOSTICS = _native_fit_diagnostics
 
 _NATIVE_RIDGE_ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
@@ -85,6 +87,24 @@ class RidgeTimes:
 
 
 _ridge_fit_cache = ContextVar("ridge_fit_cache", default=None)
+
+
+_CANONICAL_GRID_NUMPY = (np.unique, np.add, np.frombuffer)
+
+
+def _receive_grid(starts, times):
+    """Deduplicate the complete original clock/sample grid, with exact inverse."""
+    from .native_clock_grid import try_unique_receive_grid
+
+    grid = try_unique_receive_grid(starts, times)
+    if grid is not None:
+        return grid[0], grid[1], (len(starts), len(times))
+    receive = starts[:, None] + times[None, :]
+    unique, inverse = np.unique(receive, return_inverse=True)
+    return unique, inverse, receive.shape
+
+
+_CANONICAL_RECEIVE_GRID = _receive_grid
 
 
 def _fit_argument_key(value):
@@ -155,11 +175,10 @@ class _RidgeFitCache:
             self.acoustic_entries.move_to_end(key)
             _, factors, emissions, _ = self.acoustic_entries[key]
             return factors.copy(), emissions.copy()
-        receive = starts[:, None] + times[None, :]
-        unique, inverse = np.unique(receive, return_inverse=True)
+        unique, inverse, shape = _receive_grid(starts, times)
         factors, emissions, _ = track.acoustic(unique, observer, c)
-        factors = factors[inverse].reshape(receive.shape)
-        emissions = emissions[inverse].reshape(receive.shape)
+        factors = factors[inverse].reshape(shape)
+        emissions = emissions[inverse].reshape(shape)
         size = factors.nbytes + emissions.nbytes + starts.nbytes + times.nbytes + 512
         if key is not None and size <= self.acoustic_limit:
             while self.acoustic_bytes + size > self.acoustic_limit:
@@ -825,10 +844,9 @@ def _iter_acoustic_trials(tracks, measurements, observer, starts, c=343.0, max_s
         try:
             cache = _ridge_fit_cache.get()
             if cache is None or cache.acoustic_limit <= 0:
-                receive = starts[:, None] + times[measured][None, :]
-                unique, inverse = np.unique(receive, return_inverse=True)
+                unique, inverse, shape = _receive_grid(starts, times[measured])
                 factor, emission, _ = track.acoustic(unique, observer, c)
-                batch = factor[inverse].reshape(receive.shape), emission[inverse].reshape(receive.shape)
+                batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
             else:
                 batch = cache.acoustic_batch(track, observer, starts, times[measured], c)
         except AcousticSupportError:
@@ -1172,6 +1190,7 @@ def profile_candidate(candidate, tracks, events, measurements, terrain, *,
 _CANONICAL_SCORE_INPUT_FUNCTIONS = (_frequency_scale, _ridge_fit_inputs,
                                    _prepare_ridge_fit_inputs, _fit_argument_key)
 _CANONICAL_FIT_RIDGE = fit_ridge
+_CANONICAL_ASSOCIATION_SCORE = association_score
 _CANONICAL_SCALAR_FITTER = _fit_ridge_uncached
 _CANONICAL_ACOUSTIC_TRIALS = _iter_acoustic_trials
 _CANONICAL_NATIVE_IRLS = _native_fit_irls

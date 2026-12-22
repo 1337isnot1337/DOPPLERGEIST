@@ -1,20 +1,44 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <math.h>
+#include <fenv.h>
+#include <float.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define DG_HAVE_SSE2 1
+#else
+#define DG_HAVE_SSE2 0
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define DG_HAVE_AVX2_TARGET 1
+#else
+#define DG_HAVE_AVX2_TARGET 0
+#endif
+
 typedef struct {
-    PyObject *validation_keys[16];
+    PyObject *validation_keys[17];
     unsigned long long scalar_calls, scalar_successes;
     unsigned long long batch_calls, batch_rows, batch_successful_rows;
+    unsigned long long acoustic_batch_calls, acoustic_batch_rows;
+    unsigned long long acoustic_fitted_rows, acoustic_incomplete_rows;
+    unsigned long long irls_iterations;
 } RidgeModuleState;
+
+typedef struct {
+    unsigned long long iterations;
+} FitWork;
 
 static const char *validation_names[] = {
     "support_fraction", "score", "f0_hz", "source_drift_hz", "source_drift_hz_s",
     "source_reference_emission_time_s", "source_span_s", "drift_bound_hz", "rmse_hz",
     "outlier_fraction", "sample_count", "independent_sample_count", "optimizer_success",
-    "f0_range_hz", "quality", "source_drift_fraction"
+    "f0_range_hz", "quality", "source_drift_fraction", "drift_at_bound"
 };
 
 static int
@@ -86,158 +110,127 @@ scalar_square(double value)
     return pow(value, exponent);
 }
 
-static void
-source_fit(const Py_buffer *factor, const Py_buffer *u, const Py_buffer *y,
-           const double *effective, double *scratch, Py_ssize_t count,
-           double lower, double upper, double cap, double prior,
-           double *f0, double *drift)
-{
-    *f0 = NAN;
-    *drift = NAN;
-    double *a_terms = scratch, *r_terms = scratch + count;
-    double *b_terms = scratch + 2 * count, *d_terms = scratch + 3 * count;
-    double *s_terms = scratch + 4 * count;
+/* One arithmetic template serves strided, SSE2 and optional AVX2 rows.
+ * Every SIMD lane retains scalar operation order; reductions remain shared.
+ * AVX2 code is isolated behind a compiler target and runtime CPU check. */
+#define DG_SOURCE_FIT source_fit_strided
+#define DG_FIT_ROW fit_row_strided
+#define DG_VALUE(view, index) at((view), (index))
+#define DG_SIMD 0
+#define DG_TARGET
+#include "_ridge_fit_impl.h"
+#undef DG_SOURCE_FIT
+#undef DG_FIT_ROW
+#undef DG_VALUE
+#undef DG_SIMD
+#undef DG_TARGET
 
-    for (Py_ssize_t i = 0; i < count; ++i) {
-        double fi = at(factor, i), ui = at(u, i), yi = at(y, i);
-        double wi = effective[i], factor2 = fi * fi;
-        double wf = wi * fi, wf2 = wi * factor2;
-        a_terms[i] = wf2;
-        r_terms[i] = wf * yi;
-        if (cap != 0.0) {
-            b_terms[i] = wf2 * ui;
-            d_terms[i] = wf2 * (ui * ui);
-            s_terms[i] = (wf * ui) * yi;
-        }
-    }
-    double a = 0.0 + pairwise_sum(a_terms, count);
-    double r = 0.0 + pairwise_sum(r_terms, count);
-    if (!(a > 0.0) || !isfinite(a) || !isfinite(r) || !isfinite(prior)) return;
-    if (cap == 0.0) {
-        *f0 = clip(r / a, lower, upper);
-        *drift = 0.0;
-        return;
-    }
+#define DG_SOURCE_FIT source_fit_contiguous
+#define DG_FIT_ROW fit_row_contiguous
+#define DG_VALUE(view, index) (((const double *)(view)->buf)[index])
+#define DG_SIMD DG_HAVE_SSE2
+#define DG_TARGET
+#define DG_VECTOR __m128d
+#define DG_LANES 2
+#define DG_LOAD _mm_loadu_pd
+#define DG_STORE _mm_storeu_pd
+#define DG_SET _mm_set1_pd
+#define DG_MUL _mm_mul_pd
+#define DG_ADD _mm_add_pd
+#define DG_SUB _mm_sub_pd
+#define DG_DIV _mm_div_pd
+#define DG_SQRT _mm_sqrt_pd
+#define DG_ANDNOT _mm_andnot_pd
+#define DG_AND _mm_and_pd
+#define DG_MASK _mm_movemask_pd
+#define DG_LE _mm_cmple_pd
+#define DG_GT _mm_cmpgt_pd
+#include "_ridge_fit_impl.h"
+#undef DG_SOURCE_FIT
+#undef DG_FIT_ROW
+#undef DG_VALUE
+#undef DG_SIMD
+#undef DG_TARGET
+#undef DG_VECTOR
+#undef DG_LANES
+#undef DG_LOAD
+#undef DG_STORE
+#undef DG_SET
+#undef DG_MUL
+#undef DG_ADD
+#undef DG_SUB
+#undef DG_DIV
+#undef DG_SQRT
+#undef DG_ANDNOT
+#undef DG_AND
+#undef DG_MASK
+#undef DG_LE
+#undef DG_GT
 
-    double b = 0.0 + pairwise_sum(b_terms, count);
-    double d = (0.0 + pairwise_sum(d_terms, count)) + prior;
-    double s = 0.0 + pairwise_sum(s_terms, count);
-    double determinant = a * d - b * b;
-    if (!(determinant > 0.0) || !isfinite(determinant) ||
-        !isfinite(b) || !isfinite(d) || !isfinite(s)) return;
-    double unconstrained_f = (r * d - s * b) / determinant;
-    double unconstrained_drift = (s * a - r * b) / determinant;
-    if (!isfinite(unconstrained_f) || !isfinite(unconstrained_drift)) return;
-    if (lower <= unconstrained_f && unconstrained_f <= upper && fabs(unconstrained_drift) <= cap) {
-        *f0 = unconstrained_f;
-        *drift = unconstrained_drift;
-        return;
-    }
+#if DG_HAVE_AVX2_TARGET
+#define DG_SOURCE_FIT source_fit_avx2
+#define DG_FIT_ROW fit_row_avx2
+#define DG_VALUE(view, index) (((const double *)(view)->buf)[index])
+#define DG_SIMD 1
+#define DG_TARGET __attribute__((target("avx2")))
+#define DG_VECTOR __m256d
+#define DG_LANES 4
+#define DG_LOAD _mm256_loadu_pd
+#define DG_STORE _mm256_storeu_pd
+#define DG_SET _mm256_set1_pd
+#define DG_MUL _mm256_mul_pd
+#define DG_ADD _mm256_add_pd
+#define DG_SUB _mm256_sub_pd
+#define DG_DIV _mm256_div_pd
+#define DG_SQRT _mm256_sqrt_pd
+#define DG_ANDNOT _mm256_andnot_pd
+#define DG_AND _mm256_and_pd
+#define DG_MASK _mm256_movemask_pd
+#define DG_LE(a, b) _mm256_cmp_pd((a), (b), _CMP_LE_OQ)
+#define DG_GT(a, b) _mm256_cmp_pd((a), (b), _CMP_GT_OQ)
+#include "_ridge_fit_impl.h"
+#undef DG_SOURCE_FIT
+#undef DG_FIT_ROW
+#undef DG_VALUE
+#undef DG_SIMD
+#undef DG_TARGET
+#undef DG_VECTOR
+#undef DG_LANES
+#undef DG_LOAD
+#undef DG_STORE
+#undef DG_SET
+#undef DG_MUL
+#undef DG_ADD
+#undef DG_SUB
+#undef DG_DIV
+#undef DG_SQRT
+#undef DG_ANDNOT
+#undef DG_AND
+#undef DG_MASK
+#undef DG_LE
+#undef DG_GT
 
-    double candidate_f[4] = {lower, upper, 0.0, 0.0};
-    double candidate_drift[4] = {
-        clip((s - b * lower) / d, -cap, cap),
-        clip((s - b * upper) / d, -cap, cap), -cap, cap
-    };
-    candidate_f[2] = clip((r - b * candidate_drift[2]) / a, lower, upper);
-    candidate_f[3] = clip((r - b * candidate_drift[3]) / a, lower, upper);
+#endif
 
-    double best_cost = INFINITY;
-    for (int candidate = 0; candidate < 4; ++candidate) {
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            double fi = at(factor, i), ui = at(u, i), yi = at(y, i);
-            double residual = fi * (candidate_f[candidate] + candidate_drift[candidate] * ui) - yi;
-            double residual2 = residual * residual;
-            scratch[i] = effective[i] * residual2;
-        }
-        double cost = (0.0 + pairwise_sum(scratch, count)) +
-            prior * (candidate_drift[candidate] * candidate_drift[candidate]);
-        if (!isfinite(cost)) {
-            *f0 = NAN;
-            *drift = NAN;
-            return;
-        }
-        if (cost < best_cost) {
-            best_cost = cost;
-            *f0 = candidate_f[candidate];
-            *drift = candidate_drift[candidate];
-        }
-    }
-}
-
-/* One numerical implementation serves scalar and batch entry points. The caller
- * owns the six scratch vectors, so a batch does not allocate them per clock. */
 static int
 fit_row(const Py_buffer *views, Py_ssize_t count, double lower, double upper,
         double cap, double sigma, Py_ssize_t independent_samples,
-        double *effective, double *output)
+        double *effective, double *output, FitWork *work)
 {
-    int valid = 1;
-    for (Py_ssize_t i = 0; i < count; ++i) {
-        double fi = at(&views[0], i), ui = at(&views[1], i);
-        double yi = at(&views[2], i), wi = at(&views[3], i);
-        if (!isfinite(fi) || fi <= 0.0 || !isfinite(ui) || !isfinite(yi) ||
-            !isfinite(wi) || wi <= 0.0) {
-            valid = 0;
-            break;
-        }
-        effective[i] = wi;
-    }
-    if (!valid) return 0;
-
-    double f0 = NAN, drift = NAN, loss = NAN, rmse = NAN, outlier_fraction = NAN;
-    double *scratch = effective + count;
-    double prior = cap == 0.0 ? 0.0 : scalar_square(2.0 * sigma / cap);
-    double loss_scale = 2.0 * scalar_square(sigma);
-    valid = 1;
-    for (int iteration = 0; iteration < 6; ++iteration) {
-        source_fit(&views[0], &views[1], &views[2], effective, scratch, count,
-                   lower, upper, cap, prior, &f0, &drift);
-        if (!isfinite(f0) || !isfinite(drift)) {
-            valid = 0;
-            break;
-        }
-        if (iteration == 5) break;
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            double residual = at(&views[0], i) * (f0 + drift * at(&views[1], i)) - at(&views[2], i);
-            double scaled = residual / sigma;
-            if (!isfinite(residual)) {
-                valid = 0;
-                break;
-            }
-            effective[i] = at(&views[3], i) / sqrt(1.0 + scaled * scaled);
-        }
-        if (!valid) break;
-    }
-    if (valid) {
-        double *loss_terms = scratch, *squared_terms = scratch + count;
-        double *outlier_terms = scratch + 2 * count, *weight_terms = scratch + 3 * count;
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            double residual = at(&views[0], i) * (f0 + drift * at(&views[1], i)) - at(&views[2], i);
-            double wi = at(&views[3], i), scaled = residual / sigma;
-            loss_terms[i] = (loss_scale * (sqrt(1.0 + scaled * scaled) - 1.0)) * wi;
-            squared_terms[i] = (residual * residual) * wi;
-            outlier_terms[i] = fabs(residual) > 3.0 * sigma ? wi : 0.0;
-            weight_terms[i] = wi;
-        }
-        double loss_sum = 0.0 + pairwise_sum(loss_terms, count);
-        double squared_sum = 0.0 + pairwise_sum(squared_terms, count);
-        double outlier_sum = 0.0 + pairwise_sum(outlier_terms, count);
-        double weight_sum = 0.0 + pairwise_sum(weight_terms, count);
-        double penalty = cap ? scalar_square(2.0 * sigma * drift / cap) /
-                               (double)independent_samples : 0.0;
-        loss = loss_sum / weight_sum;
-        rmse = sqrt(squared_sum / weight_sum);
-        outlier_fraction = outlier_sum / weight_sum;
-        loss = -sqrt(loss + penalty);
-        valid = isfinite(loss) && isfinite(rmse) && isfinite(outlier_fraction);
-    }
-    output[0] = loss;
-    output[1] = f0;
-    output[2] = drift;
-    output[3] = rmse;
-    output[4] = outlier_fraction;
-    return valid;
+    int contiguous = FLT_EVAL_METHOD == 0 && fegetround() == FE_TONEAREST;
+    for (int i = 0; contiguous && i < 4; ++i)
+        contiguous = views[i].strides[0] == (Py_ssize_t)sizeof(double) &&
+                     (uintptr_t)views[i].buf % sizeof(double) == 0;
+#if DG_HAVE_AVX2_TARGET
+    if (contiguous && __builtin_cpu_supports("avx2"))
+        return fit_row_avx2(views, count, lower, upper, cap, sigma,
+                            independent_samples, effective, output, work);
+#endif
+    if (contiguous)
+        return fit_row_contiguous(views, count, lower, upper, cap, sigma,
+                                  independent_samples, effective, output, work);
+    return fit_row_strided(views, count, lower, upper, cap, sigma,
+                          independent_samples, effective, output, work);
 }
 
 static PyObject *
@@ -278,10 +271,12 @@ fit_irls(PyObject *self, PyObject *args)
         goto done;
     }
     int valid;
+    FitWork work = {0};
     Py_BEGIN_ALLOW_THREADS
     valid = fit_row(views, count, lower, upper, cap, sigma, independent_samples,
-                    effective, output);
+                    effective, output, &work);
     Py_END_ALLOW_THREADS
+    state->irls_iterations += work.iterations;
     if (valid) {
         ++state->scalar_successes;
         result = Py_BuildValue("(ddddd)", output[0], output[1], output[2], output[3], output[4]);
@@ -400,6 +395,7 @@ fit_irls_batch(PyObject *self, PyObject *args)
     row_views[0].strides = views[0].strides + 1;
     row_views[1].strides = views[1].strides + 1;
     state->batch_rows += (unsigned long long)rows;
+    FitWork work = {0};
     Py_BEGIN_ALLOW_THREADS
     for (Py_ssize_t row = 0; row < rows; ++row) {
         double cap = at(&views[4], row), output[5];
@@ -410,14 +406,288 @@ fit_irls_batch(PyObject *self, PyObject *args)
         row_views[0].buf = (char *)views[0].buf + row * views[0].strides[0];
         row_views[1].buf = (char *)views[1].buf + row * views[1].strides[0];
         if (!fit_row(row_views, count, lower, upper, cap, sigma,
-                     independent_samples, scratch, output)) {
+                     independent_samples, scratch, output, &work)) {
             valid = 0;
             break;
         }
         memcpy((char *)views[5].buf + row * views[5].strides[0], output, sizeof(output));
     }
     Py_END_ALLOW_THREADS
+    state->irls_iterations += work.iterations;
     if (valid) state->batch_successful_rows += (unsigned long long)rows;
+    result = PyBool_FromLong(valid);
+done:
+    PyMem_Free(scratch);
+    for (int i = 0; i < acquired; ++i) PyBuffer_Release(&views[i]);
+    return result;
+}
+
+static PyObject *
+fit_acoustic_batch(PyObject *self, PyObject *args);
+
+static int
+compare_finite_doubles(const void *left, const void *right)
+{
+    double a = *(const double *)left, b = *(const double *)right;
+    return (a > b) - (a < b);
+}
+
+static double
+median_of_three(double a, double b, double c)
+{
+    if (a < b) {
+        if (b < c) return b;
+        return a < c ? c : a;
+    }
+    if (a < c) return a;
+    return b < c ? c : b;
+}
+
+/* Select exactly the same middle values as sorting the finite row. Three-way
+ * partitioning handles repeated observations in one pass. A logarithmic depth
+ * budget bounds adversarial pivot sequences by sorting only the active range.
+ * Rows containing signed zero retain qsort's original equal-key ordering. */
+static double
+finite_row_median(double *values, Py_ssize_t count, int has_zero)
+{
+    Py_ssize_t middle = count / 2;
+    if (has_zero) {
+        qsort(values, (size_t)count, sizeof(double), compare_finite_doubles);
+        return count % 2 ? values[middle] : (values[middle-1] + values[middle]) / 2.0;
+    }
+    Py_ssize_t lower = 0, upper = count;
+    unsigned int depth = 0;
+    for (Py_ssize_t width = count; width > 1; width >>= 1) depth += 2;
+    while (upper - lower > 16) {
+        if (depth == 0) {
+            qsort(values + lower, (size_t)(upper - lower), sizeof(double), compare_finite_doubles);
+            lower = upper;  /* The active range is sorted; skip the small sort. */
+            break;
+        }
+        --depth;
+        double pivot = median_of_three(values[lower], values[lower + (upper-lower)/2], values[upper-1]);
+        Py_ssize_t less = lower, scan = lower, greater = upper;
+        while (scan < greater) {
+            double value = values[scan];
+            if (value < pivot) {
+                values[scan++] = values[less];
+                values[less++] = value;
+            } else if (value > pivot) {
+                values[scan] = values[--greater];
+                values[greater] = value;
+            } else {
+                ++scan;
+            }
+        }
+        if (middle < less) upper = less;
+        else if (middle >= greater) lower = greater;
+        else {
+            lower = upper;  /* The selected value lies in the equal band. */
+            break;
+        }
+    }
+    /* At most sixteen values remain. This bounded insertion sort performs
+     * comparisons/moves only; it cannot alter any floating-point value. */
+    for (Py_ssize_t i = lower + 1; i < upper; ++i) {
+        double value = values[i];
+        Py_ssize_t j = i;
+        while (j > lower && value < values[j-1]) {
+            values[j] = values[j-1];
+            --j;
+        }
+        values[j] = value;
+    }
+    double higher = values[middle];
+    if (count % 2) return higher;
+    double lower_middle = values[0];
+    for (Py_ssize_t i = 1; i < middle; ++i)
+        if (values[i] > lower_middle) lower_middle = values[i];
+    /* Keep NumPy/the previous kernel's addition followed by division. */
+    return (lower_middle + higher) / 2.0;
+}
+
+/* Packed columns shared with native_ridge_batch.py. All ordinary complete rows
+ * use fit_row, the same arithmetic as the existing scalar and batch kernels.
+ * Missing support is a distinct status and never becomes a residual rejection. */
+#define ACOUSTIC_FIT_COLUMNS 14
+#define ACOUSTIC_FIT_MAX_VALUES 262144
+
+static PyObject *
+fit_acoustic_batch(PyObject *self, PyObject *args)
+{
+    RidgeModuleState *state = PyModule_GetState(self);
+    ++state->acoustic_batch_calls;
+    PyObject *objects[5], *result = NULL;
+    Py_buffer views[5] = {{0}};
+    int acquired = 0, valid = 1;
+    double lower, upper, sigma, fraction;
+    Py_ssize_t independent_samples;
+    double *scratch = NULL;
+    if (!PyArg_ParseTuple(args, "OOOOddddnO", &objects[0], &objects[1], &objects[2],
+                          &objects[3], &lower, &upper, &sigma, &fraction,
+                          &independent_samples, &objects[4])) return NULL;
+    for (int i = 0; i < 5; ++i) {
+        int status = (i < 2 || i == 4) ? get_matrix(objects[i], &views[i], i == 4) :
+                                               get_vector(objects[i], &views[i]);
+        if (status < 0) goto done;
+        ++acquired;
+    }
+    Py_ssize_t rows = views[0].shape[0], count = views[0].shape[1];
+    if (rows < 1 || count < 10 || count > ACOUSTIC_FIT_MAX_VALUES / rows ||
+        views[1].shape[0] != rows || views[1].shape[1] != count ||
+        views[2].shape[0] != count || views[3].shape[0] != count ||
+        views[4].shape[0] != rows || views[4].shape[1] != ACOUSTIC_FIT_COLUMNS ||
+        !isfinite(lower) || !isfinite(upper) || lower <= 0.0 || lower > upper ||
+        !isfinite(sigma) || sigma <= 0.0 || !isfinite(fraction) || fraction < 0.0 ||
+        fraction > 0.1 || independent_samples < 1 || independent_samples > count) {
+        PyErr_SetString(PyExc_ValueError, "unsupported packed acoustic-fit inputs");
+        goto done;
+    }
+    uintptr_t output_begin, output_end;
+    if (!buffer_span(&views[4], &output_begin, &output_end)) {
+        PyErr_SetString(PyExc_ValueError, "unsupported packed acoustic-fit output buffer");
+        goto done;
+    }
+    for (int i = 0; i < 4; ++i) {
+        uintptr_t input_begin, input_end;
+        if (!buffer_span(&views[i], &input_begin, &input_end) ||
+            (output_begin < input_end && input_begin < output_end)) {
+            PyErr_SetString(PyExc_ValueError, "packed acoustic-fit output must not overlap inputs");
+            goto done;
+        }
+    }
+    /* One normalized weight vector, two preprocessing vectors and fit_row's
+     * six vectors. The explicit input cap bounds scratch below 18 MiB. */
+    scratch = PyMem_Malloc((size_t)count * 9 * sizeof(double));
+    if (scratch == NULL) {
+        PyErr_NoMemory();
+        goto done;
+    }
+    double *weight = scratch, *u = scratch + count, *median_values = scratch + 2 * count;
+    double *effective = scratch + 3 * count;
+    Py_buffer row_views[4] = {views[0], views[1], views[2], views[3]};
+    Py_ssize_t contiguous_stride = sizeof(double);
+    row_views[0].strides = views[0].strides + 1;
+    row_views[1].buf = u;
+    row_views[1].strides = &contiguous_stride;
+    row_views[3].buf = weight;
+    row_views[3].strides = &contiguous_stride;
+    unsigned long long fitted_rows = 0, incomplete_rows = 0;
+    FitWork work = {0};
+    state->acoustic_batch_rows += (unsigned long long)rows;
+    Py_BEGIN_ALLOW_THREADS
+    for (Py_ssize_t j = 0; j < count; ++j) {
+        weight[j] = at(&views[3], j);
+        if (!isfinite(weight[j]) || weight[j] <= 0.0 || !isfinite(at(&views[2], j))) {
+            valid = 0;
+            break;
+        }
+    }
+    double weight_sum = valid ? 0.0 + pairwise_sum(weight, count) : NAN;
+    if (!isfinite(weight_sum) || weight_sum <= 0.0) valid = 0;
+    if (valid) {
+        for (Py_ssize_t j = 0; j < count; ++j) {
+            weight[j] = (weight[j] * (double)independent_samples) / weight_sum;
+            if (!isfinite(weight[j]) || weight[j] <= 0.0) {
+                valid = 0;
+                break;
+            }
+        }
+    }
+    for (Py_ssize_t row = 0; valid && row < rows; ++row) {
+        const char *factor_row = (const char *)views[0].buf + row * views[0].strides[0];
+        const char *emission_row = (const char *)views[1].buf + row * views[1].strides[0];
+        double packed[ACOUSTIC_FIT_COLUMNS];
+        for (int k = 0; k < ACOUSTIC_FIT_COLUMNS; ++k) packed[k] = NAN;
+        packed[0] = -1.0;
+        int incomplete = 0, positive = 1;
+        double minimum = INFINITY, maximum = -INFINITY;
+        for (Py_ssize_t j = 0; j < count; ++j) {
+            double factor, emitted;
+            memcpy(&factor, factor_row + j * sizeof(double), sizeof(double));
+            memcpy(&emitted, emission_row + j * sizeof(double), sizeof(double));
+            if (!isfinite(factor) || !isfinite(emitted)) {
+                incomplete = 1;
+                break;
+            }
+            if (factor <= 0.0) positive = 0;
+            if (emitted < minimum) minimum = emitted;
+            if (emitted > maximum) maximum = emitted;
+        }
+        if (incomplete) {
+            packed[0] = 0.0;
+            packed[1] = -INFINITY;
+            packed[13] = 0.0;
+            ++incomplete_rows;
+        } else {
+            /* Zero extrema can have layout-dependent signed-zero reductions.
+             * Keep that unusual numeric case on the original implementation. */
+            if (!positive || minimum == 0.0 || maximum == 0.0) {
+                valid = 0;
+                break;
+            }
+            double span = maximum - minimum;
+            if (span < 1e-9) span = 1e-9;
+            double reference = (minimum + maximum) / 2.0;
+            if (!isfinite(span) || !isfinite(reference)) {
+                valid = 0;
+                break;
+            }
+            int zero_ratio = 0;
+            for (Py_ssize_t j = 0; j < count; ++j) {
+                double factor, emitted;
+                memcpy(&factor, factor_row + j * sizeof(double), sizeof(double));
+                memcpy(&emitted, emission_row + j * sizeof(double), sizeof(double));
+                u[j] = (emitted - reference) / span;
+                median_values[j] = at(&views[2], j) / factor;
+                zero_ratio |= median_values[j] == 0.0;
+                if (!isfinite(u[j]) || !isfinite(median_values[j])) {
+                    valid = 0;
+                    break;
+                }
+            }
+            if (!valid) break;
+            double median = finite_row_median(median_values, count, zero_ratio);
+            double cap = clip(median, lower, upper) * fraction;
+            if (!isfinite(median) || !isfinite(cap)) {
+                valid = 0;
+                break;
+            }
+            row_views[0].buf = (void *)factor_row;
+            double numeric[5];
+            if (!fit_row(row_views, count, lower, upper, cap, sigma, independent_samples,
+                         effective, numeric, &work)) {
+                valid = 0;
+                break;
+            }
+            packed[0] = 1.0;
+            packed[1] = numeric[0];
+            packed[2] = numeric[1];
+            packed[3] = numeric[2];
+            packed[4] = numeric[2] / span;
+            packed[5] = reference;
+            packed[6] = span;
+            packed[7] = cap;
+            packed[8] = numeric[3];
+            packed[9] = numeric[4];
+            packed[10] = (double)count;
+            packed[11] = (double)independent_samples;
+            packed[12] = cap && fabs(numeric[2]) > 0.99 * cap ? 1.0 : 0.0;
+            packed[13] = 1.0;
+            if (!isfinite(packed[4])) {
+                valid = 0;
+                break;
+            }
+            ++fitted_rows;
+        }
+        memcpy((char *)views[4].buf + row * views[4].strides[0], packed, sizeof(packed));
+    }
+    Py_END_ALLOW_THREADS
+    state->irls_iterations += work.iterations;
+    if (valid) {
+        state->acoustic_fitted_rows += fitted_rows;
+        state->acoustic_incomplete_rows += incomplete_rows;
+    }
     result = PyBool_FromLong(valid);
 done:
     PyMem_Free(scratch);
@@ -429,12 +699,17 @@ static PyObject *
 fit_statistics(PyObject *self, PyObject *unused)
 {
     RidgeModuleState *state = PyModule_GetState(self);
-    return Py_BuildValue("{sK,sK,sK,sK,sK}",
+    return Py_BuildValue("{sK,sK,sK,sK,sK,sK,sK,sK,sK,sK}",
                         "scalar_calls", state->scalar_calls,
                         "scalar_successes", state->scalar_successes,
                         "batch_calls", state->batch_calls,
                         "batch_rows", state->batch_rows,
-                        "batch_successful_rows", state->batch_successful_rows);
+                        "batch_successful_rows", state->batch_successful_rows,
+                        "acoustic_batch_calls", state->acoustic_batch_calls,
+                        "acoustic_batch_rows", state->acoustic_batch_rows,
+                        "acoustic_fitted_rows", state->acoustic_fitted_rows,
+                        "acoustic_incomplete_rows", state->acoustic_incomplete_rows,
+                        "irls_iterations", state->irls_iterations);
 }
 
 /* Only ordinary string-keyed dictionaries enter the fast validator. A custom
@@ -577,14 +852,280 @@ valid_ridge_events(PyObject *self, PyObject *args)
     return PyBool_FromLong(ridge_event_reason(state, diagnostics, scores, frequencies, events) == 0);
 }
 
+/* Aggregate already validated fit rows. The runtime's builtin sum preserves
+ * Python 3.11/3.14 summation exactly; all traversal and bound arithmetic is C. */
+static PyObject *
+aggregate_cached_trials(PyObject *self, PyObject *args)
+{
+    PyObject *score_object, *ceiling_object, *limit_object, *sum_function;
+    Py_buffer scores = {0}, ceilings = {0}, limits = {0};
+    PyObject *result = NULL, *terms = NULL, *total = NULL, *upper_object = NULL;
+    Py_ssize_t evaluated = 0, rejected = 0, unknown = 0, bounded_rejections = 0;
+    Py_ssize_t best_index = -1;
+    double best_score = -INFINITY, maximum_upper = -INFINITY;
+    if (!PyArg_ParseTuple(args, "OOOO", &score_object, &ceiling_object,
+                          &limit_object, &sum_function)) return NULL;
+    if (get_matrix(score_object, &scores, 0) < 0 ||
+        get_matrix(ceiling_object, &ceilings, 0) < 0 ||
+        get_vector(limit_object, &limits) < 0) goto done;
+    Py_ssize_t groups = scores.shape[0], clocks = scores.shape[1];
+    if (groups < 1 || clocks < 1 || groups > 4096 || clocks > 4096/groups ||
+        ceilings.shape[0] != groups || ceilings.shape[1] != clocks ||
+        limits.shape[0] != groups || !PyCallable_Check(sum_function)) {
+        PyErr_SetString(PyExc_ValueError, "invalid cached ridge aggregation inputs");
+        goto done;
+    }
+    for (Py_ssize_t group = 0; group < groups; ++group) {
+        double limit = at(&limits, group);
+        if (!isfinite(limit) || limit <= 0.0) {
+            PyErr_SetString(PyExc_ValueError, "cached ridge limits must be finite and positive");
+            goto done;
+        }
+    }
+    for (Py_ssize_t clock = 0; clock < clocks; ++clock) {
+        int supported = 1, residual_failure = 0;
+        double upper = 0.0;
+        for (Py_ssize_t group = 0; group < groups; ++group) {
+            double score, ceiling;
+            memcpy(&score, (char *)scores.buf + group*scores.strides[0] +
+                   clock*scores.strides[1], sizeof(score));
+            memcpy(&ceiling, (char *)ceilings.buf + group*ceilings.strides[0] +
+                   clock*ceilings.strides[1], sizeof(ceiling));
+            if (score == -INFINITY) supported = 0;
+            else if (!isfinite(score) || score > 0.0) {
+                PyErr_SetString(PyExc_ValueError, "invalid cached ridge score");
+                goto done;
+            }
+            if (ceiling == -INFINITY) residual_failure = 1;
+            else if (!isfinite(ceiling) || ceiling < 0.0 || ceiling > nextafter(1.0, INFINITY)) {
+                PyErr_SetString(PyExc_ValueError, "invalid cached ridge contribution bound");
+                goto done;
+            }
+            upper = nextafter(upper + (ceiling < 0.0 ? 0.0 : ceiling), INFINITY);
+        }
+        if (upper > (double)groups) upper = (double)groups;
+        if (!supported) {
+            ++unknown;
+            if (residual_failure) ++bounded_rejections;
+            else if (upper > maximum_upper) maximum_upper = upper;
+            continue;
+        }
+        if (residual_failure) {
+            ++rejected;
+            continue;
+        }
+        ++evaluated;
+        terms = PyTuple_New(groups);
+        if (terms == NULL) goto done;
+        for (Py_ssize_t group = 0; group < groups; ++group) {
+            double score;
+            memcpy(&score, (char *)scores.buf + group*scores.strides[0] +
+                   clock*scores.strides[1], sizeof(score));
+            PyObject *value = PyFloat_FromDouble(1.0 - (-score)/at(&limits, group));
+            if (value == NULL) goto done;
+            PyTuple_SET_ITEM(terms, group, value);
+        }
+        total = PyObject_CallOneArg(sum_function, terms);
+        Py_CLEAR(terms);
+        if (total == NULL) goto done;
+        double value = PyFloat_AsDouble(total);
+        Py_CLEAR(total);
+        if (PyErr_Occurred()) goto done;
+        if (value > best_score) {
+            best_score = value;
+            best_index = clock;
+        }
+    }
+    upper_object = isfinite(maximum_upper) ? PyFloat_FromDouble(maximum_upper) : Py_NewRef(Py_None);
+    if (upper_object == NULL) goto done;
+    result = Py_BuildValue("(ndnnnnO)", best_index, best_score, evaluated, rejected,
+                           unknown, bounded_rejections, upper_object);
+done:
+    Py_XDECREF(terms);
+    Py_XDECREF(total);
+    Py_XDECREF(upper_object);
+    if (limits.obj != NULL) PyBuffer_Release(&limits);
+    if (ceilings.obj != NULL) PyBuffer_Release(&ceilings);
+    if (scores.obj != NULL) PyBuffer_Release(&scores);
+    return result;
+}
+
+/* Gather the original clock values directly from each sorted per-event table.
+ * A missing value declines to the ordinary solver; no clock is approximated. */
+static PyObject *
+gather_cached_trials(PyObject *self, PyObject *args)
+{
+    PyObject *tables, *starts_object, *limits_object, *sum_function;
+    PyObject *score_memory = NULL, *ceiling_memory = NULL, *packed = NULL, *result = NULL;
+    Py_buffer starts = {0}, limits = {0};
+    Py_buffer *sources = NULL;
+    double *scratch = NULL;
+    Py_ssize_t groups = 0;
+    if (!PyArg_ParseTuple(args, "OOOO", &tables, &starts_object, &limits_object, &sum_function)) return NULL;
+    if (!PyList_CheckExact(tables)) {
+        PyErr_SetString(PyExc_TypeError, "cached ridge tables must be a plain list");
+        return NULL;
+    }
+    groups = PyList_GET_SIZE(tables);
+    if (get_vector(starts_object, &starts) < 0 || get_vector(limits_object, &limits) < 0) goto done;
+    Py_ssize_t clocks = starts.shape[0];
+    if (groups < 1 || groups > 4096 || clocks < 1 || clocks > 4096/groups || limits.shape[0] != groups) {
+        PyErr_SetString(PyExc_ValueError, "invalid cached ridge gather inputs");
+        goto done;
+    }
+    sources = PyMem_Calloc((size_t)groups*3, sizeof(Py_buffer));
+    scratch = PyMem_Malloc((size_t)groups*(size_t)clocks*2*sizeof(double));
+    if (sources == NULL || scratch == NULL) { PyErr_NoMemory(); goto done; }
+    for (Py_ssize_t group = 0; group < groups; ++group) {
+        PyObject *table = PyList_GET_ITEM(tables, group);
+        if (!PyTuple_CheckExact(table) || PyTuple_GET_SIZE(table) != 3) {
+            PyErr_SetString(PyExc_TypeError, "cached ridge tables need clock, score and ceiling vectors");
+            goto done;
+        }
+        for (int column = 0; column < 3; ++column) {
+            if (get_vector(PyTuple_GET_ITEM(table, column), &sources[3*group+column]) < 0) goto done;
+        }
+        Py_ssize_t count = sources[3*group].shape[0];
+        if (count < 1 || sources[3*group+1].shape[0] != count || sources[3*group+2].shape[0] != count) {
+            PyErr_SetString(PyExc_ValueError, "cached ridge table lengths differ");
+            goto done;
+        }
+    }
+    for (Py_ssize_t clock = 0; clock < clocks; ++clock) {
+        double target = at(&starts, clock);
+        for (Py_ssize_t group = 0; group < groups; ++group) {
+            Py_buffer *times = &sources[3*group];
+            Py_ssize_t lo = 0, hi = times->shape[0];
+            while (lo < hi) {
+                Py_ssize_t middle = lo+(hi-lo)/2;
+                if (at(times, middle) < target) lo = middle+1;
+                else hi = middle;
+            }
+            if (lo == times->shape[0] || at(times, lo) != target) {
+                result = Py_NewRef(Py_None);
+                goto done;
+            }
+            scratch[group*clocks+clock] = at(&sources[3*group+1], lo);
+            scratch[groups*clocks+group*clocks+clock] = at(&sources[3*group+2], lo);
+        }
+    }
+    Py_ssize_t shape[2] = {groups, clocks};
+    Py_ssize_t strides[2] = {clocks*(Py_ssize_t)sizeof(double), sizeof(double)};
+    Py_buffer score_view = {0}, ceiling_view;
+    score_view.buf = scratch;
+    score_view.len = groups*clocks*(Py_ssize_t)sizeof(double);
+    score_view.itemsize = sizeof(double);
+    score_view.readonly = 1;
+    score_view.ndim = 2;
+    score_view.format = "d";
+    score_view.shape = shape;
+    score_view.strides = strides;
+    ceiling_view = score_view;
+    ceiling_view.buf = scratch+groups*clocks;
+    score_memory = PyMemoryView_FromBuffer(&score_view);
+    ceiling_memory = PyMemoryView_FromBuffer(&ceiling_view);
+    if (score_memory == NULL || ceiling_memory == NULL) goto done;
+    packed = PyTuple_Pack(4, score_memory, ceiling_memory, limits_object, sum_function);
+    if (packed == NULL) goto done;
+    result = aggregate_cached_trials(self, packed);
+done:
+    Py_XDECREF(packed);
+    Py_XDECREF(score_memory);
+    Py_XDECREF(ceiling_memory);
+    PyMem_Free(scratch);
+    if (sources != NULL) {
+        for (Py_ssize_t i = 0; i < groups*3; ++i) {
+            if (sources[i].obj != NULL) PyBuffer_Release(&sources[i]);
+        }
+    }
+    PyMem_Free(sources);
+    if (limits.obj != NULL) PyBuffer_Release(&limits);
+    if (starts.obj != NULL) PyBuffer_Release(&starts);
+    return result;
+}
+
+static PyObject *
+fit_diagnostics(PyObject *self, PyObject *args)
+{
+    PyObject *objects[8], *result = NULL, *samples = NULL, *independent = NULL;
+    Py_buffer views[8] = {{0}};
+    Py_ssize_t sample_count, independent_count;
+    RidgeModuleState *state = PyModule_GetState(self);
+    if (state == NULL) return NULL;
+    if (!PyArg_ParseTuple(args, "OOOOOOOOnn", &objects[0], &objects[1], &objects[2], &objects[3],
+        &objects[4], &objects[5], &objects[6], &objects[7], &sample_count, &independent_count)) return NULL;
+    for (int column = 0; column < 8; ++column) {
+        if (get_vector(objects[column], &views[column]) < 0) goto done;
+        if (column > 0 && views[column].shape[0] != views[0].shape[0]) {
+            PyErr_SetString(PyExc_ValueError, "ridge diagnostic vector lengths differ");
+            goto done;
+        }
+    }
+    if (sample_count < 1 || independent_count < 1 || independent_count > sample_count) {
+        PyErr_SetString(PyExc_ValueError, "invalid ridge diagnostic sample counts");
+        goto done;
+    }
+    result = PyList_New(views[0].shape[0]);
+    samples = PyLong_FromSsize_t(sample_count);
+    independent = PyLong_FromSsize_t(independent_count);
+    if (result == NULL || samples == NULL || independent == NULL) goto failed;
+    static const int order[] = {1, 2, 3, 4, 5, 6, 7, 16, 8, 0, 10, 11, 9};
+    for (Py_ssize_t row = 0; row < views[0].shape[0]; ++row) {
+        double beta = at(&views[2], row), span = at(&views[5], row), cap = at(&views[7], row);
+        double values[] = {1.0, at(&views[0], row), at(&views[1], row), beta,
+            beta/span, at(&views[6], row), span, cap, at(&views[3], row), at(&views[4], row)};
+        for (int field = 0; field < 10; ++field) {
+            if (!isfinite(values[field])) {
+                /* Let NumPy retain its configured warning/error behavior. */
+                Py_CLEAR(result);
+                result = Py_NewRef(Py_None);
+                goto done;
+            }
+        }
+        PyObject *diagnostic = PyDict_New();
+        if (diagnostic == NULL) goto failed;
+        for (int field = 0; field < 13; ++field) {
+            int key = order[field];
+            PyObject *value = (key < 10 ? PyFloat_FromDouble(values[key]) :
+                key == 10 ? Py_NewRef(samples) : key == 11 ? Py_NewRef(independent) :
+                PyBool_FromLong(cap != 0.0 && fabs(beta) > 0.99*cap));
+            if (value == NULL || PyDict_SetItem(diagnostic, state->validation_keys[key], value) < 0) {
+                Py_XDECREF(value);
+                Py_DECREF(diagnostic);
+                goto failed;
+            }
+            Py_DECREF(value);
+        }
+        PyList_SET_ITEM(result, row, diagnostic);
+    }
+    goto done;
+failed:
+    Py_CLEAR(result);
+done:
+    Py_XDECREF(samples);
+    Py_XDECREF(independent);
+    for (int column = 0; column < 8; ++column) {
+        if (views[column].obj != NULL) PyBuffer_Release(&views[column]);
+    }
+    return result;
+}
+
 static PyMethodDef methods[] = {
     {"fit_irls", fit_irls, METH_VARARGS, "Run six robust ridge-fit iterations in C."},
     {"event_fit_reason", event_fit_reason, METH_VARARGS, "Validate canonical per-event fit evidence, or request Python fallback."},
     {"fit_irls_batch", fit_irls_batch, METH_VARARGS,
      "Run the same robust fit for contiguous clock rows with shared scratch storage."},
+    {"fit_acoustic_batch", fit_acoustic_batch, METH_VARARGS,
+     "Preprocess acoustic rows and fit packed scalar-consistent ridge diagnostics."},
     {"fit_statistics", fit_statistics, METH_NOARGS, "Read native fit operation counters."},
     {"valid_ridge_events", valid_ridge_events, METH_VARARGS,
      "Recognize valid canonical ridge evidence; other inputs retain Python validation."},
+    {"aggregate_cached_trials", aggregate_cached_trials, METH_VARARGS,
+     "Reduce validated cached clock rows with exact runtime float summation."},
+    {"gather_cached_trials", gather_cached_trials, METH_VARARGS,
+     "Gather exact original clock rows and reduce them without Python traversal."},
+    {"fit_diagnostics", fit_diagnostics, METH_VARARGS,
+     "Materialize unchanged ridge diagnostic dictionaries from native float64 vectors."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -592,7 +1133,7 @@ static int
 ridge_traverse(PyObject *module, visitproc visit, void *arg)
 {
     RidgeModuleState *state = PyModule_GetState(module);
-    for (int i = 0; i < 16; ++i) Py_VISIT(state->validation_keys[i]);
+    for (int i = 0; i < 17; ++i) Py_VISIT(state->validation_keys[i]);
     return 0;
 }
 
@@ -600,7 +1141,7 @@ static int
 ridge_clear(PyObject *module)
 {
     RidgeModuleState *state = PyModule_GetState(module);
-    for (int i = 0; i < 16; ++i) Py_CLEAR(state->validation_keys[i]);
+    for (int i = 0; i < 17; ++i) Py_CLEAR(state->validation_keys[i]);
     return 0;
 }
 
@@ -621,7 +1162,7 @@ PyInit__native_ridge(void)
     PyObject *created = PyModule_Create(&module);
     if (created == NULL) return NULL;
     RidgeModuleState *state = PyModule_GetState(created);
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 17; ++i) {
         state->validation_keys[i] = PyUnicode_InternFromString(validation_names[i]);
         if (state->validation_keys[i] == NULL) {
             Py_DECREF(created);

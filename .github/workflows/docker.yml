@@ -57,6 +57,7 @@ jobs:
           from pyproj import CRS
           import rasterio
           from dopplergeist import _native_ridge, _native_acoustic, _native_cpa, _native_index
+          from dopplergeist import _native_inputs, _native_screen, _native_trials
 
           assert os.getuid() == 10001
           assert soundfile.available_formats()

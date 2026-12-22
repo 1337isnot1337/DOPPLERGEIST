@@ -26,6 +26,8 @@ from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
 from .native_cpa import CPA_BACKEND
+from .native_screen import SCREEN_BACKEND
+from .native_trials import TRIALS_BACKEND
 from .search import (_CPA_DTYPE, _PreparedCPATrack, _ordered_cpa_rows,
                      filter_association_event, pair_candidates, score_candidate)
 
@@ -146,6 +148,52 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
             raise ValueError("Retention accounting requires a stage identity")
         ledger.record(stage, list(unique.values()), kept, occurrences, bounds=bounds)
     return kept
+
+
+def spread_rows(rows, limit, reach_m, clock_s=None):
+    """Choose up to ``limit`` rows to refine, from different places and aircraft.
+
+    ``rows`` are ordered best first. A row within ``reach_m`` of a chosen row of
+    the same aircraft is left out, because refining that one covers its place.
+    With ``clock_s``, refinement also stays with one flyover and within that many
+    seconds of the row's start time, so rows that differ in either are kept.
+    Half of the choices (rounded down) go to aircraft that have none yet. A
+    flyover often fits a wrong aircraft over a wide area, whose rows would
+    otherwise take every place before the right aircraft is refined at all.
+    """
+    places, leaders, points = [], {}, {}
+    for index, row in enumerate(rows):
+        flights = tuple(row["flight_ids"])
+        near = points.setdefault((flights, tuple(row.get("event_indices", ()))), [])
+        if any(_covers(other, row, reach_m, clock_s) for other in near):
+            continue
+        near.append(row)
+        places.append(index)
+        leaders.setdefault(frozenset(flights), index)
+    chosen = places[:limit - limit // 2]
+    covered = {frozenset(rows[index]["flight_ids"]) for index in chosen}
+    chosen += [index for flights, index in leaders.items() if flights not in covered][:limit // 2]
+    rest = sorted(set(places) - set(chosen))
+    chosen += rest[:limit - len(chosen)]
+    return [rows[index] for index in sorted(chosen)]
+
+
+def _covers(chosen, row, reach_m, clock_s):
+    distance = _distance_m(chosen, row)
+    if distance > reach_m or clock_s is None:
+        return distance <= reach_m
+    # Two rows at one point are different flyovers or start times. Moving the
+    # receiver shifts the closest approach by at most distance / aircraft speed.
+    return (distance > 0 and abs(chosen["recording_start_time_s"] - row["recording_start_time_s"]) <= clock_s
+            and all(abs(a - b) <= clock_s + distance / 30.0 for a, b in
+                    zip(chosen.get("pass_emission_times_s", ()), row.get("pass_emission_times_s", ()))))
+
+
+def _distance_m(first, second):
+    """Distance between two nearby rows, accurate to well under 1 % within 100 km."""
+    north = math.radians(second["lat"] - first["lat"])
+    east = math.radians((second["lon"] - first["lon"] + 180) % 360 - 180)
+    return 6371008.8 * math.hypot(north, east * math.cos(math.radians((first["lat"] + second["lat"]) / 2)))
 
 
 def _grid_extent(bounds, spacing_m, crs):
@@ -1017,6 +1065,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         runtime_identity["acoustic_backend"] = ACOUSTIC_BACKEND
     if CPA_BACKEND != "python-cpa-v1":
         runtime_identity["cpa_backend"] = CPA_BACKEND
+    if SCREEN_BACKEND != "python-screen-v1":
+        runtime_identity["screen_backend"] = SCREEN_BACKEND
+    if TRIALS_BACKEND != "python-trials-v1":
+        runtime_identity["trials_backend"] = TRIALS_BACKEND
     identity = {"indexes": [{"input_hash": i.report["input_hash"], "file_sha256": cached_sha256(i.path)} for i in indexes],
                 "terrain": terrain_signature, "additional_input_hashes": input_hashes or {},
                 "events": events, "acoustic_hashes": acoustic, "bounds": list(bounds), "time_range_s": list(time_range_s),
@@ -1308,14 +1360,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     fine_stages = 0
     fine_resumed = 0
     if ranked and budget.refine_spacing_m < budget.spacing_m:
-        chosen, seen = [], set()
-        for row in ranked:
-            approach = (tuple(row["flight_ids"]), tuple(round(t) for t in row["pass_emission_times_s"]))
-            if approach not in seen:
-                chosen.append(row)
-                seen.add(approach)
-            if len(chosen) >= budget.refine_finalists:
-                break
+        # The fine grid reaches one coarse step in every direction from its row.
+        chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
         try:
             fine = budget.refine_spacing_m
             width = math.ceil(budget.spacing_m / fine)

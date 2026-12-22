@@ -27,9 +27,10 @@ def scenario(tmp_path, count=2, receiver_offset=(0, 0)):
         y = np.full(len(t), 1900000 + number * 200)
         flon, flat = inverse.transform(x, y)
         track = Track(f"flight{number}", t + origin, flat, flon, np.full(len(t), 1200))
+        track.aircraft_class = "piston"  # The search leaves out jets and unknown types.
         tracks.append(track)
         frames.append(pd.DataFrame({"flight_id": track.id, "time_s": track.time, "lat": flat,
-                                    "lon": flon, "alt_m": 1200, "altitude_basis": "ellipsoidal"}))
+                                    "lon": flon, "alt_m": 1200, "altitude_basis": "ellipsoidal", "typecode": "C172"}))
         received = t[24:37]
         factor, _, _ = track.acoustic(origin + received, observer)
         spectrum = Spectrum(received, np.arange(80, 161), np.zeros((81, len(received))), np.zeros((81, len(received))))
@@ -40,7 +41,7 @@ def scenario(tmp_path, count=2, receiver_offset=(0, 0)):
                        "speed_range_mps": [50, 110], "slant_range_m": [500, 4000], "f0_range_hz": [115, 125]})
     bounds = inverse.transform_bounds(-2200, 1897800, 2200, 1902200, densify_pts=21)
     times = [origin, origin + centers[-1] + 151]
-    index = FlightIndex.build(tmp_path / "flights.sqlite", frames, sources=[],
+    index = FlightIndex.build(tmp_path / "flights.sqlite", frames, sources=[], class_map={"C172": "piston"},
                               coverage={"bounds": [-125, 24, -66, 50], "time_range_s": times, "all_aircraft": True})
     return index, tracks, events, measurements, bounds, times, origin
 
