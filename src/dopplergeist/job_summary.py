@@ -1,5 +1,5 @@
 """Short descriptions of saved jobs for the job list and the terminal."""
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shlex
@@ -32,8 +32,13 @@ def _read(path):
 
 def input_info(directory):
     """Return the saved file name and submission time of one job, where known."""
-    saved = _read(Path(directory) / "input.json")
-    return {key: saved[key] for key in ("filename", "submitted_at") if isinstance(saved.get(key), str)}
+    path = Path(directory) / "input.json"
+    saved = _read(path)
+    known = {key: saved[key] for key in ("filename", "submitted_at") if isinstance(saved.get(key), str)}
+    if saved and "submitted_at" not in known:
+        # Older jobs did not save this, but the file is written once, on submission.
+        known["submitted_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+    return known
 
 
 def describe_job(directory):
@@ -59,14 +64,10 @@ def describe_job(directory):
 
 
 def _submitted(directory):
-    saved = input_info(directory).get("submitted_at")
     try:
-        return datetime.fromisoformat(saved).timestamp()
-    except (TypeError, ValueError):
-        try:
-            return (directory / "input.json").stat().st_mtime
-        except OSError:
-            return directory.stat().st_mtime
+        return datetime.fromisoformat(input_info(directory)["submitted_at"]).timestamp()
+    except (KeyError, ValueError):
+        return directory.stat().st_mtime
 
 
 def list_jobs(root, limit=20):
