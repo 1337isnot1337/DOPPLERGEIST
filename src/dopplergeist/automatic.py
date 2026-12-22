@@ -690,7 +690,8 @@ def _search(request, recording, events, output, config, search_progress, acquisi
     c = float(config.get("sound_speed_mps", 343.0))
     max_distance = float(config.get("max_distance_m", 20000.0))
     try:
-        prepared, measurements = prepare_events(events, c=c, max_distance_m=max_distance)
+        prepared, measurements = prepare_events(events, c=c, max_distance_m=max_distance,
+                                                skip_unusable_groups=True)
     except (UnreconciledHarmonicGroup, InsufficientRidgeSamples) as exc:
         raise UnreconciledDiscovery(
             f"Acoustic proposals could not be reconciled for matching: {exc}. "
@@ -844,17 +845,26 @@ def _coverage(request, search, config, *, review_failures=()):
     shape_exclusions = search.get("shape_exclusions")
     if isinstance(shape_exclusions, list) and shape_exclusions:
         search_complete = False
-        excluded_groups = sum(1 for item in shape_exclusions
-                              if isinstance(item, dict) and item.get("kind") == "group")
-        excluded_ridges = sum(len(item.get("invalid_ridges") or [])
-                              for item in shape_exclusions
-                              if isinstance(item, dict) and item.get("kind") != "group")
-        limitations.append(
-            f"The Doppler shape gate excluded {excluded_groups} proposal "
-            f"group{'' if excluded_groups == 1 else 's'} and {excluded_ridges} "
-            f"ridge{'' if excluded_ridges == 1 else 's'} as sustained U/turns or "
-            "clearly increasing lines; their acoustic support is not represented "
-            "in the location search.")
+        unusable = [item for item in shape_exclusions
+                    if isinstance(item, dict) and item.get("kind") == "unusable_group"]
+        gated = [item for item in shape_exclusions if item not in unusable]
+        if unusable:
+            limitations.append(
+                f"{len(unusable)} group{'' if len(unusable) == 1 else 's'} of Doppler curves could not be used "
+                "because the curves do not share one motion or have too few samples; "
+                "the location search used the other groups only.")
+        if gated:
+            excluded_groups = sum(1 for item in gated
+                                  if isinstance(item, dict) and item.get("kind") == "group")
+            excluded_ridges = sum(len(item.get("invalid_ridges") or [])
+                                  for item in gated
+                                  if isinstance(item, dict) and item.get("kind") != "group")
+            limitations.append(
+                f"The Doppler shape gate excluded {excluded_groups} proposal "
+                f"group{'' if excluded_groups == 1 else 's'} and {excluded_ridges} "
+                f"ridge{'' if excluded_ridges == 1 else 's'} as sustained U/turns or "
+                "clearly increasing lines; their acoustic support is not represented "
+                "in the location search.")
     if any(name in search for name in ("model_support_complete", "model_support", "model_assessment_complete")):
         support = search.get("model_support")
         count_names = ("unsupported_cpa_track_evaluations", "unclassified_score_candidates",
