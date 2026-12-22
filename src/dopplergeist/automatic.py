@@ -707,8 +707,10 @@ def _search_budget(config, bounds_wsen):
     west, south, east, north = bounds_wsen
     area = 6371.0088**2 * math.radians((east - west) % 360) * (
         math.sin(math.radians(north)) - math.sin(math.radians(south)))
-    spacing = 1000.0 if area <= _FINE_GRID_AREA_KM2 else 2000.0
-    return SearchBudget(**{"spacing_m": spacing, **config.get("search_budget", {})})
+    limits = config.get("search_budget", {})
+    # Refinement only runs with a smaller step than the first grid.
+    fine = area <= _FINE_GRID_AREA_KM2 and limits.get("refine_spacing_m", 0) < 1000
+    return SearchBudget(**{"spacing_m": 1000.0 if fine else 2000.0, **limits})
 
 
 def _search(request, recording, events, output, config, search_progress, acquisition_progress=None):
@@ -872,7 +874,7 @@ def _coverage(request, search, config, *, review_failures=()):
         limitations.append(
             f"The points of the first search grid were {search['first_grid_spacing_m'] / 1000:g} km apart, "
             "so a place where the flyover fits only over a small area can be missed. "
-            "Areas up to 250,000 km2 are searched with points 1 km apart.")
+            "By default, areas up to 250,000 km2 are searched with points 1 km apart.")
     if review_failures:
         search_complete = False
         limitations.extend(review_failures)

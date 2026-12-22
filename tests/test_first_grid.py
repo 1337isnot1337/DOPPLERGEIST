@@ -14,6 +14,8 @@ def test_large_areas_get_a_coarser_first_grid(bounds, spacing):
     assert automatic._search_budget({}, bounds).spacing_m == spacing
     assert automatic._search_budget({"search_budget": {"top_k": 7}}, bounds).spacing_m == spacing
     assert automatic._search_budget({"search_budget": {"spacing_m": 1500}}, bounds).spacing_m == 1500
+    # The refinement step stays smaller than the first grid.
+    assert automatic._search_budget({"search_budget": {"refine_spacing_m": 1500}}, bounds).spacing_m == 2000
 
 
 def test_result_names_a_coarse_first_grid():
