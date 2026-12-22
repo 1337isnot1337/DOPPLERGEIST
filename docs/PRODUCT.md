@@ -32,6 +32,15 @@ audio discovery is reused, as are valid completed search tiles; a partially
 processed stage or tile is repeated. Input, detector and checkpoint integrity
 are checked before reuse; incompatible search checkpoints fail explicitly.
 Stopping before discovery completes cannot resume from that stage.
+
+To try another recording time or area, use **Add the recording time** or
+**Change time or area** on a finished job, or `dopplergeist search JOB_ID`. This
+creates a new job that reuses the saved upload, curves and reviews, so nothing is
+uploaded or measured again. The original job does not change. Options that you
+leave out keep their saved values. If the saved audio analysis cannot be verified,
+for example because an upgrade changed the detector, the new job measures the
+saved upload again.
+
 Completed scored fine-grid pieces are also saved and reused when their scoring and
 retention evidence match. Fine-stage checkpoint reuse currently requires the
 same effective search worker count; use a new output directory if that count
@@ -72,6 +81,8 @@ CLI equivalents:
 dopplergeist analyze recording.mp3 --jobs jobs --online --max-runtime 14400 \
   --start-utc "$RECORDING_START_UTC_MIN" --end-utc "$RECORDING_START_UTC_MAX" \
   --time-source 'Your evidence for this recording time'
+dopplergeist search JOB_ID --jobs jobs --start-utc "$RECORDING_START_UTC_MIN" \
+  --end-utc "$RECORDING_START_UTC_MAX" --time-source 'Your evidence for this recording time'
 dopplergeist job JOB_ID --jobs jobs
 dopplergeist job JOB_ID --jobs jobs --watch --interval 10
 dopplergeist cancel JOB_ID
@@ -317,6 +328,10 @@ available for saved jobs and API clients: it starts a new job with
   and sets that path. Returns HTTP 202 and a shared queued `JobResult`.
 - `GET /api/jobs/{id}`: the current shared `JobResult`.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
+- `POST /api/jobs/{id}/search`: search a stopped job's recording again in a new job.
+  JSON body with optional `time_window` and `search`, in the same form as the
+  upload request; omitted fields keep the saved values. Returns HTTP 202 and the
+  new queued job. The source job does not change.
 - `POST /api/jobs/{id}/resume`: explicitly continue a stopped job with a valid completed audio checkpoint.
 - `GET /api/jobs/{id}/artifacts`: relative file paths, byte counts and
   `mtime_ns` values used for cache-busted media URLs.

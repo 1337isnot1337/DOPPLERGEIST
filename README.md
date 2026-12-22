@@ -83,7 +83,11 @@ Open **http://127.0.0.1:8765** and upload a recording. For historical flight mat
 dopplergeist analyze path/to/recording.mp3 --jobs jobs
 ```
 
-This command creates a job and analyzes the audio. Historical flight matching requires `--start-utc`, `--end-utc`, and an evidence-based `--time-source`. Add `--online` to acquire missing public data. Without a reliable recording time, the job returns `needs_input`.
+This command creates a job and analyzes the audio. Historical flight matching requires `--start-utc`, `--end-utc`, and an evidence-based `--time-source`. Add `--online` to acquire missing public data. Without a reliable recording time, the job measures the curves and returns `needs_input`. Add the time later without repeating the audio analysis:
+
+```bash
+dopplergeist search JOB_ID --jobs jobs --start-utc "2026-01-01T00:00:00Z" --end-utc "2026-01-01T00:10:00Z"
+```
 
 A full online regional analysis includes data acquisition and geographic search. The job limit defaults to **one hour**. Initial data acquisition can take longer. The example below uses sample times and Berlin bounds. Replace them with evidence for your recording and adjust `--max-runtime` for the expected workload:
 

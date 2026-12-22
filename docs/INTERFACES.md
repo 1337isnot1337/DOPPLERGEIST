@@ -30,7 +30,10 @@ File modification, download and upload timestamps are not recording metadata.
 
 No time window is a valid intake request. After probing metadata, the orchestrator
 returns `needs_input` with `required_fields: ["time_window"]` if a defensible window
-is still unavailable. Do not fabricate a timestamp. A derived best recording start
+is still unavailable. `dopplergeist search JOB_ID` and `POST /api/jobs/JOB_ID/search`
+then add the window in a new job, without repeating the audio analysis. The new
+request records the source job as `audio_source_job_id`; uploads cannot set this
+field. Do not fabricate a timestamp. A derived best recording start
 is a result field and must not be mislabeled independent timestamp evidence.
 
 `search.country` accepts `US` (CONUS), `DE` (Germany), `ES` (Spain), `FR`
