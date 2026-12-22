@@ -1,4 +1,5 @@
 import argparse
+import errno
 from contextlib import suppress
 from difflib import get_close_matches
 import json
@@ -397,6 +398,9 @@ def run_command():
             serve(args.jobs,config,host=args.host,port=args.port,max_runtime_s=args.max_runtime,
                   max_upload_bytes=args.max_upload_mb*1024*1024)
         except (OSError, ValueError, OverflowError) as exc:
+            if getattr(exc,"errno",None)==errno.EADDRINUSE:
+                parser.error(f"Could not start local service: port {args.port} is already in use, perhaps by another "
+                             "DOPPLERGEIST service. Choose another one with --port")
             parser.error(f"Could not start local service: {exc}")
     elif args.command=="analyze":
         if args.plot_event_details:
