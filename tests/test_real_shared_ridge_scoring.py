@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from dopplergeist.aircraft_types import load_classes, track_class
 from dopplergeist.confidence import _possible_harmonic_overlap, _screen_harmonic_overlap
 from dopplergeist.contracts import validate_event
 from dopplergeist import pipeline, tiled_search
@@ -21,6 +22,8 @@ from dopplergeist.search import rank_candidates, score_candidate
 
 
 DATA = Path(__file__).parent / "data"
+# The recorded index stores type codes but no engine types, and a search leaves out unknown types.
+AIRCRAFT_CLASSES = load_classes(DATA / "flight-archive-2026-05-17/icao_aircraft_types.js")[0]
 
 
 def recorded_events(kind):
@@ -176,14 +179,15 @@ def real_flight_hypotheses():
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to an archived real CPA/index fixture")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(recorded_events("shared"))
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events,
-                                            max_candidates=20000)
+    table = pd.DataFrame(fixture["cpa_rows"])
+    observed = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(sorted(set(table.flight_id)))}
+    confirmed = [track for track in observed if track_class(observed[track], AIRCRAFT_CLASSES) in ("piston", "turbine")]
+    candidates, _ = association_candidates(table[table.flight_id.isin(confirmed)], events, max_candidates=20000)
     joint = next(row for row in candidates if len(row["event_indices"]) == 2)
     singletons = [row for index in range(2)
                   for row in [item for item in candidates if item["event_indices"] == [index]][:3]]
     identifiers = {entry["flight_id"] for row in [joint, *singletons] for entry in row["passes"]}
-    tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(sorted(identifiers))}
-    assert set(tracks) == identifiers
+    tracks = {identifier: observed[identifier] for identifier in identifiers}
     # These real trajectories are deliberately unrelated hypotheses, with no
     # claim that they recorded ESID103's date, receiver location or aircraft.
     return events, measurements, fixture["point"], tracks, joint, singletons
@@ -210,7 +214,7 @@ def test_real_tiled_search_keeps_conflicts_separate_from_retention_pruning(real_
                              "matched_group_support_minus_normalized_residual")
     rows, counts = tiled_search._score(pd.DataFrame([position]), selected, events, measurements,
         tiled_search.SearchBudget(top_k=100), {"mode": "robust_ridge", "time_sweep_s": 0},
-        {"association": "subsets"}, ledger=ledger, stage="coarse:shared-paths")
+        {"association": "subsets", "_aircraft_type_classes": AIRCRAFT_CLASSES}, ledger=ledger, stage="coarse:shared-paths")
     details = counts["unclassified_candidate_assessments"]
     conflicts = [detail for detail in details
                  if "reused_ridge_observations" in detail["scoring_assessment"]["reasons"]]
