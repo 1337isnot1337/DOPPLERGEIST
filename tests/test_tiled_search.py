@@ -1,4 +1,6 @@
 from dataclasses import replace
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +11,7 @@ import pytest
 from dopplergeist.audio import Spectrum
 from dopplergeist.data_access import DataUnavailable, FlightIndex
 from dopplergeist.geometry import Track, ecef
+from dopplergeist.matching import prepare_events
 from dopplergeist.terrain import Terrain
 from dopplergeist.tiled_search import SearchBudget, _score, grid_tiles, merge_candidates, search_national, tile_points
 
@@ -46,6 +49,49 @@ def scenario(tmp_path, count=2, receiver_offset=(0, 0)):
     return index, tracks, events, measurements, bounds, times, origin
 
 
+DATA = Path(__file__).parent / "data"
+
+
+def real_index(path, flights, times):
+    """Index the saved ADS-B positions of the named aircraft.
+
+    The index claims complete coverage, so that only the model can make a search partial.
+    """
+    cases = json.loads((DATA / "real-cpa-clock-tracks.json").read_text())["cases"]
+    tracks = {case["track"]["id"][:6]: case["track"] for case in cases}
+    frames = [pd.DataFrame({"flight_id": name, "time_s": track["time"], "lat": track["lat"], "lon": track["lon"],
+                            "alt_m": track["altitude"], "altitude_basis": "ellipsoidal",
+                            "typecode": track["typecode"]})
+              for name, track in ((name, tracks[name]) for name in flights)]
+    return FlightIndex.build(path, frames, sources=[],
+                             class_map={"B06": "turbine", "C172": "piston", "H500": "turbine", "P28A": "piston"},
+                             coverage={"bounds": [-125, 24, -66, 50], "time_range_s": times, "all_aircraft": True})
+
+
+def real_ridges(*groups, **settings):
+    """Prepare ridges measured in the reference recording, named by their group number."""
+    events = json.loads((DATA / "real-search-workloads.json").read_text())["events"]
+    return prepare_events([event for event in events if event["harmonic_group_id"][-4:] in groups], **settings)
+
+
+def real_scenario(tmp_path, groups=("0012", "0013", "0015"), flights=("a18a1d", "a1e3ae", "a8080a")):
+    """Three real flights over Kane County, Illinois and ridges from a real recording.
+
+    The recording was made elsewhere. The clock and the receiver area are
+    calculation controls, so no score or place here is a location result.
+    """
+    times = [1711724800., 1711725700.]
+    index = real_index(tmp_path / "real.sqlite", flights, times)
+    tracks = list(index.query(index.report["coverage"]["bounds"], times))
+    events, measurements = real_ridges(*groups)
+    bounds = (-88.875, 42.035, -88.805, 42.09)
+    return index, tracks, events, measurements, bounds, times, 1711722240.
+
+
+# Wide enough that two of the flights compete for the one ridge of group 0013.
+COMPETING = {"offset_tolerance_s": 400.}
+
+
 def compact(rows):
     return [(tuple(r["flight_ids"]), r["x"], r["y"], round(r["score"], 8), round(r["recording_start_time_s"], 5)) for r in rows]
 
@@ -57,6 +103,7 @@ def test_tiled_equals_untiled_boundary_and_locked_timing(tmp_path):
     settings = {"mode": "ridge", "time_origin": origin, "time_sweep_s": 0}
     all_points = pd.concat([tile_points(cells, 1000, bounds, terrain, "EPSG:5070") for _, cells in grid_tiles(bounds, 1000, 2)], ignore_index=True)
     all_points["point_id"] = np.arange(len(all_points))
+    tracks = list(index.query(bounds, times))  # The index estimates smooth motion.
     expected, _ = _score(all_points, tracks, events, measurements, budget, settings, {})
     result = search_national([index], terrain, events, measurements, time_range_s=times, output_dir=tmp_path / "run",
                              bounds=bounds, budget=budget, scoring=settings)
@@ -110,26 +157,11 @@ def test_ridge_only_adapter_and_exact_recording_clock(tmp_path):
 def test_overlapping_refinement_scores_the_complete_grid_union_once(tmp_path, monkeypatch):
     from dopplergeist import tiled_search
 
-    index, tracks, events, measurements, bounds, times, origin = scenario(tmp_path)
-    # A translated alternative flight pair produces a competing location whose
-    # refinement overlaps the first pair. Both associations must be retained.
-    forward = Transformer.from_crs("EPSG:4326", "EPSG:5070", always_xy=True)
-    inverse = Transformer.from_crs("EPSG:5070", "EPSG:4326", always_xy=True)
-    frames = []
-    for track in list(tracks):
-        x, y = forward.transform(track.lon, track.lat)
-        lon, lat = inverse.transform(x + 1000, y)
-        alternative = Track("alternative-" + track.id, track.time, lat, lon, track.altitude)
-        tracks.append(alternative)
-        for item in (track, alternative):
-            frames.append(pd.DataFrame({"flight_id": item.id, "time_s": item.time,
-                                        "lat": item.lat, "lon": item.lon, "alt_m": item.altitude,
-                                        "altitude_basis": "ellipsoidal"}))
-    index = FlightIndex.build(tmp_path / "alternatives.sqlite", frames, sources=[],
-                              coverage=index.report["coverage"])
-    terrain = Terrain(constant_m=0)
-    budget = SearchBudget(spacing_m=1000, tile_cells=4, top_k=200,
-                          refine_spacing_m=500, refine_finalists=4)
+    # Two flights compete for one ridge. Both associations must be retained.
+    index, tracks, events, measurements, bounds, times, origin = real_scenario(tmp_path, groups=("0013",))
+    terrain = Terrain(constant_m=228)
+    budget = SearchBudget(spacing_m=2000, tile_cells=4, top_k=200,
+                          refine_spacing_m=1000, refine_finalists=4)
     settings = {"mode": "ridge", "time_origin": origin, "time_sweep_s": 0}
     requested, evaluated = [], []
     fine_phase = False
@@ -150,7 +182,8 @@ def test_overlapping_refinement_scores_the_complete_grid_union_once(tmp_path, mo
     monkeypatch.setattr(tiled_search, "tile_points", observe_points)
     monkeypatch.setattr(tiled_search, "_score", observe_score)
     result = search_national([index], terrain, events, measurements, time_range_s=times,
-                             output_dir=tmp_path / "overlap", bounds=bounds, budget=budget, scoring=settings)
+                             output_dir=tmp_path / "overlap", bounds=bounds, budget=budget, scoring=settings,
+                             filters=COMPETING, workers=1)
     all_points = pd.concat(requested, ignore_index=True)
     union = all_points.drop_duplicates(["x", "y"]).copy()
     assert len(all_points) > len(union), "Fixture must include overlapping refinement rectangles"
@@ -159,7 +192,7 @@ def test_overlapping_refinement_scores_the_complete_grid_union_once(tmp_path, mo
     assert result["refinement_points_searched"] == len(union)
     assert result["refinement_points_skipped"] == len(all_points) - len(union)
     union["point_id"] = np.arange(len(union))
-    expected, _ = _score(union, tracks, events, measurements, budget, settings, {})
+    expected, _ = _score(union, tracks, events, measurements, budget, settings, COMPETING)
     expected = merge_candidates(result["coarse_ranked"] + expected, budget.top_k)
     assert len({tuple(row["flight_ids"]) for row in expected}) >= 2
     assert compact(result["ranked"]) == compact(expected)
@@ -303,7 +336,7 @@ def test_finite_retention_bound_matches_untiled_and_recovers_missing_ledger(tmp_
 
 def test_successful_best_row_with_unknown_trials_has_no_optimistic_finite_bound(tmp_path, monkeypatch):
     from dopplergeist import tiled_search
-    index, _, events, measurements, bounds, times, origin = scenario(tmp_path)
+    index, _, events, measurements, bounds, times, origin = real_scenario(tmp_path)
     original = tiled_search.score_candidate
 
     def incomplete(*args, **kwargs):
@@ -316,10 +349,11 @@ def test_successful_best_row_with_unknown_trials_has_no_optimistic_finite_bound(
         return result
 
     monkeypatch.setattr(tiled_search, "score_candidate", incomplete)
-    result = search_national([index], Terrain(constant_m=0), events, measurements, time_range_s=times,
+    result = search_national([index], Terrain(constant_m=228), events, measurements, time_range_s=times,
                              output_dir=tmp_path / "unknown", bounds=bounds,
-                             budget=SearchBudget(spacing_m=1000, tile_cells=4, top_k=1, refine_spacing_m=1000),
-                             scoring={"mode": "robust_ridge", "time_origin": origin, "time_sweep_s": 0})
+                             budget=SearchBudget(spacing_m=2000, tile_cells=4, top_k=1, refine_spacing_m=2000),
+                             scoring={"mode": "robust_ridge", "time_origin": origin, "time_sweep_s": 0},
+                             filters={"time_tolerance_s": 0.}, workers=1)
     assert result["ranked"] and result["status"] == "partial"
     assert not result["model_support_complete"]
     finite = result["finite_search_evidence"]
