@@ -2,7 +2,9 @@
 
 ![DOPPLERGEIST — aircraft Doppler audio geolocation](https://raw.githubusercontent.com/1337isnot1337/DOPPLERGEIST/main/docs/assets/dopplergeist-banner.svg)
 
-**DOPPLERGEIST** is a Python CLI and local web application for aircraft Doppler audio geolocation. It detects candidate flyover signals in recordings, retrieves historical ADS-B flight tracks, models acoustic propagation, and ranks possible recording locations.
+When a plane flies past, its sound drops in pitch, like a passing siren. **DOPPLERGEIST** measures that drop in a recording and compares it with public ADS-B flight tracks to rank the places where the microphone could have been. It has a command line and a local browser page.
+
+It searches propeller aircraft only and leaves out jets. You need to know when the recording started, at least as an earliest and a latest time in UTC. Many recordings end as "inconclusive", above all those with a single flyover.
 
 ![Automatic MP3 flyover analysis and ranked aircraft search](https://raw.githubusercontent.com/1337isnot1337/DOPPLERGEIST/main/docs/assets/livermore-automatic-mp3.png)
 
@@ -12,10 +14,9 @@ The illustrated real-recording experiment ranked a location 476 m from an *infer
 
 Requires **Python 3.11+**. Intel Macs require Python 3.11–3.13; Python 3.14 on Intel macOS is not supported. Install **FFmpeg** separately so that both `ffmpeg` and `ffprobe` are on your `PATH`.
 
-The full CLI and browser workflow require Linux or macOS. Native Windows wheels
-support `discover` only: `analyze`, `serve`, and `job` depend on POSIX facilities
-and fail to start. For the full workflow on Windows, use WSL with Linux, Python,
-and FFmpeg installed inside it.
+DOPPLERGEIST is developed on Linux and also supports macOS. On Windows the program,
+its browser page and job control are checked in CI. A full analysis there is untested,
+so use WSL, which works like Linux.
 
 For the CLI:
 
@@ -32,28 +33,31 @@ python -m pip install dopplergeist
 
 ## Use
 
-Detect candidate acoustic events without flight-data downloads:
+Check a recording first. This needs no flight data:
 
 ```sh
-dopplergeist discover recording.mp3 --output results/discovery
+dopplergeist discover recording.mp3 --output scan --plot-summary
 ```
+
+Open `scan/discovery/discovery.png`. The search needs long lines that fall smoothly from left to right.
 
 Launch the locally hosted upload interface:
 
 ```sh
-dopplergeist serve --jobs jobs --online --port 8765
+dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
 ```
 
-Open `http://127.0.0.1:8765`. For historical flight matching, a **defensible UTC window for the first audio sample** is required; the recording upload timestamp is not sufficient. Geographic searches can consume substantial time, storage, and downloaded aircraft/terrain data.
+Open `http://127.0.0.1:8765`, upload the recording, and enter the earliest and latest UTC time at which it could have started. The first search of a day downloads about 2.4 to 3.7 GB of flight data and needs about 2 GB more for its index. Flight data start in March 2023.
 
-For CLI analysis with an independently supported recording clock:
+The same from the command line, with Berlin as the search area:
 
 ```sh
-dopplergeist analyze recording.mp3 --jobs jobs \
-  --start-utc "2026-01-01T00:00:00Z" \
-  --end-utc "2026-01-01T00:10:00Z" \
-  --time-source "replace with independently supported clock evidence" \
-  --online
+dopplergeist analyze recording.mp3 --jobs cli-jobs \
+  --start-utc "2026-05-17T18:00:00Z" \
+  --end-utc "2026-05-17T18:10:00Z" \
+  --time-source "how you know the time" \
+  --country DE --bounds 13.0 52.0 14.0 53.0 \
+  --online --max-runtime 14400
 ```
 
 ## Documentation

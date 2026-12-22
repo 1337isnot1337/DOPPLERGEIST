@@ -108,12 +108,12 @@ They are not guaranteed true geometry; the matcher must account for uncertainty.
 (e.g. `ridge_rmse_hz`). A diagnostic score is not a calibrated probability.
 There is no blanket `confidence` float whose semantics different workers can guess.
 
-Default discovery retains its existing artifact, which has no explicit
-`schema_version` field. The shared event contract remains version 1. Only the explicit
-`discover --experimental-episodes` path writes `schema_version: 2` with an
-`episodes` catalog that references compatible `events` children. The checkout
-scanner also requires this switch. See [outputs and
-compatibility](AUDIO_DISCOVERY.md#outputs-and-compatibility).
+The discovery artifact has no explicit `schema_version` field. The shared event
+contract remains version 1. The experimental episode scanner writes
+`schema_version: 2` with an `episodes` catalog that references compatible `events`
+children. The installed command has no switch for it; run
+`scripts/validate_acoustic_episodes.py --experimental-episodes` from a checkout. See the
+[episodes report](ACOUSTIC_EPISODES_REPORT.md).
 
 Experimental children carry `quality.episode_model_version=2`, positive
 `quality.episode_frequency_scale`, and numeric `quality.matching_eligible`.

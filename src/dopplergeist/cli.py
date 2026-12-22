@@ -216,7 +216,7 @@ def finish_job(manager, job_id, args):
         signal.signal(signal.SIGINT,signal.SIG_IGN)
         manager.close()
         option="" if str(args.jobs)=="jobs" else f" --jobs {shlex.quote(str(args.jobs))}"
-        measured=(Path(args.jobs)/job_id/"resume.json").is_file()
+        measured=any((Path(args.jobs)/job_id/name).exists() for name in ("resume.json","reviewed-events"))
         with suppress(OSError):  # The terminal can be gone.
             print(f"\nStopped. Continue with: dopplergeist resume {job_id}{option}" if measured else
                   f"\nStopped before the curves were measured. Start again with: dopplergeist search {job_id}{option}",

@@ -77,7 +77,7 @@ Scan the audio on your own machine. Add a recording-time window to compare what 
     pipx install dopplergeist
     dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
 
-Open `http://127.0.0.1:8765`. Use Linux, macOS or WSL with Python 3.11+ and FFmpeg. On Intel Macs, use Python 3.11–3.13.
+Open `http://127.0.0.1:8765`. Use Linux, macOS or WSL with Python 3.11+ and FFmpeg. A full analysis on native Windows is untested. On Intel Macs, use Python 3.11–3.13.
 
 [Browser workflow ↗](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/PRODUCT.md)
 

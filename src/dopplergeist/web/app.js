@@ -228,7 +228,7 @@ function renderArtifacts(id, items, status) {
   artifactJob = id; artifactPaths = new Set(items.map(item => item.path));
   artifactMeta = new Map(items.map(item => [item.path, item]));
   $('resume').hidden = !['cancelled', 'failed', 'inconclusive'].includes(status)
-    || !artifactPaths.has('resume.json');
+    || !items.some(item => item.path === 'resume.json' || item.path.startsWith('reviewed-events/'));
   $('artifacts').replaceChildren(); $('diagnostics').replaceChildren();
   for (const item of items) {
     const href = artifactUrl(id, item.path);
