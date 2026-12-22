@@ -202,12 +202,14 @@ jobs:
           taskset -c "$benchmark_cpu" python scripts/benchmark_prepared_measurements.py compare \
             --fixture benchmark-inputs/dense-query.json --include-track-query --clock-partition-query \
             --baseline-source "$RUNNER_TEMP/baseline/src" --current-source src \
+            --index benchmark-inputs/reference-region.sqlite \
+            --current-index benchmark-inputs/reference-region-prepared.sqlite \
             --repeats 3 --timeout-s 600 --output results/performance-dense-query \
             "${native_option[@]}"
           taskset -c "$benchmark_cpu" python scripts/benchmark_prepared_flight_search.py compare \
             --fixture benchmark-inputs/dense-query.json \
             --baseline-source "$RUNNER_TEMP/baseline/src" --current-source src \
-            --baseline-index benchmark-inputs/reference-region-prepared.sqlite \
+            --baseline-index benchmark-inputs/reference-region.sqlite \
             --current-index benchmark-inputs/reference-region-prepared.sqlite \
             --preparation-report results/flight-preparation.json \
             --repeats 3 --timeout-s 600 --output results/performance-prepared-flight-search \

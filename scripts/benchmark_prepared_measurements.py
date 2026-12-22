@@ -540,8 +540,9 @@ def compare(args):
             output = args.output / f"{repetition + 1}-{name}"
             command = [sys.executable, str(Path(__file__).resolve()), "_worker", "--source", str(sources[name]),
                        "--fixture", str(args.fixture.resolve()), "--output", str(output.resolve())]
-            if args.index:
-                command.extend(["--index", str(args.index.resolve())])
+            index = args.current_index if name == "current" and args.current_index else args.index
+            if index:
+                command.extend(["--index", str(index.resolve())])
             if args.stage_timing:
                 command.append("--stage-timing")
             if args.include_track_query:
@@ -630,6 +631,8 @@ def main():
     comparison = commands.add_parser("compare", help="Require exact output parity before reporting speedup")
     comparison.add_argument("--fixture", required=True, type=Path)
     comparison.add_argument("--index", type=Path)
+    comparison.add_argument("--current-index", type=Path,
+                            help="Index built by the current source; a source reuses stored velocities only from its own builder")
     comparison.add_argument("--baseline-source", required=True, type=Path, help="Baseline src/ directory")
     comparison.add_argument("--current-source", type=Path, default=ROOT / "src")
     comparison.add_argument("--repeats", type=int, default=3)
