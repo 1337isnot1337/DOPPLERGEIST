@@ -104,6 +104,21 @@ locations, matched group count, omitted proposals, source coverage and residual
 diagnostics. Single-event candidates remain available for a defensible known
 clock, and do not by themselves establish a supported location.
 
+## Fragments beside a full pass
+
+A matched group counts at most 1, whatever its length, so a 9 s fragment could
+outweigh a two-minute flyover. The automatic path leaves a group out of the
+search when at least half of it lies inside a group at least twice as long. That
+is most likely the same flyover, measured on a harmonic that was grouped wrongly.
+It also leaves out a group whose tone falls by less than 6 % when another group
+falls more. The fit allows 2 % of drift in the source, so such a small fall says
+little about the place.
+
+A short group at another time stays, because it can be a second flyover. A flat
+group that is alone is still searched, and so are groups that a user chose. The
+result says what was left out. If the left-out group was not covered by a longer
+one, the search counts as incomplete.
+
 ## Full sensitivity scenarios
 
 `matching.profile_candidate(candidate, track_lookup, all_events,
