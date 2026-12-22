@@ -2,10 +2,8 @@
 
 ## Requirements
 
-- Linux or macOS for the full CLI and browser workflow. Native Windows wheels
-  support `discover` only; `analyze`, `serve`, and `job` fail to start because
-  they require POSIX facilities. On Windows, use a Linux WSL environment for the
-  full workflow and install Python and FFmpeg inside it.
+- Linux or macOS. On Windows the program, its browser page and job control are checked
+  in CI. A full analysis there is untested, so use WSL, which works like Linux.
 - Python 3.11 or newer. Intel Macs require Python 3.11–3.13. Fresh Linux environments were checked with Python 3.12.15
   and 3.14.8 for this checkpoint; CI also exercises the declared Python 3.11 minimum.
 - `ffmpeg` and `ffprobe` on PATH. The MP3 smoke tests use ffmpeg's `libmp3lame`
@@ -15,7 +13,7 @@
 
 ## Install the CLI without a checkout
 
-After the initial PyPI release has been published, the shortest supported installation is:
+The shortest installation is:
 
 ```bash
 pipx install dopplergeist
@@ -23,9 +21,9 @@ dopplergeist --version
 dopplergeist --help
 ```
 
-Or install the Python distribution into an existing environment with `python -m pip install dopplergeist`. The [PyPI publication guide](PYPI.md) describes the first-release setup and status. FFmpeg and ffprobe must be installed separately.
+Or install the Python distribution into an existing environment with `python -m pip install dopplergeist`. The [PyPI guide](PYPI.md) describes releases. FFmpeg and ffprobe must be installed separately.
 
-Until that first PyPI upload, or to install the latest source commit directly, use `pipx` with the GitHub repository:
+To install the latest source commit, use `pipx` with the GitHub repository:
 
 ```bash
 pipx install 'git+https://github.com/1337isnot1337/DOPPLERGEIST.git'

@@ -229,11 +229,9 @@ hop, capped to 0.5–1.5 s) and non-monotonic direction. The line is broken at
 those gaps, and a **Hide flagged shapes** filter is available. Gap and direction
 flags remain review aids; a changing source frequency can produce a
 non-monotonic tone. A single straight, constant-speed pass, however, has a
-monotonic received-frequency curve, so a sustained U/turn or a clearly
-increasing ridge is rejected by the explicit Doppler shape gate before
-matching. Short fragments, flat jitter and small plateaus remain usable. Partial
-exclusions are listed in coverage, and an all-excluded search is inconclusive
-rather than a false location.
+monotonic received-frequency curve, so a sustained U-turn or a clearly increasing
+ridge is marked as an invalid shape. The search still uses marked ridges. Mark
+them **False positive** and analyze again to leave them out.
 
 The browser's primary review unit is the harmonic group. Each group has two
 independent labels: `real_curve` (`good`, `bad`, or unreviewed) and `target`
@@ -624,7 +622,7 @@ and full candidate/refinement diagnostics are saved as downloadable JSON.
 
 The application is available on `main` and remains experimental. Automatic
 synthetic runs have produced accurate hypotheses and inconclusive decisions;
-those are different outcomes. See the [README](../README.md#experimental-results)
+those are different outcomes. See the [README](../README.md#validation-and-results)
 for the reported results.
 
 Curve review labels are local human annotations, not calibrated probabilities or
