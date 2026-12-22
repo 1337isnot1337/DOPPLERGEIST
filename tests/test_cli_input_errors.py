@@ -67,6 +67,14 @@ def test_serve_reports_job_store_initialization_error_without_traceback():
     assert "Traceback" not in run.stderr
 
 
+def test_every_job_command_names_the_folder_of_an_unknown_job(tmp_path):
+    for command in ("job", "search", "resume", "cancel", "delete"):
+        run = _run_cli(command, "0" * 32, "--jobs", tmp_path)
+        assert run.returncode == 2
+        assert f"No job {'0' * 32} in {tmp_path.resolve()}. List the saved jobs with" in run.stderr
+    assert not any(tmp_path.iterdir())
+
+
 def test_serve_reports_occupied_port_without_traceback(tmp_path):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

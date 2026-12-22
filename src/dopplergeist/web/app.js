@@ -452,7 +452,9 @@ function bestPlaceCard(value) {
   facts.append(node('span', score));
   if (candidate.uncertainty) {
     const u = candidate.uncertainty;
-    facts.append(node('span', `${u.kind === 'calibrated' ? 'Calibrated uncertainty' : 'Sensitivity radius'}: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`));
+    facts.append(node('span', u.kind === 'calibrated'
+      ? `Calibrated uncertainty: ${u.radius_m.toFixed(0)} m · ${u.method.replaceAll('_', ' ')}`
+      : `Shifts by up to ${u.radius_m.toFixed(0)} m when the assumptions vary`));
     if (u.coverage_probability !== undefined) facts.append(node('span', `Calibrated coverage: ${(100 * u.coverage_probability).toFixed(0)}% · ${u.calibration_reference}`));
   } else facts.append(node('span', 'How far off the place may be is not known'));
   card.append(facts);
@@ -468,10 +470,13 @@ function bestPlaceCard(value) {
   }
   card.append(links);
   const help = node('details');
-  help.append(node('summary', 'What the score means'),
+  help.append(node('summary', 'What the numbers mean'),
     node('p', 'The score ranks the possible places. Nearby points can score about the same, and the first place can be wrong. The colours compare each score with the highest score. They do not show the chance of finding the recording location.', 'help'));
   if (Number.isFinite(fit)) {
     help.append(node('p', 'Each matched flyover contributes up to one point. The page flags an average below 0.50 as a poor fit and shows every point in red. This display rule does not affect the decision.', 'help'));
+  }
+  if (candidate.uncertainty && candidate.uncertainty.kind !== 'calibrated') {
+    help.append(node('p', 'For the shift, the fit was repeated with slightly different values for the speed of sound, the aircraft height, the start time and the measured pitch. The true place can be farther away than this.', 'help'));
   }
   card.append(help);
   return card;
