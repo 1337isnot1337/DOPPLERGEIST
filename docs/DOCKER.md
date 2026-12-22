@@ -13,7 +13,7 @@ validated. To build from a repository checkout instead:
 docker build --tag dopplergeist:local .
 ```
 
-The multi-stage image builds the four native extensions with GCC. The runtime
+The multi-stage image builds the seven native extensions with GCC. The runtime
 contains Python 3.12, FFmpeg, the installed Python dependencies and browser assets.
 It runs as UID/GID `10001`, with the repository license and bundled notices
 preserved in the installed package. Recordings, jobs, caches and historical
