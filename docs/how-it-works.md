@@ -99,7 +99,7 @@ Preview the local interface
 
 Citation and sources
 
-If you use or write about DOPPLERGEIST, please credit Cinna Davis and cite [the method page](https://itsdavis.com/DOPPLERGEIST/how-it-works.html). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and include the version or commit used.
+If you use or write about DOPPLERGEIST, please credit OpenAI Codex, Cinna Davis and Claude and cite [the method page](https://itsdavis.com/DOPPLERGEIST/how-it-works.html). For a specific experiment, please link to the [field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) and include the version or commit used.
 
 [Software citation file](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/CITATION.cff)
 
