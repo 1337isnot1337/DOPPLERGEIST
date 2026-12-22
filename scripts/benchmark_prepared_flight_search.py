@@ -28,6 +28,8 @@ except ImportError:
     resource = None
 
 ROOT = Path(__file__).resolve().parents[1]
+# The benchmark index stores type codes but no engine types.
+AIRCRAFT_TYPES = ROOT / "tests/data/flight-archive-2026-05-17/icao_aircraft_types.js"
 
 # Query and scientific-output capture adapted from the project's PR #258
 # benchmark_prepared_measurements.py; keep the original scoring harness intact.
@@ -51,6 +53,7 @@ def canonical(value):
 
 def query_tracks(index, points, events, budget, scoring, bounds, time_range):
     """Count actual index traversal while exercising the production overload path."""
+    from dopplergeist.aircraft_types import load_classes
     from dopplergeist.tiled_search import _tracks_for_points
 
     if "elev_m" not in points:
@@ -72,7 +75,7 @@ def query_tracks(index, points, events, budget, scoring, bounds, time_range):
     radius = max(event["slant_range_m"][1] for event in events)
     tracks, points = _tracks_for_points(
         [CountedIndex()], bounds, time_range, budget, points, None, radius,
-        scoring.get("c", 343.0))
+        scoring.get("c", 343.0), {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]})
     accounting = {
         "queried_tracks_in_order": ordered_inventory,
         "queried_track_ids": sorted(inventory),

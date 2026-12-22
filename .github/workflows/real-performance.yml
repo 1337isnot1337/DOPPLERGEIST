@@ -4,7 +4,7 @@ on:
     inputs:
       baseline:
         description: Exact baseline commit for both real-input comparisons
-        default: ae7721b7d3099980b884175cde1a3b07fc3fb1b5
+        default: 5743517013180d2ebec69154325e39042739147c
         required: true
       regional:
         description: Also compare the complete regional HTTP workflow
@@ -47,7 +47,7 @@ env:
   NUMEXPR_NUM_THREADS: '1'
   CC: gcc
   PYTHONPATH: src
-  BASELINE_REF: ${{ inputs.baseline || 'ae7721b7d3099980b884175cde1a3b07fc3fb1b5' }}
+  BASELINE_REF: ${{ inputs.baseline || '5743517013180d2ebec69154325e39042739147c' }}
 jobs:
   compare:
     if: github.event_name != 'push' || github.ref != 'refs/heads/perf/real-pipeline-throughput-20261103'

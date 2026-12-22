@@ -24,6 +24,8 @@ except ImportError:  # Windows does not provide the Unix resource module.
     resource = None
 
 ROOT = Path(__file__).resolve().parents[1]
+# The benchmark index stores type codes but no engine types.
+AIRCRAFT_TYPES = ROOT / "tests/data/flight-archive-2026-05-17/icao_aircraft_types.js"
 
 
 def json_scalar(value):
@@ -62,6 +64,7 @@ def query_tracks(index, points, events, budget, scoring, bounds, time_range, *,
                  anchor_window=None, clock_partition_query=False):
     """Count actual index traversal while exercising the production overload path."""
     from dopplergeist import tiled_search
+    from dopplergeist.aircraft_types import load_classes
 
     requested_time_range = list(time_range)
     narrow_query = getattr(tiled_search, "_partition_query_time_range", None)
@@ -85,7 +88,7 @@ def query_tracks(index, points, events, budget, scoring, bounds, time_range, *,
     radius = max(event["slant_range_m"][1] for event in events)
     tracks, points = tiled_search._tracks_for_points(
         [CountedIndex()], bounds, time_range, budget, points, None, radius,
-        scoring.get("c", 343.0))
+        scoring.get("c", 343.0), {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]})
     accounting = {
         "requested_time_range_s": requested_time_range,
         "effective_time_range_s": list(time_range),
