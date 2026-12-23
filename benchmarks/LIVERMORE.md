@@ -41,7 +41,7 @@ published tracks there are 0 to 6. They cover the other days without another 3 G
 ## What the program gets
 
 - the audio, unchanged
-- the published start time, plus or minus 5 seconds
+- the published start time, plus or minus 5 seconds (`--start-error` changes this)
 - one box of about 35 by 33 km, the same for every recording: 122.00 to 121.60 W, 37.55 to 37.85 N
 - the flight tracks
 
@@ -110,6 +110,62 @@ Distance of the first place, with real traffic:
 
 "none" means that the program listed no place. "(other)" means that the first place belongs to another aircraft.
 
+## How exact the start time has to be
+
+The 17 recordings with real traffic ran three times at
+[a15e545](https://github.com/1337isnot1337/DOPPLERGEIST/commit/a15e5458000033d3a44e62bb878703d91cf22c16). Only the start time range changed.
+The [plan](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63#issuecomment-7965989663) was written down before the runs. The start times come from the
+names of the published files, not from a fit, and every range contains the published time.
+
+```bash
+python benchmarks/livermore_e2e.py results/livermore-300 --start-error 300
+```
+
+| Start time known to | 5 seconds | 1 minute | 5 minutes |
+|---|---|---|---|
+| Recordings | 17 | 17 | 17 |
+| With a listed place | 16 | 16 | 16 |
+| Right aircraft first | 14 | 11 | 8 |
+| Right aircraft anywhere in the list | 16 | 16 | 16 |
+| First place within 100 m | 3 | 2 | 2 |
+| First place within 500 m | 9 | 4 | 3 |
+| First place within 1000 m | 12 | 5 | 4 |
+| Any listed place within 100 m | 14 | 8 | 7 |
+| Any listed place within 500 m | 15 | 10 | 9 |
+| Any listed place within 1000 m | 16 | 11 | 9 |
+| Accepted by the program | 0 | 0 | 0 |
+| Time for all 17 on a busy server | 30 minutes | 2.5 hours | 8.8 hours |
+
+Distance of the first place:
+
+| Recording | 5 seconds | 1 minute | 5 minutes |
+|---|---|---|---|
+| N86LP_R01 | 920 m | 1086 m | 1085 m |
+| N9393T_R02 | 58 m | 19753 m (other) | 19754 m (other) |
+| N788BM_R03 | 1868 m | 22095 m (other) | 12107 m (other) |
+| N60RS_R11 | 133 m | 134 m | 134 m |
+| N4040_R12 | 176 m | 12229 m (other) | 17977 m (other) |
+| N795MM_R13 | 572 m | 3393 m | 12469 m (other) |
+| N248LF_R14 | 149 m | 7361 m | 17510 m |
+| N913TC_R15 | 286 m | 4912 m | 16041 m |
+| N413AK_R16 | 246 m | 5182 m | 21009 m |
+| N500MG_R17 | 513 m | 506 m | 511 m |
+| N621KS_R18 | 6137 m (other) | 1639 m | 13010 m (other) |
+| N172EL_R35 | 1187 m | 12953 m (other) | 19034 m (other) |
+| N748SP_R36 | 13113 m (other) | 7257 m (other) | 9405 m (other) |
+| N61NG_R37 | 53 m | 53 m | 53 m |
+| N456CS_R38 | 148 m | 150 m | 11256 m (other) |
+| N231DT_R57 | none | none | none |
+| N67WL_R59 | 95 m | 95 m | 95 m |
+
+- A narrower range helped 9 recordings. Going from 5 minutes to 5 seconds put the right aircraft first in 6 more (R02, R03, R12, R13, R35 and R38).
+  In 3 others (R14, R15 and R16) the right aircraft was already first, and the first place moved from 16 to 21 km away to within 300 m.
+- It made little or no difference for 5 (R01, R11, R17, R37 and R59). Their first place moved by less than 200 m.
+- It did not help the other 3. R18 was right only with 1 minute, R36 never, and R57 has no curves that can be searched.
+
+With one flyover, a range of a minute is already long enough for another aircraft, or another part of the same flight, to fit as well.
+So give the start time to the second if you can.
+
 ## Limits
 
 These numbers show whether a change helps. They do not show how accurate the program is on a new recording.
@@ -117,7 +173,7 @@ These numbers show whether a change helps. They do not show how accurate the pro
 - The recordings come from two places only, 6.6 km apart: 37 from one and 3 from the other.
 - They were used during development. The changes between these versions were chosen with these recordings in view.
 - The distance is to the phone position that the publisher states. Nobody surveyed it.
-- The start time is known to 5 seconds and the area is small. Most recordings from elsewhere come with less.
+- The start time is known to 5 seconds and the area is small. Most recordings from elsewhere come with less, and the results get worse [quickly](#how-exact-the-start-time-has-to-be).
 - The program accepted none of these places. It lists them as possible places and calls each result inconclusive.
 - Four recordings are of jets (N394FX_R20, N563FX_R21, N958JX_R50 and N7PG_R60). The program never searches jets, so they are left out.
 
