@@ -132,9 +132,44 @@ bytes stayed unchanged. Both new uploads also passed HTTP service restart checks
 The runtime control ended an incomplete regional development search; it supplies
 no national completion, location accuracy or measured-benefit evidence.
 
-Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open.
-Its acceptance still requires completed real jobs for the remaining reasons and both
-positive and negative controls for narrower clocks or additional independent
-events. Those controls must preserve settings, the competitor population, work
-limits, unsupported alternatives and before/after outcomes. No localization
-accuracy or measured benefit follows from this software increment.
+### Does a narrower start time help?
+
+The `narrower_search` step now has a positive and a negative control on real
+recordings. The 17 Livermore recordings of 17 May 2026 were searched three times,
+with the published start time plus or minus 5, 60 and 300 seconds and everything
+else unchanged. The start times come from the published file names, not from a fit.
+[The benchmark page](../benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be)
+lists every result.
+
+- Positive: from 300 to 5 seconds, the right aircraft moved to first place in 6
+  recordings. In 3 others it was already first, and the first place moved from
+  16 to 21 km away to within 300 m.
+- Negative: 5 recordings kept nearly the same first place. In the other 3 the
+  narrower range did not help.
+- No search was accepted as a location, with any range.
+
+These recordings were used during development. The step keeps `benefit: "unmeasured"`,
+because the numbers describe these recordings and not the job that a reader has open.
+
+### Which reasons have occurred in real jobs
+
+On 23 December 2026 the producer read 109 finished jobs on real recordings: the 51 of
+the test above, 53 other Livermore searches and 5 other jobs. Every cited field
+existed, and no saved file changed.
+
+| Result | Jobs | Steps shown |
+| --- | ---: | --- |
+| `search_incomplete` | 54 | `more_events`, `narrower_search`, `missing_data`, `incomplete_assessment` |
+| `insufficient_independent_events` | 34 | `more_events`, `narrower_search` |
+| `partial_flight_coverage` | 14 | `more_events`, `missing_data`, `narrower_search` |
+| `unreconciled_discovery_group` | 5 | `acoustic_preparation` |
+| `work_limit` | 1 | `work_limit` |
+| `data_unavailable` | 1 | `data_access_limit` |
+
+Real jobs checked earlier cover `recording_time` and `no_events`.
+
+Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open for
+the other steps. No finished job has ended with two places that fit almost equally
+well (`competing_hypotheses`), and `no_match`, `poor_fit`, `track_support`,
+`acoustic_fit`, `source_drift`, `event_independence` and `event_assessment_limit` have
+run only on saved measurements in the tests.
