@@ -18,7 +18,7 @@ import time
 import uuid
 
 from . import event_reviews, group_merges, group_reviews, manual_lines
-from .contracts import utc_timestamp, validate_recording, validate_request, validate_result
+from .contracts import MAX_RUNTIME_S, utc_timestamp, validate_recording, validate_request, validate_result
 from .event_reviews import false_positive_ids
 from .group_merges import expand_group_id, read_group_merges, write_group_merges
 from .group_reviews import read_group_reviews, write_group_reviews
@@ -220,7 +220,7 @@ def request_local_cancel(root, job_id):
 
 
 class JobManager:
-    def __init__(self, root, config=None, *, max_pending=4, max_runtime_s=3600, max_upload_bytes=100*1024*1024):
+    def __init__(self, root, config=None, *, max_pending=4, max_runtime_s=MAX_RUNTIME_S, max_upload_bytes=100*1024*1024):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config = config or {}

@@ -20,7 +20,7 @@
 When a plane flies past, its sound drops in pitch. How fast it drops depends on where you are standing. **DOPPLERGEIST** measures that drop in a recording, compares it with public flight tracks and ranks the places where the microphone could have been.
 
 <p align="center">
-  <a href="https://itsdavis.com/DOPPLERGEIST/">Listen to a flyover</a> &middot;
+  <a href="https://itsdavis.com/DOPPLERGEIST/#livermore">Listen to a flyover</a> &middot;
   <a href="#quickstart">Install</a> &middot;
   <a href="#how-it-works">How it works</a> &middot;
   <a href="#results">Results</a> &middot;
