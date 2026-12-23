@@ -153,16 +153,21 @@ because the numbers describe these recordings and not the job that a reader has 
 
 ### Which reasons have occurred in real jobs
 
-On 23 December 2026 the producer read 109 finished jobs on real recordings: the 51 of
-the test above, 53 other Livermore searches and 5 other jobs. Every cited field
+On 23 December 2026 the producer read 127 finished jobs on real recordings: the 51 of
+the test above, 17 from [compressed copies](../benchmarks/LIVERMORE.md#what-compression-costs)
+of the same recordings, 53 other Livermore searches and 6 other jobs. Every cited field
 existed, and no saved file changed.
 
 | Result | Jobs | Steps shown |
 | --- | ---: | --- |
-| `search_incomplete` | 54 | `more_events`, `narrower_search`, `missing_data`, `incomplete_assessment` |
-| `insufficient_independent_events` | 34 | `more_events`, `narrower_search` |
+| `search_incomplete` | 58 | `more_events`, `narrower_search`, `missing_data`, `incomplete_assessment` |
+| `insufficient_independent_events` | 44 | `more_events`, `narrower_search`, `poor_fit` |
 | `partial_flight_coverage` | 14 | `more_events`, `missing_data`, `narrower_search` |
 | `unreconciled_discovery_group` | 5 | `acoustic_preparation` |
+| `source_drift_unresolved` | 1 | `source_drift`, `poor_fit` |
+| `inconsistent_event_match` | 1 | `acoustic_fit`, `poor_fit` |
+| `retention_may_hide_alternatives` | 1 | `narrower_search` |
+| `no_matching_flights` | 1 | `no_match` |
 | `work_limit` | 1 | `work_limit` |
 | `data_unavailable` | 1 | `data_access_limit` |
 
@@ -170,6 +175,5 @@ Real jobs checked earlier cover `recording_time` and `no_events`.
 
 Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open for
 the other steps. No finished job has ended with two places that fit almost equally
-well (`competing_hypotheses`), and `no_match`, `poor_fit`, `track_support`,
-`acoustic_fit`, `source_drift`, `event_independence` and `event_assessment_limit` have
-run only on saved measurements in the tests.
+well (`competing_hypotheses`), and `track_support`, `event_independence` and
+`event_assessment_limit` have run only on saved measurements in the tests.

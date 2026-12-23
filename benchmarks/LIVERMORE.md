@@ -166,6 +166,59 @@ Distance of the first place:
 With one flyover, a range of a minute is already long enough for another aircraft, or another part of the same flight, to fit as well.
 So give the start time to the second if you can.
 
+## What compression costs
+
+The same 17 recordings, with the start time known to 5 seconds, ran again from compressed copies at
+[5d4fe7e](https://github.com/1337isnot1337/DOPPLERGEIST/commit/5d4fe7ebf046b006d8d19d7ad7f442afb7a05dca). The WAV column is the
+5-second run above. The search code is the same in both versions. The
+[plan](https://github.com/1337isnot1337/DOPPLERGEIST/issues/54#issuecomment-8010197420) was written down before the runs.
+
+```bash
+python benchmarks/livermore_e2e.py results/livermore-opus --encode opus-24k
+```
+
+| Audio | Published WAV | Opus, 24 kb/s |
+|---|---|---|
+| Recordings | 17 | 17 |
+| With a listed place | 16 | 16 |
+| Right aircraft first | 14 | 10 |
+| First place within 100 m | 3 | 1 |
+| First place within 500 m | 9 | 3 |
+| First place within 1000 m | 12 | 6 |
+| Any listed place within 100 m | 14 | 12 |
+| Any listed place within 500 m | 15 | 13 |
+| Any listed place within 1000 m | 16 | 14 |
+| Accepted by the program | 0 | 0 |
+
+Distance of the first place:
+
+| Recording | Published WAV | Opus, 24 kb/s |
+|---|---|---|
+| N86LP_R01 | 920 m | 980 m |
+| N9393T_R02 | 58 m | none |
+| N788BM_R03 | 1868 m | 20115 m (other) |
+| N60RS_R11 | 133 m | 4915 m |
+| N4040_R12 | 176 m | 14787 m (other) |
+| N795MM_R13 | 572 m | 772 m |
+| N248LF_R14 | 149 m | 219 m |
+| N913TC_R15 | 286 m | 136 m |
+| N413AK_R16 | 246 m | 1555 m |
+| N500MG_R17 | 513 m | 873 m |
+| N621KS_R18 | 6137 m (other) | 6118 m (other) |
+| N172EL_R35 | 1187 m | 14232 m (other) |
+| N748SP_R36 | 13113 m (other) | 13101 m (other) |
+| N61NG_R37 | 53 m | 24 m |
+| N456CS_R38 | 148 m | 3234 m |
+| N231DT_R57 | none | 13544 m (other) |
+| N67WL_R59 | 95 m | 5980 m |
+
+- Opus at 24 kb/s is about the quality of a voice message. It cost 4 of the 14 right aircraft and 6 of the 12 first places within 1 km.
+- In R02, R03 and R12 the program measured the falling tones over a shorter time, or in more pieces, than in the WAV file.
+- R15 and R37 came closer, by 150 m and 29 m.
+
+So use the original file from the phone, not a copy that a chat app has compressed. This tests the codec only. A phone's own noise
+reduction and gain control come before it and are not measured here.
+
 ## Limits
 
 These numbers show whether a change helps. They do not show how accurate the program is on a new recording.
