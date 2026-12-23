@@ -30,6 +30,8 @@ FILES = {"final_results_40_cases.csv": (25838, "33e249ce500f678d533150a65ec67118
 DAY = "2026-05-17"
 BOX = ("-122.00", "37.55", "-121.60", "37.85")  # contains both published places and is centred on neither
 RADII = (100, 500, 1000)
+ENCODINGS = {"mp3-64k": (".mp3", ("-c:a", "libmp3lame", "-b:a", "64k")),
+             "opus-24k": (".ogg", ("-c:a", "libopus", "-b:a", "24k"))}
 
 
 def recordings(data):
@@ -63,14 +65,29 @@ def published_index(rows, geoid_path, path):
                       class_map={row["typecode"]: row["class"] for row in rows})
 
 
-def analyze(row, out, config, start_error=5):
+def encoded(row, out, encoding):
+    """Return the published recording, or a compressed copy of it."""
+    source = row["folder"] / row["audio_file"]
+    if encoding is None:
+        return source
+    suffix, options = ENCODINGS[encoding]
+    copy = out / "audio" / f"{row['case']}{suffix}"
+    if not copy.exists():
+        copy.parent.mkdir(exist_ok=True)
+        draft = copy.with_name("draft" + suffix)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), *options, str(draft)], check=True)
+        draft.replace(copy)
+    return copy
+
+
+def analyze(row, out, config, start_error=5, encoding=None):
     """Run the program on one recording, or read the saved result of an earlier run."""
-    saved = out / f"{row['case']}.json"
+    saved, audio = out / f"{row['case']}.json", encoded(row, out, encoding)
     start = datetime.fromisoformat(row["audio_start_utc"])
     window = [start - timedelta(seconds=start_error), start + timedelta(seconds=start_error)]
     if not saved.exists():
         done = subprocess.run(
-            [sys.executable, "-m", "dopplergeist.cli", "analyze", str(row["folder"] / row["audio_file"]), "--json",
+            [sys.executable, "-m", "dopplergeist.cli", "analyze", str(audio), "--json",
              "--jobs", str(out / "jobs"), "--config", str(config), "--bounds", *BOX, "--max-runtime", "7200",
              "--start-utc", window[0].isoformat(), "--end-utc", window[1].isoformat()], stdout=subprocess.PIPE, text=True)
         try:
@@ -89,6 +106,8 @@ def analyze(row, out, config, start_error=5):
     used = result["recording"]["time_window"]
     if [datetime.fromisoformat(used[name]) for name in ("start_utc", "end_utc")] != window:
         raise SystemExit(f"{saved} used another start time. Choose a new output folder.")
+    if result["recording"]["source_sha256"] != hashlib.sha256(audio.read_bytes()).hexdigest():
+        raise SystemExit(f"{saved} used other audio. Choose a new output folder.")
     return result
 
 
@@ -126,6 +145,7 @@ def main():
                         help=f"archive: all traffic of {DAY}, 17 recordings. published: only the tracks in the dataset, 36 recordings")
     parser.add_argument("--start-error", type=float, default=5, metavar="SECONDS",
                         help="the program gets the published start time plus or minus this many seconds (default: 5)")
+    parser.add_argument("--encode", choices=ENCODINGS, help="give the program a compressed copy of each recording")
     parser.add_argument("--cases", help="only these recordings, for example N784MB_R04,N788BM_R03")
     args = parser.parse_args()
     if not 0 < args.start_error <= 3600:
@@ -160,7 +180,7 @@ def main():
     labels = []
     for number, row in enumerate(rows, 1):
         print(f"{number} of {len(rows)}: {row['case']}", file=sys.stderr, flush=True)
-        labels.append(label(row, analyze(row, out, out / "config.json", args.start_error)))
+        labels.append(label(row, analyze(row, out, out / "config.json", args.start_error, args.encode)))
     (out / "table.md").write_text(report(labels))
     print(report(labels), end="")
 
