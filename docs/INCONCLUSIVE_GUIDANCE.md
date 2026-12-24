@@ -209,5 +209,6 @@ Real jobs checked earlier cover `recording_time` and `no_events`.
 
 Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open for
 the other steps. No finished job has ended with two places that fit almost equally
-well (`competing_hypotheses`), and `track_support`, `event_independence` and
-`event_assessment_limit` have run only on saved measurements in the tests.
+well (`competing_hypotheses`). `event_assessment_limit` has appeared only in a test with
+saved measurements. `track_support` is tested only where it must not appear, and
+`event_independence` has no test yet.
