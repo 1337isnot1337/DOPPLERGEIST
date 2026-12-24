@@ -85,6 +85,17 @@ def test_acquisition_moves_within_its_band():
     assert fractions == sorted(fractions) and 0.45 <= fractions[0] and fractions[-1] < 0.55
 
 
+def test_reading_the_archive_moves_the_progress():
+    def fraction(**details):
+        return automatic._acquisition_fraction(details)
+
+    # The first reports of the later steps come before the archive is read.
+    assert fraction(phase="creating_sample_lookup", rows=0) == fraction(phase="building_segments", rows=0, segments=0) == 0.45
+    assert fraction(phase="decoding_archive", bytes_done=0, bytes_total=100) == 0.45
+    assert fraction(phase="decoding_archive", bytes_done=50, bytes_total=100) == pytest.approx(0.475)
+    assert fraction(phase="decoding_archive", bytes_done=100, bytes_total=100) == fraction(phase="building_segments", rows=5)
+
+
 def test_decode_progress_and_throttle():
     fraction, message = automatic._decode_progress(0.05, 0.14, "Decoding audio", decoded_s=90, duration_s=180)
     assert fraction == pytest.approx(0.095) and message == "Decoding audio: 1:30 of 3:00 decoded."

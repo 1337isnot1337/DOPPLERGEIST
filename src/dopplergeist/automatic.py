@@ -261,17 +261,26 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
     last_acquisition_report = 0.0
     last_acquisition_phase = None
     acquisition_fraction = 0.35
+    reading_archive = False
 
     def report_acquisition_progress(**details):
-        nonlocal last_acquisition_report, last_acquisition_phase, acquisition_fraction
+        nonlocal last_acquisition_report, last_acquisition_phase, acquisition_fraction, reading_archive
         now = time.monotonic()
         phase = str(details.get("phase", "working")).replace("_", " ")
+        if phase == "decoding archive" and details.get("bytes_total"):
+            reading_archive = details["bytes_done"] < details["bytes_total"]
+        elif phase in ("staging samples", "building segments") and reading_archive:
+            return  # These run while the archive is read, and only the archive has a known end.
         if phase == last_acquisition_phase and now - last_acquisition_report < 2.0:
             return
+        fraction = _acquisition_fraction(details)
         label = details.get("label")
         message = f"{label}: {phase}" if label else phase[:1].upper() + phase[1:]
         done, total = details.get("bytes_done"), details.get("bytes_total")
-        if isinstance(done, (int, float)) and math.isfinite(done):
+        if phase == "decoding archive" and total:
+            message = f"Reading the flight data: {done / total:.0%} done"
+            details = {}
+        elif isinstance(done, (int, float)) and math.isfinite(done):
             if isinstance(total, (int, float)) and math.isfinite(total) and total > 0:
                 message += f" ({done / (1024 * 1024):.0f}/{total / (1024 * 1024):.0f} MiB)"
             else:
@@ -285,7 +294,7 @@ def analyze(request, output_dir, config=None, progress=lambda *args, **kwargs: N
                 metrics.append(f"{value:,} {metric_label}")
         if metrics:
             message += f" ({', '.join(metrics)})"
-        acquisition_fraction = max(acquisition_fraction, _acquisition_fraction(details))
+        acquisition_fraction = max(acquisition_fraction, fraction)
         progress("acquisition", acquisition_fraction, message=message, **running_state)
         last_acquisition_report, last_acquisition_phase = now, phase
 
@@ -620,9 +629,13 @@ def _discovery_progress(phase, done_s=None, duration_s=None, **_):
 
 def _acquisition_fraction(details):
     phase = details.get("phase")
+    done, total = details.get("bytes_done"), details.get("bytes_total")
+    if phase == "decoding_archive" and total:
+        return 0.45 + 0.05 * min(1.0, max(0.0, done / total))
+    if phase in ("staging_samples", "creating_sample_lookup", "building_segments") and details.get("rows") == 0:
+        return 0.45  # Reported once at the start, before the archive is read.
     if phase in _ACQUISITION_PHASES:
         return _ACQUISITION_PHASES[phase]
-    done, total = details.get("bytes_done"), details.get("bytes_total")
     if (isinstance(done, (int, float)) and isinstance(total, (int, float))
             and math.isfinite(done) and math.isfinite(total) and total > 0):
         return 0.35 + 0.10 * min(1.0, max(0.0, done / total))
