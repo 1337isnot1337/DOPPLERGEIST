@@ -174,47 +174,48 @@ The same 17 recordings, with the start time known to 5 seconds, ran again from c
 [plan](https://github.com/1337isnot1337/DOPPLERGEIST/issues/54#issuecomment-8010197420) was written down before the runs.
 
 ```bash
+python benchmarks/livermore_e2e.py results/livermore-mp3 --encode mp3-64k
 python benchmarks/livermore_e2e.py results/livermore-opus --encode opus-24k
 ```
 
-| Audio | Published WAV | Opus, 24 kb/s |
-|---|---|---|
-| Recordings | 17 | 17 |
-| With a listed place | 16 | 16 |
-| Right aircraft first | 14 | 10 |
-| First place within 100 m | 3 | 1 |
-| First place within 500 m | 9 | 3 |
-| First place within 1000 m | 12 | 6 |
-| Any listed place within 100 m | 14 | 12 |
-| Any listed place within 500 m | 15 | 13 |
-| Any listed place within 1000 m | 16 | 14 |
-| Accepted by the program | 0 | 0 |
+| Audio | Published WAV | MP3, 64 kb/s | Opus, 24 kb/s |
+|---|---|---|---|
+| Recordings | 17 | 17 | 17 |
+| With a listed place | 16 | 17 | 16 |
+| Right aircraft first | 14 | 13 | 10 |
+| First place within 100 m | 3 | 3 | 1 |
+| First place within 500 m | 9 | 9 | 3 |
+| First place within 1000 m | 12 | 10 | 6 |
+| Any listed place within 100 m | 14 | 13 | 12 |
+| Any listed place within 500 m | 15 | 15 | 13 |
+| Any listed place within 1000 m | 16 | 16 | 14 |
+| Accepted by the program | 0 | 0 | 0 |
 
 Distance of the first place:
 
-| Recording | Published WAV | Opus, 24 kb/s |
-|---|---|---|
-| N86LP_R01 | 920 m | 980 m |
-| N9393T_R02 | 58 m | none |
-| N788BM_R03 | 1868 m | 20115 m (other) |
-| N60RS_R11 | 133 m | 4915 m |
-| N4040_R12 | 176 m | 14787 m (other) |
-| N795MM_R13 | 572 m | 772 m |
-| N248LF_R14 | 149 m | 219 m |
-| N913TC_R15 | 286 m | 136 m |
-| N413AK_R16 | 246 m | 1555 m |
-| N500MG_R17 | 513 m | 873 m |
-| N621KS_R18 | 6137 m (other) | 6118 m (other) |
-| N172EL_R35 | 1187 m | 14232 m (other) |
-| N748SP_R36 | 13113 m (other) | 13101 m (other) |
-| N61NG_R37 | 53 m | 24 m |
-| N456CS_R38 | 148 m | 3234 m |
-| N231DT_R57 | none | 13544 m (other) |
-| N67WL_R59 | 95 m | 5980 m |
+| Recording | Published WAV | MP3, 64 kb/s | Opus, 24 kb/s |
+|---|---|---|---|
+| N86LP_R01 | 920 m | 980 m | 980 m |
+| N9393T_R02 | 58 m | 92 m | none |
+| N788BM_R03 | 1868 m | 321 m | 20115 m (other) |
+| N60RS_R11 | 133 m | 91 m | 4915 m |
+| N4040_R12 | 176 m | 188 m | 14787 m (other) |
+| N795MM_R13 | 572 m | 13385 m (other) | 772 m |
+| N248LF_R14 | 149 m | 258 m | 219 m |
+| N913TC_R15 | 286 m | 284 m | 136 m |
+| N413AK_R16 | 246 m | 312 m | 1555 m |
+| N500MG_R17 | 513 m | 1203 m | 873 m |
+| N621KS_R18 | 6137 m (other) | 6139 m (other) | 6118 m (other) |
+| N172EL_R35 | 1187 m | 1154 m | 14232 m (other) |
+| N748SP_R36 | 13113 m (other) | 13116 m (other) | 13101 m (other) |
+| N61NG_R37 | 53 m | 49 m | 24 m |
+| N456CS_R38 | 148 m | 155 m | 3234 m |
+| N231DT_R57 | none | 4091 m (other) | 13544 m (other) |
+| N67WL_R59 | 95 m | 4772 m | 5980 m |
 
+- MP3 at 64 kb/s changed the counts little. R13, R17 and R59 moved out of the first 1 km, and R03 moved in.
 - Opus at 24 kb/s is about the quality of a voice message. It cost 4 of the 14 right aircraft and 6 of the 12 first places within 1 km.
-- In R02, R03 and R12 the program measured the falling tones over a shorter time, or in more pieces, than in the WAV file.
-- R15 and R37 came closer, by 150 m and 29 m.
+  In R02, R03 and R12 the program measured the falling tones over a shorter time, or in more pieces, than in the WAV file.
 
 So use the original file from the phone, not a copy that a chat app has compressed. This tests the codec only. A phone's own noise
 reduction and gain control come before it and are not measured here.
