@@ -169,7 +169,7 @@ So give the start time to the second if you can.
 ## What compression costs
 
 The same 17 recordings, with the start time known to 5 seconds, ran again from compressed copies at
-[5d4fe7e](https://github.com/1337isnot1337/DOPPLERGEIST/commit/5d4fe7ebf046b006d8d19d7ad7f442afb7a05dca). The WAV column is the
+[8c26fb5](https://github.com/1337isnot1337/DOPPLERGEIST/commit/8c26fb5917b5ffea1b908540d98e53edf30040f2). The WAV column is the
 5-second run above. The search code is the same in both versions. The
 [plan](https://github.com/1337isnot1337/DOPPLERGEIST/issues/54#issuecomment-8010197420) was written down before the runs.
 
