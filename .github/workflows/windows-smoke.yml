@@ -20,12 +20,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      # pip still builds, installs and checks the package. uv downloads the dependencies
-      # during the build, which takes it a few seconds instead of about 40.
+      # pip still builds, installs and checks the package. uv installs the dependencies
+      # during the build. That takes it about 15 seconds, and pip about 50.
       - name: Install the package
         shell: bash
         env:
-          # The work disk is much faster than the system disk.
+          # The work disk is faster than the system disk.
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
