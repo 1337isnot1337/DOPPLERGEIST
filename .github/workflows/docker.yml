@@ -14,6 +14,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Save the slow layers for pull requests, once a week for each Dockerfile,
+  # dependency list and Docker version. Published images do not use them.
+  layers:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: name
+        run: |
+          echo "docker=$(docker version --format '{{.Server.Version}}')" >> "$GITHUB_OUTPUT"
+          echo "week=$(date --utc +%G-%V)" >> "$GITHUB_OUTPUT"
+      - name: Look for this week's layers
+        id: saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docker-layers.tar.zst
+          key: docker-layers-${{ steps.name.outputs.docker }}-${{ hashFiles('Dockerfile', 'pyproject.toml') }}-${{ steps.name.outputs.week }}
+          lookup-only: true
+      - name: Build and pack the layers
+        if: steps.saved.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          scripts/docker_memory_store.sh
+          docker build --platform linux/amd64 .
+          # The runtime stage has its own copy of the installed dependencies.
+          duplicate=$(docker buildx du --verbose | awk '/^ID:/ {id = $2} /^Description:.*uv pip install/ {print id}')
+          test -n "$duplicate"
+          docker builder prune --all --force --filter "id=$duplicate"
+          sudo systemctl stop docker.socket docker
+          sudo tar --create --xattrs --xattrs-include='*' --numeric-owner --directory /var/lib/docker . \
+            | zstd --quiet -T0 -10 -o "$RUNNER_TEMP/docker-layers.tar.zst"
+      - name: Save the layers
+        if: steps.saved.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docker-layers.tar.zst
+          key: ${{ steps.saved.outputs.cache-primary-key }}
+
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -27,11 +68,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Everything .dockerignore admits, and what the steps below run.
+          sparse-checkout: |
+            .github
+            deploy
+            licenses
+            scripts
+            src
+            tests
       - name: Check publication event and tag rules
         run: python -m unittest discover -s tests -p test_container_publish_metadata.py
       - name: Derive image metadata and publication eligibility
         id: metadata
         run: python scripts/container_publish_metadata.py
+      - id: engine
+        if: github.event_name == 'pull_request'
+        run: echo "docker=$(docker version --format '{{.Server.Version}}')" >> "$GITHUB_OUTPUT"
+      - name: Restore saved layers for a pull request
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/docker-layers.tar.zst
+          key: docker-layers-${{ steps.engine.outputs.docker }}-${{ hashFiles('Dockerfile', 'pyproject.toml') }}-
+          restore-keys: docker-layers-${{ steps.engine.outputs.docker }}-${{ hashFiles('Dockerfile', 'pyproject.toml') }}-
+      - name: Keep Docker's store in memory
+        run: scripts/docker_memory_store.sh "$RUNNER_TEMP/docker-layers.tar.zst"
       - name: Build runtime image
         env:
           IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
