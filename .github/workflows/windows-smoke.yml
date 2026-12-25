@@ -7,10 +7,43 @@ jobs:
   windows:
     runs-on: windows-2025
     steps:
+      # Everything except the folders that neither the package nor this check reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/benchmarks/
+            !/evidence/
+            !/research/
+            !/tests/
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install .
+      # pip still builds, installs and checks the package. uv downloads the dependencies
+      # during the build, which takes it a few seconds instead of about 40.
+      - name: Install the package
+        shell: bash
+        env:
+          # The work disk is much faster than the system disk.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+          UV_LINK_MODE: copy
+        run: |
+          install_dependencies() {
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 3 -o uv.zip \
+              https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip
+            echo "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f *uv.zip" | sha256sum --check
+            /c/Windows/System32/tar.exe -xf uv.zip uv.exe
+            ./uv.exe pip install --system --requirements "$GITHUB_WORKSPACE/pyproject.toml"
+          }
+          install_dependencies > "$RUNNER_TEMP/dependencies.log" 2>&1 & dependencies=$!
+          printf '[build_ext]\nparallel = 4\n' > "$RUNNER_TEMP/build.cfg"
+          DIST_EXTRA_CONFIG="$RUNNER_TEMP/build.cfg" python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          wait "$dependencies" || { cat "$RUNNER_TEMP/dependencies.log"; exit 1; }
+          python -m pip install "$RUNNER_TEMP"/wheel/dopplergeist-*.whl
+          python -m pip check
       - run: dopplergeist --help
       - run: python scripts/windows_smoke.py
