@@ -63,6 +63,7 @@ jobs:
       image_tags: ${{ steps.metadata.outputs.tags }}
       image_revision: ${{ steps.metadata.outputs.revision }}
       image_id: ${{ steps.export.outputs.image_id }}
+      image_digest: ${{ steps.export.outputs.image_digest }}
       image_artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,6 +107,19 @@ jobs:
             --label "org.opencontainers.image.revision=$IMAGE_REVISION" \
             --label "org.opencontainers.image.version=$IMAGE_VERSION" \
             --label "org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0" .
+      # Packing uses cores that the checks below leave idle. The export step waits
+      # for it, requires success and compares the packed image with the tested one.
+      - name: Start packing the image for publication
+        if: steps.metadata.outputs.publish == 'true'
+        run: |
+          {
+            status=0
+            docker save --output "$RUNNER_TEMP/dopplergeist-image.tar" dopplergeist:ci \
+              && skopeo copy --format v2s2 --dest-compress \
+                "docker-archive:$RUNNER_TEMP/dopplergeist-image.tar" "dir:$RUNNER_TEMP/dopplergeist-image" \
+              || status=$?
+            echo "$status" > "$RUNNER_TEMP/pack.status"
+          } < /dev/null > "$RUNNER_TEMP/pack.log" 2>&1 &
       - name: Check installed runtime, native modules and licenses
         run: |
           docker run --rm --entrypoint python dopplergeist:ci -m pip check
@@ -244,16 +258,21 @@ jobs:
         id: export
         if: steps.metadata.outputs.publish == 'true'
         run: |
+          timeout 300 bash -c 'until [ -s "$RUNNER_TEMP/pack.status" ]; do sleep 0.2; done'
+          cat "$RUNNER_TEMP/pack.log"
+          test "$(cat "$RUNNER_TEMP/pack.status")" = 0
+          manifest="$RUNNER_TEMP/dopplergeist-image/manifest.json"
           image_id=$(docker image inspect --format '{{.Id}}' dopplergeist:ci)
+          test "$(jq -r .config.digest "$manifest")" = "$image_id"
           echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
-          docker save --output "$RUNNER_TEMP/dopplergeist-image.tar" dopplergeist:ci
+          echo "image_digest=sha256:$(sha256sum "$manifest" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Transfer the validated image to the publish job
         id: upload
         if: steps.metadata.outputs.publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: docker-image-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/dopplergeist-image.tar
+          path: ${{ runner.temp }}/dopplergeist-image
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -275,13 +294,17 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.docker.outputs.image_artifact_id }}
-          path: ${{ runner.temp }}
-      - name: Load and identify the validated image
+          path: ${{ runner.temp }}/dopplergeist-image
+      - name: Identify the validated image
         env:
           EXPECTED_IMAGE_ID: ${{ needs.docker.outputs.image_id }}
+          EXPECTED_IMAGE_DIGEST: ${{ needs.docker.outputs.image_digest }}
         run: |
-          docker load --input "$RUNNER_TEMP/dopplergeist-image.tar"
-          test "$(docker image inspect --format '{{.Id}}' dopplergeist:ci)" = "$EXPECTED_IMAGE_ID"
+          cd "$RUNNER_TEMP/dopplergeist-image"
+          test "sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)" = "$EXPECTED_IMAGE_DIGEST"
+          test "$(jq -r .config.digest manifest.json)" = "$EXPECTED_IMAGE_ID"
+          jq -r '.config.digest, .layers[].digest' manifest.json \
+            | sed -E 's/^sha256:([0-9a-f]{64})$/\1  \1/' | sha256sum --check --strict
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -292,7 +315,9 @@ jobs:
         env:
           IMAGE_TAGS: ${{ needs.docker.outputs.image_tags }}
           IMAGE_REVISION: ${{ needs.docker.outputs.image_revision }}
+          IMAGE_DIGEST: ${{ needs.docker.outputs.image_digest }}
         run: |
+          export REGISTRY_AUTH_FILE="$HOME/.docker/config.json"
           python - <<'PY'
           import json
           import os
@@ -301,12 +326,13 @@ jobs:
           import subprocess
 
           tags = json.loads(os.environ["IMAGE_TAGS"])
+          source = "dir:" + os.environ["RUNNER_TEMP"] + "/dopplergeist-image"
+          expected = os.environ["IMAGE_DIGEST"]
           if not tags:
               raise ValueError("No approved image tags to publish")
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
               summary.write("## Published Docker image\n\n")
               for tag in tags:
-                  subprocess.run(["docker", "tag", "dopplergeist:ci", tag], check=True)
                   if tag.endswith(":main"):
                       try:
                           remote = subprocess.run(
@@ -327,12 +353,14 @@ jobs:
                           print(message)
                           summary.write(f"- {message}\n")
                           continue
-                  subprocess.run(["docker", "push", tag], check=True)
+                  # Upload the tested layers and manifest unchanged, then read the tag back.
+                  subprocess.run(["skopeo", "copy", "--preserve-digests", source, "docker://" + tag], check=True)
+                  published = subprocess.run(
+                      ["skopeo", "inspect", "--no-tags", "--format", "{{.Digest}}", "docker://" + tag],
+                      check=True, capture_output=True, text=True).stdout.strip()
+                  if published != expected:
+                      raise RuntimeError(f"{tag} has digest {published}, but the tested image is {expected}")
                   summary.write(f"- Published `{tag}`\n")
-                  digests = json.loads(subprocess.run(
-                      ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", tag],
-                      check=True, capture_output=True, text=True).stdout)
-                  for digest in digests or []:
-                      summary.write(f"  - Registry digest: `{digest}`\n")
+                  summary.write(f"  - Registry digest: `{tag.rsplit(':', 1)[0]}@{published}`\n")
               summary.write("\nAll published tags refer to the image validated by this workflow run.\n")
           PY
