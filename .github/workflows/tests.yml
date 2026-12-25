@@ -49,9 +49,10 @@ jobs:
           PART: ${{ matrix.part }}
           PYTHONPATH: ${{ github.workspace }}/scripts
         run: |
-          CI_TEST_PART="${PART#spectra }" python -m pytest -q -p ci_test_part -n 4 --dist worksteal \
-            tests/test_hosted_service.py \
+          # The runner has two physical cores: more workers only repeat the same setup.
+          CI_TEST_PART="${PART#spectra }" python -m pytest -q -p ci_test_part -n 3 --dist worksteal \
             tests/test_real_workflow.py \
+            tests/test_hosted_service.py \
             tests/test_real_curve_display.py \
             tests/test_real_curved_dp.py \
             tests/test_real_source_nyquist.py \
