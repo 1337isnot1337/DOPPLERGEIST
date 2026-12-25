@@ -142,5 +142,9 @@ libraries, packaged browser assets and licenses. It checks actual HTTP access
 through a bridge-published loopback port, the existing Host/Origin checks, clean
 shutdown, and non-root writes that persist across containers in both volumes.
 These checks generate no audio, flight tracks or scientific job results.
+Pull requests start from image layers saved by an earlier push to `main`, at most
+once a week and only for the same Dockerfile, dependency list and Docker version.
+Every push to `main`, tag or manual run builds all layers again, so published images
+never contain saved ones.
 Publication eligibility and tag rules are also checked with
 `python -m unittest discover -s tests -p test_container_publish_metadata.py`.
