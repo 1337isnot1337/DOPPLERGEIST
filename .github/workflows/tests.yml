@@ -14,72 +14,81 @@ concurrency:
 
 jobs:
   test:
-    name: Python ${{ matrix.python }} installation and static checks
+    name: Python ${{ matrix.python }} installation and static checks (${{ matrix.part }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
+        part: [spectra 1/2, spectra 2/2, index]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - id: date
+        run: echo "month=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+      # A new month or a changed script installs FFmpeg with apt again.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-ubuntu-24.04-${{ steps.date.outputs.month }}-${{ hashFiles('scripts/ci_install.sh') }}
       - name: Install runtime and package
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          python -m pip install '.[test]'
-          python -m pip check
+        run: bash scripts/ci_install.sh pytest-xdist==3.9.0
       # The owner requires real recordings for further validation. The historical
       # pytest suite generates synthetic inputs, so this workflow does not run it.
       - name: Compile source without executing experiments
         run: python -m compileall -q src scripts
       - name: Check benchmark instrumentation detection
         run: python scripts/check_benchmark_instrumentation.py
-      - name: Check local and hosted HTTP authentication without scientific inputs
-        run: python -m pytest -q tests/test_hosted_service.py
-      - name: Check the job workflow on a recorded piston aircraft
-        run: python -m pytest -q tests/test_real_workflow.py
-      - name: Check curve displays against saved real measurements
-        run: python -m pytest -q tests/test_real_curve_display.py
-      - name: Check curved-path recurrence against recorded spectra
-        run: python -m pytest -q tests/test_real_curved_dp.py
-      - name: Check source-band limits on actual low-rate recordings
-        run: python -m pytest -q tests/test_real_source_nyquist.py
-      - name: Check bounded verification against actual recorded spectra
-        run: python -m pytest -q tests/test_real_verification_spectra.py
-      - name: Check complete recorded group scale exports
-        run: python -m pytest -q tests/test_real_joint_scale_export.py
-      - name: Check short recorded ridges return an explicit evidence limit
-        run: python -m pytest -q tests/test_real_short_ridge_support.py
-      - name: Check guidance with recorded ridges and saved job review states
-        run: python -m pytest -q tests/test_real_guidance_limits.py
-      - name: Check isolated category diagnostics with licensed real audio
+      # HTTP authentication without scientific inputs, the job workflow on a recorded
+      # piston aircraft, and curves, spectra, exports and guidance from real recordings.
+      - name: Check the job workflow and recorded spectra
+        if: matrix.part != 'index'
+        env:
+          PART: ${{ matrix.part }}
+          PYTHONPATH: ${{ github.workspace }}/scripts
         run: |
-          python -m pip install 'librosa==0.11.0; python_version < "3.12"' 'librosa==1.0.1; python_version >= "3.12"' scikit-learn==1.9.1 joblib==1.6.0
-          python -m pytest -q tests/test_real_aircraft_category.py
-      - name: Check prepared-index compatibility with recorded observations
-        run: python -m pytest -q tests/test_real_prepared_geometry_compatibility.py::test_pinned_legacy_geometry_and_data_source_preserve_real_tracks
-      - name: Check native staging against unchanged recorded aircraft traces
-        run: python -m pytest -q tests/test_real_native_index_staging.py
+          CI_TEST_PART="${PART#spectra }" python -m pytest -q -p ci_test_part -n 4 --dist worksteal \
+            tests/test_hosted_service.py \
+            tests/test_real_workflow.py \
+            tests/test_real_curve_display.py \
+            tests/test_real_curved_dp.py \
+            tests/test_real_source_nyquist.py \
+            tests/test_real_verification_spectra.py \
+            tests/test_real_joint_scale_export.py \
+            tests/test_real_short_ridge_support.py \
+            tests/test_real_guidance_limits.py
       # The file is pinned by its SHA-256, so a saved copy is as good as a new download.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.part == 'index'
         with:
           path: ${{ runner.temp }}/dopplergeist-geography
           key: bkg-boundary-${{ hashFiles('src/dopplergeist/geography.py') }}
           restore-keys: bkg-boundary-
-      - name: Check country profiles against the actual BKG land boundary
-        run: python scripts/check_country_profiles.py --online --cache-root "$RUNNER_TEMP/dopplergeist-geography"
-      - name: Check terrain seams against observed Copernicus raster footprints
-        run: python -m pytest -q tests/test_real_terrain_tile_seams.py
+      # Isolated category diagnostics with licensed real audio, prepared-index compatibility and
+      # native staging with recorded aircraft traces, terrain seams against observed Copernicus
+      # raster footprints, confirmed non-jet selection, and country profiles against the BKG border.
       # Earlier media and fit fixtures have unverified aircraft types and are
       # not used for active tests under the confirmed non-jet policy.
-      - name: Check confirmed non-jet flight selection
-        run: python -m pytest -q tests/test_real_nonjet_policy.py
+      - name: Check flight indexes, aircraft categories and country profiles
+        if: matrix.part == 'index'
+        run: |
+          uv pip install --system 'librosa==0.11.0; python_version < "3.12"' 'librosa==1.0.1; python_version >= "3.12"' scikit-learn==1.9.1 joblib==1.6.0
+          python scripts/check_country_profiles.py --online --cache-root "$RUNNER_TEMP/dopplergeist-geography" \
+            > "$RUNNER_TEMP/country.log" 2>&1 & country=$!
+          failed=0
+          python -m pytest -q -n 3 --dist loadfile \
+            tests/test_real_aircraft_category.py \
+            tests/test_real_native_index_staging.py \
+            tests/test_real_prepared_geometry_compatibility.py::test_pinned_legacy_geometry_and_data_source_preserve_real_tracks \
+            tests/test_real_terrain_tile_seams.py \
+            tests/test_real_nonjet_policy.py || failed=1
+          wait "$country" || failed=1
+          cat "$RUNNER_TEMP/country.log"
+          exit "$failed"
       - name: Check progress reporting against recorded empty-tile checkpoints
+        if: matrix.part == 'index'
         run: |
           python - <<'PY'
           import hashlib
