@@ -98,9 +98,9 @@ name. A mapping such as `8876:8765` will not pass the existing Host check.
 
 The Docker workflow publishes `ghcr.io/1337isnot1337/dopplergeist` after the image
 passes its runtime, HTTP, license and volume checks. A separate publishing job
-loads that validated image and checks its image ID before pushing it to GHCR.
-The image is transferred within the same workflow run; publication uses that
-image without rebuilding it.
+checks that image's ID, manifest digest and layers, then uploads the same files to
+GHCR and confirms that each tag has the tested digest. The image is transferred
+within the same workflow run; publication uses that image without rebuilding it.
 
 | Tag | Source |
 | --- | --- |
