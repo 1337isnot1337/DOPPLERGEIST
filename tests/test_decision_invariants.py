@@ -126,11 +126,12 @@ def test_unrefined_distant_same_association_mode_is_not_fully_assessed(monkeypat
     search = {"ranked": raw, "status": "complete", "scoring_time_is_locked": True}
     state = {"recording": {"time_window": {"start_utc": "1970-01-01T00:00:00Z",
                                           "end_utc": "1970-01-01T00:00:00Z"}},
-             "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+             "coverage": {"search_complete": True, "data_status": "available", "limitations": [],
+                          "requested_area": {"coverage": "conus"}}}
     index = SimpleNamespace(query=lambda bounds, interval: list(tracks.values()))
     finish = lambda status, reason, message, **fields: {"status": status, "reason_code": reason, **fields}
     automatic._decide(search, events, prepared, measurements, [index], terrain,
-                      state, tmp_path, {"refine_finalists": 5}, finish, lambda: None)
+                      state, tmp_path, {"refine_finalists": 5}, finish, lambda *_: None)
     unrefined = {(row["lat"], row["lon"]) for row in raw} - refined_modes
     diagnostics = artifacts["refined-candidates.json"]["matching_diagnostics"]
     assert not unrefined or diagnostics["alternatives_evaluated"] is not True, (

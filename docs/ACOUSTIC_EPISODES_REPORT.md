@@ -8,10 +8,10 @@ signals regress, and wider coverage returns additional confusing-source proposal
 ## Integration status
 
 The integrated implementation is an experimental acoustic-report path in
-`dopplergeist.episode_discovery`. The installed `discover` command and checkout
-scanner require `--experimental-episodes` to select it. Default discovery retains
-the existing version-1 scanner. Automatic analysis and upload jobs retain that
-scanner too.
+`dopplergeist.episode_discovery`. Only the checkout script
+`scripts/validate_acoustic_episodes.py --experimental-episodes` selects it. The
+installed `discover` command, automatic analysis and upload jobs use the version-1
+scanner.
 
 The frozen results below describe the historical experiment. Labels such as
 `new default` mean the experimental implementation with its original settings.
@@ -62,7 +62,7 @@ Coverage, work limits, failures, input/code identities and runtime are explicit.
 Normal noise diagnostics aggregate counts and measured/threshold ranges. Group
 plots render once, and the matching adapter consumes fitted scales once per
 canonical episode, retaining the legacy path for old events. See
-[the experimental command and artifact contract](AUDIO_DISCOVERY.md#experimental-acoustic-episodes).
+[the experimental command and artifact contract](archive/AUDIO_DISCOVERY_LEGACY.md#experimental-acoustic-episodes).
 
 ## Inputs, expectations and inspection
 

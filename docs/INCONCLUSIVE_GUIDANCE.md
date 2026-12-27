@@ -43,22 +43,28 @@ different result was saved.
 
 ## Current scope
 
+The reader runs the program on their own computer. Each suggestion is something that
+they can do, in ordinary words.
+
 | Saved evidence | Guidance |
 | --- | --- |
-| Missing recording time and required `time_window` | Supply a defensible UTC window for the original recording start. |
-| No discovered events for a missing-time/no-events result | More of the original recording may contain a usable event. |
+| Missing recording time and required `time_window` | Add a defensible UTC window for the original recording start. The saved curves are used again. |
+| No discovered events for a missing-time/no-events result | Try a longer part of the original recording. |
+| No aircraft fits the curves | Check that the time is UTC, then try a larger area. |
+| First candidate with a `fit` below 0.5 | Check the time and the area, and say that jets are not searched. |
 | No remaining events after user review exclusions | Inspect the original job's excluded curves and correct any mistaken review labels. This is distinct from discovery finding no events. |
-| Too few matched acoustic groups | Explain the observed group count; a separate flyover may provide more evidence. |
+| Only one matched flyover, or too few | Explain the matched count and recommend a longer recording with a second aircraft. |
 | Measured track support below the saved decision threshold | Identify the affected acoustic event, its support fraction and the recorded policy threshold. |
 | Measured acoustic RMSE or outlier fraction above the saved decision threshold | Identify the affected event, offending measurement and threshold. This is a failed association, not a location estimate. |
 | Recorded source-frequency drift at its bound | Identify the affected event and report the bounded fit as unresolved. |
 | Possible harmonic or reused-ridge overlap | Explain that group independence is unestablished; do not assert aircraft identity. |
-| Event-overlap check stopped at its pair budget | Report the examined pair count and ask the operator to inspect the unfinished assessment. Do not infer too few flyovers or promise that more audio/runtime will resolve it. |
-| Saved acoustic observations and an explicit group-preparation failure | Review the saved curves and preparation error with the operator. A clock, data or budget change has no measured benefit for this outcome. |
-| Partial required data or explicit missing identifiers | Restore the identified flight or terrain data. |
+| Event-overlap check stopped at its pair budget | Report the pair limit and recommend analyzing the groups marked as Good, which leaves one curve for each group. Do not infer too few flyovers. |
+| Saved acoustic observations and an explicit group-preparation failure | Mark the groups that follow an aircraft as Good and analyze the good groups. A clock, data or budget change has no measured benefit for this outcome. |
+| Partial required data or explicit missing identifiers | Use flight data that cover the whole day and the surroundings of the area. |
 | Unavailable data with a recorded acquisition/configuration limit | Inspect that limit before retrying; unavailability alone does not prove an archive gap. |
-| Actual wall-time limit and incomplete search | Review runtime; resume only a compatible checkpoint, or rerun. |
-| Incomplete search/model assessment | Inspect unfinished or unsupported assessments; extra runtime may not resolve them. |
+| Actual wall-time limit and incomplete search | Resume the job, with a larger `--max-runtime` if needed. |
+| Incomplete search/model assessment | Name the main cause (`search_incomplete_cause` in the saved decision) and what can help with it. |
+| Inconclusive result with candidates and a start time range | Search again with a narrower time or area, if one is known. |
 | Reported competing-hypothesis separation | Preserve both alternatives and report separation and any recorded association difference. |
 
 Coverage advice can coexist with another reason. The initial `unavailable` data
@@ -126,9 +132,83 @@ bytes stayed unchanged. Both new uploads also passed HTTP service restart checks
 The runtime control ended an incomplete regional development search; it supplies
 no national completion, location accuracy or measured-benefit evidence.
 
-Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open.
-Its acceptance still requires completed real jobs for the remaining reasons and both
-positive and negative controls for narrower clocks or additional independent
-events. Those controls must preserve settings, the competitor population, work
-limits, unsupported alternatives and before/after outcomes. No localization
-accuracy or measured benefit follows from this software increment.
+### Does a narrower start time help?
+
+The `narrower_search` step now has a positive and a negative control on real
+recordings. The 17 Livermore recordings of 17 May 2026 were searched three times,
+with the published start time plus or minus 5, 60 and 300 seconds and everything
+else unchanged. The start times come from the published file names, not from a fit.
+[The benchmark page](../benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be)
+lists every result.
+
+- Positive: from 300 to 5 seconds, the right aircraft moved to first place in 6
+  recordings. In 3 others it was already first, and the first place moved from
+  16 to 21 km away to within 300 m.
+- Negative: 5 recordings kept nearly the same first place. In the other 3 the
+  narrower range did not help.
+- No search was accepted as a location, with any range.
+
+These recordings were used during development. The step keeps `benefit: "unmeasured"`,
+because the numbers describe these recordings and not the job that a reader has open.
+
+### Does a second flyover help?
+
+The `more_events` step has controls on the one-hour
+[Oyster Bay recording](verification/CLEAN_REPLAY.md) with two flyovers. The
+[plan](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63#issuecomment-8011699964)
+was written down before the runs. Each search used all propeller traffic in the public
+ADSB.lol archive of 8 September 2026 and the code of
+[5d4fe7e](https://github.com/1337isnot1337/DOPPLERGEIST/commit/5d4fe7ebf046b006d8d19d7ad7f442afb7a05dca).
+The curve groups were marked Good and searched with "Analyze good groups". Distances are
+to the listed camera, whose position is rounded and not surveyed.
+
+| Search | Start range, area | First place | Closest listed place | Result |
+| --- | --- | ---: | ---: | --- |
+| First flyover alone | 2 minutes, 34 by 33 km | 6,767 m | 3,326 m, number 97 | `search_incomplete` |
+| Second flyover alone | 2 minutes, 34 by 33 km | 147 m | 32 m, number 4 | `insufficient_independent_events` |
+| Both | 2 minutes, 34 by 33 km | 64 m | 32 m, number 5 | `search_incomplete` |
+| First flyover alone | 20 s, 3.4 by 3.3 km | 1,134 m | 69 m, number 89 | `insufficient_independent_events` |
+| Second flyover alone | 20 s, 3.4 by 3.3 km | 147 m | 32 m, number 4 | `insufficient_independent_events` |
+| Both | 20 s, 3.4 by 3.3 km | 64 m | 32 m, number 5 | `retention_may_hide_alternatives` |
+| All curve groups, no review | 20 s, 3.4 by 3.3 km | 191 m | 32 m, number 11 | `search_incomplete` |
+
+- Positive: for someone with only the first flyover, the second one moved the first place
+  from 6.8 km to 64 m from the camera.
+- Negative: for someone with only the second flyover, the first one changed little,
+  from 147 m to 64 m. One flyover can be enough to come this close.
+- None was accepted. In the small area both flyovers gave a complete search. It stopped
+  because a place outside the list of 100 may score only 0.185 per flyover less than the
+  best one, and the rule asks for 0.2. In the large area the flight paths of some aircraft
+  could not be compared.
+
+The groups, the approximate start time and the area come from the earlier result on this
+recording. So this shows what a second flyover adds here. It is not an independent test
+of accuracy, and the step keeps `benefit: "unmeasured"`.
+
+### Which reasons have occurred in real jobs
+
+On 23 December 2026 the producer read 151 finished jobs on real recordings: the 51 of
+the test above, 34 from [compressed copies](../benchmarks/LIVERMORE.md#what-compression-costs)
+of the same recordings, 53 other Livermore searches and 13 other jobs. Every cited field
+existed, and no saved file changed.
+
+| Result | Jobs | Steps shown |
+| --- | ---: | --- |
+| `search_incomplete` | 62 | `more_events`, `narrower_search`, `missing_data`, `incomplete_assessment` |
+| `insufficient_independent_events` | 62 | `more_events`, `narrower_search`, `poor_fit` |
+| `partial_flight_coverage` | 14 | `more_events`, `missing_data`, `narrower_search` |
+| `unreconciled_discovery_group` | 5 | `acoustic_preparation` |
+| `source_drift_unresolved` | 1 | `source_drift`, `poor_fit` |
+| `inconsistent_event_match` | 1 | `acoustic_fit`, `poor_fit` |
+| `retention_may_hide_alternatives` | 3 | `narrower_search` |
+| `no_matching_flights` | 1 | `no_match` |
+| `work_limit` | 1 | `work_limit` |
+| `data_unavailable` | 1 | `data_access_limit` |
+
+Real jobs checked earlier cover `recording_time` and `no_events`.
+
+Issue [#63](https://github.com/1337isnot1337/DOPPLERGEIST/issues/63) remains open for
+the other steps. No finished job has ended with two places that fit almost equally
+well (`competing_hypotheses`). `event_assessment_limit` has appeared only in a test with
+saved measurements. `track_support` is tested only where it must not appear, and
+`event_independence` has no test yet.

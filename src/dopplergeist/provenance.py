@@ -13,7 +13,7 @@ def implementation_files(package_root, *, recursive=True):
     root = Path(package_root)
     paths = root.rglob("*") if recursive else root.iterdir()
     return sorted(path for path in paths
-                  if path.is_file() and (path.suffix in {".py", ".c"}
+                  if path.is_file() and (path.suffix in {".py", ".c", ".h"}
                       or any(path.name.endswith(suffix) for suffix in EXTENSION_SUFFIXES)))
 
 

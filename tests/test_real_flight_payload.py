@@ -8,6 +8,7 @@ import pytest
 
 from dopplergeist import flight_payload
 from dopplergeist.data_access import DataUnavailable, _frame_track
+from dopplergeist.geometry import Track
 
 
 @pytest.fixture(scope="module")
@@ -56,9 +57,9 @@ def test_observed_tracks_round_trip_exactly(observed_tracks):
 
 def test_missing_velocity_uses_same_recorded_positions(observed_tracks):
     original = observed_tracks[0]
-    frame = pd.DataFrame({"time_s": original.time, "lat": original.lat,
-                          "lon": original.lon, "alt_m": original.altitude})
-    expected = _frame_track(original.id, frame)
+    expected = Track(original.id, original.time, original.lat, original.lon, original.altitude, original.typecode)
+    for name in ("altitude_basis", "aircraft_class", "velocity_inferred_components"):
+        setattr(expected, name, getattr(original, name))
     assert expected.velocity is None
     actual = flight_payload.decode_track(expected.id, flight_payload.encode_track(expected))
     assert_exact_track(actual, expected)

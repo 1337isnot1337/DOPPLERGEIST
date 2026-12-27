@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <fenv.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Larger calls keep the original all-lane solver instead of allocating
@@ -244,9 +245,88 @@ static PyObject *successful_calls(PyObject *self, PyObject *unused) {
     return PyLong_FromUnsignedLongLong(((module_state *)PyModule_GetState(self))->successful_calls);
 }
 
+/* Find repeated receive times in the full clock/sample grid before propagation.
+ * Keep each binary64 addition exactly as in NumPy's broadcast addition. Ridge
+ * times ascend, so one walk along the previous clock row finds every time it
+ * shares with the current row; no hashing or sorting is needed. A time missed
+ * by this walk is only solved again: the solver treats each time separately,
+ * so neither repeats nor their order can change a result. Signed zeros and
+ * exceptional sums remain on the NumPy path, where its warning policy applies.
+ */
+#define DG_MAX_CLOCK_GRID ((size_t)262144)
+
+static PyObject *receive_grid(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *objects[2], *time_bytes = NULL, *inverse_bytes = NULL, *result = NULL;
+    Py_buffer views[2] = {{0}};
+    size_t used = 0;
+    int success = 0;
+    if (!PyArg_ParseTuple(args, "OO", &objects[0], &objects[1])) return NULL;
+    if (fegetround() != FE_TONEAREST) Py_RETURN_NONE;
+    for (int i = 0; i < 2; ++i)
+        if (!view_double(objects[i], views+i, 0) || views[i].ndim != 1
+                || views[i].shape[0] <= 0) goto done;
+    size_t rows = (size_t)views[0].shape[0];
+    size_t samples = (size_t)views[1].shape[0];
+    if (rows > DG_MAX_CLOCK_GRID || samples > DG_MAX_CLOCK_GRID / rows) goto done;
+    size_t count = rows * samples;
+    time_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(count * sizeof(double)));
+    inverse_bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(count * sizeof(Py_ssize_t)));
+    if (time_bytes == NULL || inverse_bytes == NULL) goto done;
+    const double *starts = views[0].buf;
+    const double *times = views[1].buf;
+    double *receive = (double *)PyBytes_AS_STRING(time_bytes);
+    Py_ssize_t *inverse = (Py_ssize_t *)PyBytes_AS_STRING(inverse_bytes);
+    fenv_t previous_environment;
+    if (fegetenv(&previous_environment) != 0) goto done;
+    Py_BEGIN_ALLOW_THREADS
+    success = 1;
+    for (size_t row = 0; row < rows && success; ++row) {
+        Py_ssize_t *current = inverse + row * samples;
+        const Py_ssize_t *previous = row ? current - samples : NULL;
+        size_t next = 0;
+        if (!isfinite(starts[row])) { success = 0; break; }
+        for (size_t sample = 0; sample < samples; ++sample) {
+            double value = starts[row] + times[sample];
+            if (!isfinite(times[sample]) || !isfinite(value) || value == 0.0) {
+                success = 0;
+                break;
+            }
+            if (sample && receive[current[sample-1]] == value) {
+                current[sample] = current[sample-1];
+                continue;
+            }
+            if (row) {
+                while (next < samples && receive[previous[next]] < value) ++next;
+                if (next < samples && receive[previous[next]] == value) {
+                    current[sample] = previous[next];
+                    continue;
+                }
+            }
+            receive[used] = value;
+            current[sample] = (Py_ssize_t)used++;
+        }
+    }
+    if (fesetenv(&previous_environment) != 0) success = 0;
+    Py_END_ALLOW_THREADS
+    if (success && _PyBytes_Resize(&time_bytes, (Py_ssize_t)(used * sizeof(double))) == 0)
+        result = PyTuple_Pack(2, time_bytes, inverse_bytes);
+done:
+    for (int i = 0; i < 2; ++i) if (views[i].obj) PyBuffer_Release(views+i);
+    Py_XDECREF(time_bytes);
+    Py_XDECREF(inverse_bytes);
+    if (result != NULL) return result;
+    /* Unsupported buffers/arithmetic and bounded allocation failures leave
+     * the original NumPy implementation responsible for public behavior. */
+    if (PyErr_Occurred()) PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"solve", solve, METH_VARARGS, "Solve a canonical float64 acoustic batch."},
     {"successful_calls", successful_calls, METH_NOARGS, "Count successful native numerical solves."},
+    {"receive_grid", receive_grid, METH_VARARGS,
+     "Return the exact receive times to solve and a full-grid inverse, or None."},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef module = {

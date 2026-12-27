@@ -70,7 +70,7 @@ runs, retained, all_rows = [], [], []
 for name, backend, scorer in [("baseline", base_matching, base_search), ("screened", matching, search)]:
     stats = {"source_fits": 0, "acoustic_calls": 0, "acoustic_samples": 0}
     rows = []
-    leader = tiled_search._RetainedScoreFloor(100, 0.0)
+    leader = tiled_search._RetainedScoreFloor(100)
     original_fit = backend._fit_ridge_uncached
     original_acoustic = Track.acoustic
 
@@ -86,7 +86,8 @@ for name, backend, scorer in [("baseline", base_matching, base_search), ("screen
     @backend._cache_ridge_fits
     def run():
         for candidate in sorted(candidates, key=lambda row: -len(row["event_indices"])):
-            settings = {"score_floor": leader.value} if name == "screened" else {}
+            flights = {"flight_ids": [entry["flight_id"] for entry in candidate["passes"]]}
+            settings = {"score_floor": leader.value(flights)} if name == "screened" else {}
             row = scorer.score_candidate(candidate, point, tracks, events, measurements,
                                          mode="robust_ridge", **settings)
             row["pass_emission_times_s"] = [float(entry["emission_time"]) for entry in candidate["passes"]]

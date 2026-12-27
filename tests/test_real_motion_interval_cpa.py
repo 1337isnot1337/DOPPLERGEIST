@@ -14,15 +14,27 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.optimize import minimize_scalar
 
+from dopplergeist.aircraft_types import load_classes
+from dopplergeist.data_access import _ecef_to_geographic
 from dopplergeist.geometry import AcousticSupportError, Track, ecef
 from dopplergeist.matching import prepare_events
 from dopplergeist.search import _PreparedCPATrack, _ordered_cpa_rows, cpa_table_dense
 from dopplergeist.tracks import load_tracks
+from test_real_cpa_edge import AIRCRAFT_TYPES, edge_passages, recorded_receivers
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def unsupported_flights(tracks):
+    found = []
+    for track in tracks:
+        try:
+            track.validate_motion_support(343.)
+        except AcousticSupportError:
+            found.append(track)
+    return found
 
 
 @pytest.fixture(scope="module")
@@ -32,16 +44,15 @@ def real_intervals():
     if not source.is_file():
         pytest.skip("restore the real reference archive or set DOPPLERGEIST_REAL_REFERENCE_ROOT")
     workload = json.loads((ROOT / "tests/data/real-search-workloads.json").read_text())
-    tracks, _ = load_tracks(source)
-    cases = []
-    for name, case in workload["cases"].items():
-        points = pd.DataFrame([case["point"]])
+    tracks, _ = load_tracks(source, type_database=AIRCRAFT_TYPES)
+    unsupported = unsupported_flights(tracks)
+
+    def case(name, points):
         observers = ecef(points.lat.to_numpy(), points.lon.to_numpy(), points.elev_m.to_numpy())
         admitted, unknown = [], []
-        for track in tracks:
+        for track in unsupported:
             try:
-                if track.outside_observer_radius(observers, 20000., 343.):
-                    continue
+                track.outside_observer_radius(observers, 20000., 343.)
             except AcousticSupportError:
                 pass
             else:
@@ -52,8 +63,16 @@ def real_intervals():
                 unknown.append(track)
             else:
                 admitted.append(prepared)
-        assert admitted and unknown
-        cases.append((name, points, observers, admitted, unknown))
+        return name, points, observers, admitted, unknown
+
+    # The second receiver is the first one in a sample of the archived ranking where
+    # two such flights pass within the radius and the motion of another stays unresolved.
+    archived = recorded_receivers(ROOT / "evidence").iloc[::20]
+    sampled = (case("archived", archived.iloc[[index]].reset_index(drop=True)) for index in range(len(archived)))
+    cases = [case("previous-fit", pd.DataFrame([workload["cases"]["previous-fit"]["point"]])),
+             next(found for found in sampled
+                  if found[4] and sum(bool(rows(prepared, found[2])) for prepared in found[3]) >= 2)]
+    assert all(admitted and unknown for *_, admitted, unknown in cases)
     return workload, tracks, cases
 
 
@@ -106,6 +125,28 @@ def test_real_local_cpa_preserves_original_lattice_and_every_proposal(real_inter
     print(json.dumps({"exact_sparse_cpa": summary, "clean_controls": clean_checked}))
 
 
+def test_real_receivers_below_every_unsupported_flight_keep_each_proposal(real_intervals):
+    _, tracks, cases = real_intervals
+    recovered = {}
+    for track in unsupported_flights(tracks):
+        lon, lat, _ = _ecef_to_geographic().transform(*track.xyz.T)
+        for index in range(0, len(track.time), max(1, len(track.time)//20)):
+            observers = ecef(lat[index:index+1], lon[index:index+1], np.zeros(1))
+            try:
+                prepared = _PreparedCPATrack(track, 343., 2., motion_observers=observers, max_distance=20000.)
+            except AcousticSupportError:
+                continue
+            assert prepared.motion_support["emission_intervals_s"]
+            with patch.object(Track, "validate_motion_support", lambda *args: None):
+                expected = rows(_PreparedCPATrack(track, 343., 2.), observers)
+            assert rows(prepared, observers) == expected
+            if expected:
+                recovered[track.id] = recovered.get(track.id, 0)+1
+    # These receivers must reach flights that the two archived receivers do not.
+    assert set(recovered) - {prepared.track.id for case in cases for prepared in case[3]}
+    print(json.dumps({"receivers_below_flights": recovered}))
+
+
 def test_real_dense_comparison_keeps_existing_sampling_limits_visible(real_intervals):
     _, _, cases = real_intervals
     summary = []
@@ -139,25 +180,21 @@ def test_real_dense_comparison_keeps_existing_sampling_limits_visible(real_inter
 
 
 def test_real_first_and_final_sample_intervals_remain_intact(real_intervals):
-    _, tracks, cases = real_intervals
-    # These complete observed tracks have endpoint-adjacent minima at the
-    # workload's existing receiver hypotheses. No trajectory is cut or shifted.
-    controls = (("previous-fit", "a46d03:38", False),
-                ("previous-fit", "a740a3:3", True), ("offset", "ad6cf9:2", False))
-    for name, identity, final in controls:
-        observers = next(case[2] for case in cases if case[0] == name)
-        track = next(track for track in tracks if track.id == identity)
-        prepared = _PreparedCPATrack(track, 343., 2., motion_observers=observers, max_distance=20000.)
-        assert prepared.motion_support is None
-        lo, hi = prepared.time[-2:] if final else prepared.time[:2]
-        reference = minimize_scalar(lambda dt: np.sum((track.position(lo+dt)-observers[0])**2),
-                                    bounds=(0., hi-lo), method="bounded", options={"xatol": .0001})
-        assert reference.success and 0 < reference.x < hi-lo and reference.fun < 20000.**2
-        matches = [row for row in rows(prepared, observers) if lo < row[2] < hi]
-        assert len(matches) == 1
-        assert abs(matches[0][2]-(lo+reference.x)) < .001
-        assert abs(matches[0][4]-np.sqrt(reference.fun)) < .01
-    print(json.dumps({"observed_endpoint_controls": {"first": 2, "final": 1}}))
+    _, tracks, _ = real_intervals
+    receivers = recorded_receivers(ROOT / "evidence")
+    checked = {}
+    for final in (False, True):
+        passages = edge_passages(tracks, receivers, final=final)
+        for track, receiver, lo, hi, reference in passages:
+            observers = ecef(*(receiver[name].to_numpy() for name in ("lat", "lon", "elev_m")))
+            prepared = _PreparedCPATrack(track, 343., 2., motion_observers=observers, max_distance=20000.)
+            assert prepared.motion_support is None
+            matches = [row for row in rows(prepared, observers) if lo < row[2] < hi]
+            assert len(matches) == 1
+            assert abs(matches[0][2]-(lo+reference.x)) < .001
+            assert abs(matches[0][4]-np.sqrt(reference.fun)) < .01
+        checked["final" if final else "first"] = len(passages)
+    print(json.dumps({"observed_endpoint_controls": checked}))
 
 
 def test_real_unproven_boundaries_and_query_changes_fail_closed(real_intervals):
@@ -222,30 +259,32 @@ def test_real_recovered_cpa_supports_acoustic_and_measured_hypotheses(real_inter
         assert count
         acoustic_counts.append({"case": name, "supported_cpa_arrivals": count})
 
-    # Use the very track recovered in the limited-clock regression below. The
-    # ordinary free-clock generator aligns unchanged measured ridges to its two
+    # Use the very tracks recovered in the limited-clock regression below. The
+    # ordinary free-clock generator aligns unchanged measured ridges to their
     # actual CPA proposals. This component check supplies no recording-clock or
     # location truth; the original limited-clock result remains separate.
-    _, points, _, admitted, _ = next(case for case in cases if case[0] == "offset")
-    track = next(prepared.track for prepared in admitted if prepared.track.id == "ad340b:8")
+    _, points, observers, admitted, _ = next(case for case in cases if case[0] == "archived")
     events, measurements = prepare_events(workload["events"])
-    args = (points, [track], events, measurements, SearchBudget(**workload["budget"]), workload["scoring"], {})
-    actual, counts = _score(*args)
-    assert actual and all(np.isfinite(row["score"]) and row["flight_ids"] == [track.id] for row in actual)
-    assert any(row["core_assessment_complete"] for row in actual)
-    assert counts["evaluated_trials"] > 0 and counts["unknown_trials"] > 0
-    assert counts["unclassified_candidate_assessments"]
-    assert [item["track_id"] for item in counts["interval_supported_cpa_tracks"]] == [track.id]
-    # Diagnostic comparison changes only the global CPA gate. Original acoustic
-    # motion/arrival guards still classify every clock trial on both paths.
-    with patch.object(Track, "validate_motion_support", lambda *args: None):
-        expected, expected_counts = _score(*args)
-    expected_counts["interval_supported_cpa_tracks"] = counts["interval_supported_cpa_tracks"]
-    assert actual == expected and counts == expected_counts
+    recovered = []
+    for track in [prepared.track for prepared in admitted if rows(prepared, observers)]:
+        args = (points, [track], events, measurements, SearchBudget(**workload["budget"]), workload["scoring"], {})
+        actual, counts = _score(*args)
+        assert actual and all(np.isfinite(row["score"]) and set(row["flight_ids"]) == {track.id} for row in actual)
+        assert any(row["core_assessment_complete"] for row in actual)
+        assert counts["evaluated_trials"] > 0 and counts["unknown_trials"] > 0
+        assert counts["unclassified_candidate_assessments"]
+        assert [item["track_id"] for item in counts["interval_supported_cpa_tracks"]] == [track.id]
+        # Diagnostic comparison changes only the global CPA gate. Original acoustic
+        # motion/arrival guards still classify every clock trial on both paths.
+        with patch.object(Track, "validate_motion_support", lambda *args: None):
+            expected, expected_counts = _score(*args)
+        expected_counts["interval_supported_cpa_tracks"] = counts["interval_supported_cpa_tracks"]
+        assert actual == expected and counts == expected_counts
+        recovered.append({"track": track.id, "free_clock_associations": counts["candidates"],
+            "finite_hypotheses": len(actual), "evaluated_trials": counts["evaluated_trials"],
+            "rejected_trials": counts["rejected_trials"], "unknown_trials": counts["unknown_trials"]})
     print(json.dumps({"recovered_acoustic_components": {"cpa_arrivals": acoustic_counts,
-        "free_clock_associations": counts["candidates"], "finite_hypotheses": len(actual),
-        "evaluated_trials": counts["evaluated_trials"], "rejected_trials": counts["rejected_trials"],
-        "unknown_trials": counts["unknown_trials"], "exact_diagnostic_parity": True}}))
+        "tracks": recovered, "exact_diagnostic_parity": True}}))
 
 
 def verifier():
@@ -306,15 +345,17 @@ def test_real_measurements_preserve_nonempty_ranking_and_unknown_work(real_inter
     path = os.environ.get("DOPPLERGEIST_REAL_FLIGHT_INDEX")
     if not path or not Path(path).is_file():
         pytest.skip("set DOPPLERGEIST_REAL_FLIGHT_INDEX to the restored reference-region index")
-    workload, _, _ = real_intervals
-    case = workload["cases"]["offset"]
+    workload, _, cases = real_intervals
+    points = next(case[1] for case in cases if case[0] == "archived")
+    lon, lat = points.lon[0], points.lat[0]
     index = FlightIndex(path)
     assert [{key: value[key] for key in ("sha256", "bytes")} for value in index.report["sources"]] == workload["index_identity"]["sources"]
-    tracks = list(index.query(case["query_bounds"], workload["query_time_s"]))
+    tracks = list(index.query([lon-.35, lat-.25, lon+.35, lat+.25], workload["query_time_s"]))
     events, measurements = prepare_events(workload["events"])
-    points = pd.DataFrame([case["point"]])
+    # This index stores type codes but no engine types.
+    filters = {"_aircraft_type_classes": load_classes(AIRCRAFT_TYPES)[0]}
     args = (points, tracks, events, measurements, SearchBudget(**workload["budget"]),
-            workload["scoring"], {}, workload["recording_start_window_s"])
+            workload["scoring"], filters, workload["recording_start_window_s"])
     ledgers = {name: RetentionLedger(tmp_path / f"{name}.sqlite", "real-motion-interval-cpa",
                                     "matched_group_support_minus_normalized_residual")
                for name in ("actual", "baseline", "diagnostic")}
@@ -328,8 +369,15 @@ def test_real_measurements_preserve_nonempty_ranking_and_unknown_work(real_inter
     assert counts["cpa_rows"] > old_counts["cpa_rows"]
     assert {item["track_id"] for item in old_counts["unsupported_cpa_tracks"]} == (
         {item["track_id"] for item in counts["unsupported_cpa_tracks"]} | selected)
-    assert counts["unknown_trials"] == old_counts["unknown_trials"]
-    assert counts["unclassified_candidate_assessments"] == old_counts["unclassified_candidate_assessments"]
+    # The recovered flights add their own unresolved work and change no other.
+    def assessments(result, recovered):
+        return [{key: value for key, value in item.items() if key != "envelope_index"}
+                for item in result["unclassified_candidate_assessments"]
+                if bool(selected & set(item["flight_ids"])) == recovered]
+
+    assert assessments(counts, False) == assessments(old_counts, False) and not assessments(old_counts, True)
+    assert counts["unknown_trials"] - old_counts["unknown_trials"] == sum(
+        item["scoring_assessment"]["unknown_trials"] for item in assessments(counts, True)) > 0
 
     original = Track.validate_motion_support
     def diagnostic_validate(track, c=343.):
@@ -341,28 +389,29 @@ def test_real_measurements_preserve_nonempty_ranking_and_unknown_work(real_inter
     expected_counts["interval_supported_cpa_tracks"] = counts["interval_supported_cpa_tracks"]
     assert counts == expected_counts
 
-    persisted = []
-    for ledger in ledgers.values():
+    persisted = {}
+    for name, ledger in ledgers.items():
         checksum = ledger.checksum(stage)
         assert checksum and ledger.stage_valid(stage, checksum)
         with ledger.connect() as db:
-            persisted.append((db.execute("SELECT * FROM records ORDER BY stage,mode_id").fetchall(),
-                              db.execute("SELECT * FROM bounds ORDER BY stage,bound_id").fetchall(),
-                              db.execute("SELECT * FROM stages ORDER BY name").fetchall()))
-    assert persisted[0] == persisted[1] == persisted[2]
-    assert persisted[0][0] and persisted[0][1]
+            persisted[name] = (db.execute("SELECT * FROM records ORDER BY stage,mode_id").fetchall(),
+                               db.execute("SELECT * FROM bounds ORDER BY stage,bound_id").fetchall(),
+                               db.execute("SELECT * FROM stages ORDER BY name").fetchall())
+    assert persisted["actual"] == persisted["diagnostic"]
+    assert persisted["actual"][0] == persisted["baseline"][0]
+    assert persisted["actual"][0] and len(persisted["actual"][1]) > len(persisted["baseline"][1]) > 0
 
     summary = dict.fromkeys(("unsupported_cpa_track_evaluations", "unclassified_score_candidates",
         "bounded_score_candidates", "unbounded_score_candidates", "evaluated_trials", "rejected_trials",
         "unknown_trials", "unreported_trial_envelopes"), 0)
     _record_support(tmp_path, stage, counts, summary)
     saved = json.loads((tmp_path / "support/coarse-observed.json").read_text())
-    assert saved["interval_supported_cpa_tracks"] == counts["interval_supported_cpa_tracks"]
+    assert saved["interval_supported_cpa_tracks"] == json.loads(json.dumps(counts["interval_supported_cpa_tracks"]))
     assert summary["interval_supported_cpa_track_evaluations"] == len(selected)
     config = {"events": events, "scoring": workload["scoring"], "budget": workload["budget"]}
     assert all(verifier().valid_interval_cpa_support(item, config) for item in saved["interval_supported_cpa_tracks"])
     print(json.dumps({"real_measured_scoring": {"tracks": len(tracks), "retained": len(actual),
         "previous_cpa_rows": old_counts["cpa_rows"], "current_cpa_rows": counts["cpa_rows"],
         "candidates": counts["candidates"], "remaining_unknown_trials": counts["unknown_trials"],
-        "interval_supported": len(selected), "retained_ledger_modes": len(persisted[0][0]),
-        "retained_unknown_bounds": len(persisted[0][1]), "exact_ranking_and_ledger": True}}))
+        "interval_supported": len(selected), "retained_ledger_modes": len(persisted["actual"][0]),
+        "retained_unknown_bounds": len(persisted["actual"][1]), "exact_ranking_and_ledger": True}}))

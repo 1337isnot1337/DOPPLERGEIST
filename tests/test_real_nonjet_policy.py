@@ -45,4 +45,4 @@ def test_missing_classification_does_not_claim_complete_search():
               "aircraft_classification_incomplete": True}
     coverage = _coverage({"search": {"coverage": "regional"}}, search, {})
     assert coverage["search_complete"] is False
-    assert any("metadata may be missing" in item for item in coverage["limitations"])
+    assert any("name no propeller aircraft" in item for item in coverage["limitations"])

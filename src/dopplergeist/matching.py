@@ -18,10 +18,32 @@ from pyproj import Geod, Transformer
 from scipy.optimize import minimize
 
 from .geometry import Track, _EMISSION_ITERATION_TOLERANCE_S, ecef
+from .doppler_shape import classify_event, classify_group
 
 
 class UnreconciledHarmonicGroup(ValueError):
     """Discovery supplied a group without a usable shared frequency scale."""
+
+
+class PreparedEvents(list):
+    """Prepared event settings plus non-fatal shape exclusions.
+
+    Ordinary list behavior is preserved for every existing caller. The extra
+    ``shape_exclusions`` attribute records proposal groups or member ridges that
+    the Doppler shape gate or harmonic reconciliation removed, so an
+    automatic or reviewed search can report incomplete acoustic coverage
+    instead of silently treating a rejected turn as a valid flyover.
+    """
+
+    def __init__(self, settings=(), *, shape_exclusions=()):
+        super().__init__(settings)
+        self.shape_exclusions = tuple(shape_exclusions)
+        self.all_event_groups_considered = all(item.get("inside_group") for item in self.shape_exclusions)
+
+    def shape_limitations(self):
+        """Return one compact description per excluded proposal or ridge."""
+        return [f"{item['group_id']} ({item['kind']}): {item['reason']}"
+                for item in self.shape_exclusions]
 
 
 class InsufficientRidgeSamples(ValueError):
@@ -53,6 +75,8 @@ _native_validate_ridge_events = getattr(_native_ridge_module, "valid_ridge_event
 _CANONICAL_NATIVE_EVENT_VALIDATOR = _native_validate_ridge_events
 _native_fit_irls_batch = getattr(_native_ridge_module, "fit_irls_batch", None)
 _CANONICAL_NATIVE_FIT_IRLS = _native_fit_irls
+_native_fit_diagnostics = getattr(_native_ridge_module, "fit_diagnostics", None)
+_CANONICAL_NATIVE_DIAGNOSTICS = _native_fit_diagnostics
 
 _NATIVE_RIDGE_ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
@@ -63,6 +87,24 @@ class RidgeTimes:
 
 
 _ridge_fit_cache = ContextVar("ridge_fit_cache", default=None)
+
+
+_CANONICAL_GRID_NUMPY = (np.unique, np.add, np.frombuffer)
+
+
+def _receive_grid(starts, times):
+    """Deduplicate the complete original clock/sample grid, with exact inverse."""
+    from .native_clock_grid import try_receive_grid
+
+    grid = try_receive_grid(starts, times)
+    if grid is not None:
+        return grid[0], grid[1], (len(starts), len(times))
+    receive = starts[:, None] + times[None, :]
+    unique, inverse = np.unique(receive, return_inverse=True)
+    return unique, inverse, receive.shape
+
+
+_CANONICAL_RECEIVE_GRID = _receive_grid
 
 
 def _fit_argument_key(value):
@@ -133,11 +175,10 @@ class _RidgeFitCache:
             self.acoustic_entries.move_to_end(key)
             _, factors, emissions, _ = self.acoustic_entries[key]
             return factors.copy(), emissions.copy()
-        receive = starts[:, None] + times[None, :]
-        unique, inverse = np.unique(receive, return_inverse=True)
+        unique, inverse, shape = _receive_grid(starts, times)
         factors, emissions, _ = track.acoustic(unique, observer, c)
-        factors = factors[inverse].reshape(receive.shape)
-        emissions = emissions[inverse].reshape(receive.shape)
+        factors = factors[inverse].reshape(shape)
+        emissions = emissions[inverse].reshape(shape)
         size = factors.nbytes + emissions.nbytes + starts.nbytes + times.nbytes + 512
         if key is not None and size <= self.acoustic_limit:
             while self.acoustic_bytes + size > self.acoustic_limit:
@@ -461,7 +502,90 @@ def association_score(result, events):
                 score_kind="matched_group_support_minus_normalized_residual")
 
 
-def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
+def _group_samples(group_id, members, reference):
+    """Return one group's samples, scaled to its lowest ridge, in time order."""
+    from .discovery import _HARMONIC_RATIOS, _overlap
+
+    reference_time = np.array([p["time_s"] for p in reference["ridge"]])
+    reference_frequency = np.array([p["frequency_hz"] for p in reference["ridge"]])
+    times, frequencies, weights = [], [], []
+    for member in members:
+        t = np.array([p["time_s"] for p in member["ridge"]], dtype=float)
+        f = np.array([p["frequency_hz"] for p in member["ridge"]], dtype=float)
+        w = np.array([p.get("weight", 1.0) for p in member["ridge"]], dtype=float)
+        harmonic = 1.0
+        modern_scale = member.get("quality", {}).get("episode_frequency_scale")
+        reference_scale = reference.get("quality", {}).get("episode_frequency_scale")
+        if modern_scale is not None and reference_scale is not None:
+            if not np.isfinite(modern_scale) or not np.isfinite(reference_scale) or min(modern_scale, reference_scale) <= 0:
+                raise ValueError("Episode frequency scales must be finite and positive")
+            harmonic = modern_scale / reference_scale
+            # Discovery established the joint scale model. Requiring every
+            # child to re-match one base would discard partial support that
+            # was reconciled through other measured members.
+        elif member is not reference:
+            base = np.column_stack((reference_time, reference_frequency))
+            shared = _overlap(base, np.column_stack((t, f)))
+            if shared is None or len(shared[0]) * 0.5 < 0.6 * min(np.ptp(reference_time), np.ptp(t)):
+                raise UnreconciledHarmonicGroup(f"Harmonic group {group_id}: ridges lack sufficient shared observations")
+            ratio = shared[2] / shared[1]
+            harmonic = min([1.0, *_HARMONIC_RATIOS], key=lambda value: abs(value - np.median(ratio)))
+            if np.quantile(np.abs(ratio - harmonic) / harmonic, 0.9) >= 0.008:
+                raise UnreconciledHarmonicGroup(f"Harmonic group {group_id}: inconsistent supported frequency ratio")
+        times.extend(t)
+        frequencies.extend(f / harmonic)
+        # Equal aggregate weight per ridge prevents duplicated harmonics
+        # from manufacturing additional independent events.
+        weights.extend(w / max(np.sum(w), 1e-12))
+    order = np.argsort(times, kind="stable")
+    t, f, w = (np.asarray(a)[order] for a in (times, frequencies, weights))
+    if not np.all(np.isfinite(np.column_stack((t, f, w)))) or np.any(w < 0):
+        raise ValueError("Matching requires at least ten finite, nonnegative-weight ridge samples")
+    if len(t) < 10:
+        # Only contract-valid observations are an evidence limitation.
+        # Malformed short inputs retain their ordinary validation failure.
+        from .contracts import validate_event
+        for member in members:
+            validate_event(member)
+        raise InsufficientRidgeSamples(
+            f"Matching group {group_id} has {len(t)} ridge samples; at least ten are required")
+    return t, f, w
+
+
+def _fragment_groups(settings, measurements):
+    """Return ``{index: reason}`` for groups that are only a fragment beside a full pass.
+
+    Each group counts at most 1 in the score, whatever its length, so a fragment
+    could outweigh the pass. Two kinds are left out. A group that lies mostly
+    inside one at least twice as long is most likely the same pass, measured on a
+    harmonic that was grouped wrongly. A group whose tone hardly falls says little
+    about the place: the fit allows 2 % of source drift, so less than three times
+    that is not clearly motion. It is left out only beside a group that falls more.
+    Length alone is no reason, because a short second flyover is real evidence.
+    """
+    spans = [(event["start_s"], event["end_s"]) for event in settings]
+    falls = []
+    for _, frequency, _, _ in measurements:
+        low, high = np.quantile(frequency, [0.05, 0.95])
+        falls.append(high / low - 1)
+    kept, fragments = [], {}
+    for index in sorted(range(len(spans)), key=lambda i: spans[i][0] - spans[i][1]):
+        length = spans[index][1] - spans[index][0]
+        if falls[index] < 0.06 <= max(falls):
+            fragments[index] = "its tone falls too little to show where the aircraft passed"
+        elif any(spans[k][1] - spans[k][0] >= 2 * length and _mostly_inside(spans[index], spans[k]) for k in kept):
+            fragments[index] = "it lies inside a flyover at least twice as long"
+        else:
+            kept.append(index)
+    return fragments
+
+
+def _mostly_inside(inner, outer):
+    return min(inner[1], outer[1]) - max(inner[0], outer[0]) >= 0.5 * (inner[1] - inner[0])
+
+
+def prepare_events(detected_events, c=343.0, max_distance_m=20000.0, *, filter_shapes=False,
+                   skip_unusable_groups=False, leave_out_fragments=False):
     """Adapt contract ridge points to existing search inputs without truth hints.
 
     Keep every ridge in a canonical group as evidence for one proposal. Measured
@@ -471,8 +595,26 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
     an explicit conflict preventing their joint independent-support score.
     Timing uncertainty spans the observed window, because a curved track need
     not have its geometric CPA at a fitted straight-pass center.
+
+    Shape classification is informational by default. With the experimental
+    filter_shapes flag, a proposal group whose measured samples are
+    mostly a sustained U/turn or a clearly increasing line cannot be one
+    straight-pass curve; it is excluded instead of being prepared as a valid
+    event. Within an otherwise usable group, individual turn-shaped ridges are
+    excluded as well. Genuinely short fragments and monotonic decreasing curves
+    are retained. The returned :class:`PreparedEvents` list carries the
+    exclusions in ``shape_exclusions``; if every proposal is excluded the call
+    raises :class:`UnreconciledHarmonicGroup` so the caller reports incomplete
+    coverage rather than searching a false location.
+
+    A group whose ridges do not share one curve, or that has too few samples,
+    raises. With ``skip_unusable_groups`` it is recorded in ``shape_exclusions``
+    instead, and the call raises only when no usable group remains.
+
+    ``leave_out_fragments`` drops the groups named by :func:`_fragment_groups` and
+    records them in ``shape_exclusions``. ``inside_group`` names the longer kept group
+    that covers most of the fragment's time, or is None when there is none.
     """
-    from .discovery import _HARMONIC_RATIOS, _overlap
     from .ridge_overlap import reused_ridge_observations
 
     groups = {}
@@ -480,53 +622,46 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
         key = event.get("harmonic_group_id") or event["event_id"]
         groups.setdefault(key, []).append(event)
     settings, measurements, retained_groups = [], [], []
+    shape_exclusions, unusable = [], []
     for group_id, members in groups.items():
         if any(e.get("quality", {}).get("matching_eligible") == 0 for e in members):
             continue
+        if filter_shapes:
+            group_shape = classify_group(members)
+            if not group_shape["valid"]:
+                shape_exclusions.append({
+                    "group_id": group_id, "kind": "group", "reason": group_shape["reason"],
+                    "invalid_ridges": list(group_shape["invalid_ridges"]),
+                    "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
+                continue
+            judged = [(member, classify_event(member)) for member in members]
+            kept = [member for member, result in judged if result["valid"]]
+            dropped = [str(member.get("event_id")) for member, result in judged if not result["valid"]]
+            if dropped:
+                shape_exclusions.append({
+                    "group_id": group_id, "kind": "ridge", "reason": "non_monotonic_ridge",
+                    "invalid_ridges": sorted(dropped),
+                    "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
+            members = kept
+            if not members:
+                shape_exclusions.append({
+                    "group_id": group_id, "kind": "group",
+                    "reason": "insufficient_samples_after_shape_filter",
+                    "invalid_ridges": sorted(dropped),
+                    "invalid_sample_fraction": float(group_shape["invalid_sample_fraction"])})
+                continue
         reference = min(members, key=lambda e: np.median([p["frequency_hz"] for p in e["ridge"]]))
-        reference_time = np.array([p["time_s"] for p in reference["ridge"]])
-        reference_frequency = np.array([p["frequency_hz"] for p in reference["ridge"]])
-        times, frequencies, weights = [], [], []
-        for member in members:
-            t = np.array([p["time_s"] for p in member["ridge"]], dtype=float)
-            f = np.array([p["frequency_hz"] for p in member["ridge"]], dtype=float)
-            w = np.array([p.get("weight", 1.0) for p in member["ridge"]], dtype=float)
-            harmonic = 1.0
-            modern_scale = member.get("quality", {}).get("episode_frequency_scale")
-            reference_scale = reference.get("quality", {}).get("episode_frequency_scale")
-            if modern_scale is not None and reference_scale is not None:
-                if not np.isfinite(modern_scale) or not np.isfinite(reference_scale) or min(modern_scale, reference_scale) <= 0:
-                    raise ValueError("Episode frequency scales must be finite and positive")
-                harmonic = modern_scale / reference_scale
-                # Discovery established the joint scale model. Requiring every
-                # child to re-match one base would discard partial support that
-                # was reconciled through other measured members.
-            elif member is not reference:
-                base = np.column_stack((reference_time, reference_frequency))
-                shared = _overlap(base, np.column_stack((t, f)))
-                if shared is None or len(shared[0]) * 0.5 < 0.6 * min(np.ptp(reference_time), np.ptp(t)):
-                    raise UnreconciledHarmonicGroup(f"Harmonic group {group_id}: ridges lack sufficient shared observations")
-                ratio = shared[2] / shared[1]
-                harmonic = min([1.0, *_HARMONIC_RATIOS], key=lambda value: abs(value - np.median(ratio)))
-                if np.quantile(np.abs(ratio - harmonic) / harmonic, 0.9) >= 0.008:
-                    raise UnreconciledHarmonicGroup(f"Harmonic group {group_id}: inconsistent supported frequency ratio")
-            times.extend(t)
-            frequencies.extend(f / harmonic)
-            # Equal aggregate weight per ridge prevents duplicated harmonics
-            # from manufacturing additional independent events.
-            weights.extend(w / max(np.sum(w), 1e-12))
-        order = np.argsort(times, kind="stable")
-        t, f, w = (np.asarray(a)[order] for a in (times, frequencies, weights))
-        if not np.all(np.isfinite(np.column_stack((t, f, w)))) or np.any(w < 0):
-            raise ValueError("Matching requires at least ten finite, nonnegative-weight ridge samples")
-        if len(t) < 10:
-            # Only contract-valid observations are an evidence limitation.
-            # Malformed short inputs retain their ordinary validation failure.
-            from .contracts import validate_event
-            for member in members:
-                validate_event(member)
-            raise InsufficientRidgeSamples(
-                f"Matching group {group_id} has {len(t)} ridge samples; at least ten are required")
+        try:
+            t, f, w = _group_samples(group_id, members, reference)
+        except (UnreconciledHarmonicGroup, InsufficientRidgeSamples) as error:
+            if not skip_unusable_groups:
+                raise
+            unusable.append(error)
+            shape_exclusions.append({
+                "group_id": group_id, "kind": "unusable_group", "reason": str(error),
+                "invalid_ridges": sorted(str(member.get("event_id")) for member in members),
+                "invalid_sample_fraction": 1.0})
+            continue
         start, end = min(e["start_s"] for e in members), max(e["end_s"] for e in members)
         center = float(reference.get("cpa_receive_s", (start + end) / 2))
         quality = dict(reference.get("quality", {}))
@@ -543,6 +678,19 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
         settings.append(event)
         measurements.append((RidgeTimes(t), f, w, {}))
         retained_groups.append((group_id, members))
+    if leave_out_fragments:
+        fragments = _fragment_groups(settings, measurements)
+        kept = [i for i in range(len(settings)) if i not in fragments]
+        for index, reason in fragments.items():
+            span = (settings[index]["start_s"], settings[index]["end_s"])
+            longer = [k for k in kept if settings[k]["end_s"] - settings[k]["start_s"] > span[1] - span[0]]
+            shape_exclusions.append({
+                "group_id": retained_groups[index][0], "kind": "fragment", "reason": reason,
+                "inside_group": next((retained_groups[k][0] for k in longer if _mostly_inside(
+                    span, (settings[k]["start_s"], settings[k]["end_s"]))), None),
+                "invalid_ridges": sorted(settings[index]["event_ids"])})
+        settings, measurements, retained_groups = (
+            [values[i] for i in kept] for values in (settings, measurements, retained_groups))
     # Match the prepared settings exactly: ineligible episodes have no setting
     # and must not shift the indices used to attach reused-observation conflicts.
     for index, (first_id, first_members) in enumerate(retained_groups):
@@ -555,7 +703,15 @@ def prepare_events(detected_events, c=343.0, max_distance_m=20000.0):
                 for setting in (settings[index], settings[following]):
                     setting.setdefault("shared_ridge_observations", []).append(conflict)
     order = np.argsort([e["cpa_receive_s"] for e in settings])
-    return [settings[i] for i in order], [measurements[i] for i in order]
+    if unusable and not settings:
+        raise unusable[0]
+    if shape_exclusions and not settings:
+        detail = "; ".join(f"{item['group_id']}: {item['reason']}" for item in shape_exclusions[:5])
+        raise UnreconciledHarmonicGroup(
+            "Doppler shape gate rejected every acoustic proposal as a sustained "
+            f"U/turn or increasing line ({detail}). No location search was performed.")
+    prepared = PreparedEvents([settings[i] for i in order], shape_exclusions=shape_exclusions)
+    return prepared, [measurements[i] for i in order]
 
 
 def _ridge_fit_inputs(measurement, sigma_hz, drift_fraction):
@@ -737,10 +893,9 @@ def _iter_acoustic_trials(tracks, measurements, observer, starts, c=343.0, max_s
         try:
             cache = _ridge_fit_cache.get()
             if cache is None or cache.acoustic_limit <= 0:
-                receive = starts[:, None] + times[measured][None, :]
-                unique, inverse = np.unique(receive, return_inverse=True)
+                unique, inverse, shape = _receive_grid(starts, times[measured])
                 factor, emission, _ = track.acoustic(unique, observer, c)
-                batch = factor[inverse].reshape(receive.shape), emission[inverse].reshape(receive.shape)
+                batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
             else:
                 batch = cache.acoustic_batch(track, observer, starts, times[measured], c)
         except AcousticSupportError:
@@ -1084,6 +1239,7 @@ def profile_candidate(candidate, tracks, events, measurements, terrain, *,
 _CANONICAL_SCORE_INPUT_FUNCTIONS = (_frequency_scale, _ridge_fit_inputs,
                                    _prepare_ridge_fit_inputs, _fit_argument_key)
 _CANONICAL_FIT_RIDGE = fit_ridge
+_CANONICAL_ASSOCIATION_SCORE = association_score
 _CANONICAL_SCALAR_FITTER = _fit_ridge_uncached
 _CANONICAL_ACOUSTIC_TRIALS = _iter_acoustic_trials
 _CANONICAL_NATIVE_IRLS = _native_fit_irls

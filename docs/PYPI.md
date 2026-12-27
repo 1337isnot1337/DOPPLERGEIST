@@ -6,10 +6,9 @@ DOPPLERGEIST is published on [PyPI](https://pypi.org/project/dopplergeist/) as `
 
 Requirements: **Python 3.11+** and **FFmpeg**. Intel Macs require Python 3.11–3.13; Python 3.14 on Intel macOS is not supported. Install `ffmpeg` and `ffprobe` separately and make sure that both commands are on your `PATH`.
 
-The full CLI and browser workflow require Linux or macOS. Native Windows wheels
-support `discover` only; `analyze`, `serve`, and `job` depend on POSIX facilities
-and fail to start. Run the full workflow in WSL with Linux, Python, and FFmpeg
-installed there.
+DOPPLERGEIST is developed on Linux and also supports macOS. On Windows the program,
+its browser page and job control are checked in CI. A full analysis there is untested,
+so use WSL, which works like Linux.
 
 For a standalone command-line installation, use `pipx`:
 

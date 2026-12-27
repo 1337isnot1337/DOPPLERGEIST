@@ -69,3 +69,28 @@ def test_checkpoint_rejects_changed_input_or_detection(tmp_path):
         assert manager.get(job["job_id"])["status"] == "cancelled"
     finally:
         manager.close()
+
+
+def test_a_job_from_another_version_names_the_way_to_start_again(tmp_path):
+    manager = JobManager(tmp_path)
+    manager._serial.acquire()
+    try:
+        job_id = manager.submit({"schema_version": 1}, io.BytesIO(b"not a media file"), 16)["job_id"]
+        manager.cancel(job_id)
+    finally:
+        manager._serial.release()
+    manager.wait(job_id)
+    directory, request = checkpoint(manager, job_id)
+    saved = read_json(directory / "resume.json")
+
+    saved["identity"]["modules"]["discovery.py"] = "an earlier version"
+    write_json(directory / "resume.json", saved)
+    with pytest.raises(ValueError, match=f"program or its settings changed.*dopplergeist search {job_id}"):
+        manager.resume(job_id)
+    assert manager.search_again(job_id)["status"] == "queued"
+
+    saved["identity"]["request"] = {"schema_version": 1, "changed": True}
+    write_json(directory / "resume.json", saved)
+    with pytest.raises(ValueError, match="saved recording or request was changed"):
+        _load_audio_checkpoint(directory, request, {})
+    manager.close()

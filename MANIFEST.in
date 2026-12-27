@@ -1,2 +1,3 @@
 prune evidence
+include src/dopplergeist/_ridge_fit_impl.h
 recursive-include src/dopplergeist/data *.json

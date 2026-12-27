@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from dopplergeist.jobs import JobManager
+from dopplergeist.jobs import DISPLAY_FIELDS, JobManager
 from dopplergeist.service import JobServer
 
 
@@ -47,8 +47,7 @@ def submit_and_wait(tmp_path, payload, *, time_window=None, config=None):
         directory = manager.directory(queued["job_id"])
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}") as response:
             shown = json.load(response)
-        display_only = {"progress_stale", "progress_age_seconds", "elapsed_seconds"}
-        assert {key: value for key, value in shown.items() if key not in display_only} == final
+        assert {key: value for key, value in shown.items() if key not in DISPLAY_FIELDS} == final
         with urllib.request.urlopen(base + f"/api/jobs/{queued['job_id']}/artifacts/input.mp3") as response:
             assert response.read() == payload
         return final, directory
@@ -81,29 +80,34 @@ def test_stationary_mp3_returns_no_events_without_search(tmp_path):
     assert not (directory / "search").exists()
 
 
-@pytest.mark.parametrize("discovery", [None, {"chunk_s": 24., "overlap_s": 16.}])
-def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path, discovery):
+def test_custom_discovery_settings_are_refused(tmp_path):
+    final, _ = submit_and_wait(tmp_path, encoded_mp3(tmp_path), time_window=WINDOW,
+                               config={"discovery": {"chunk_s": 24., "overlap_s": 16.}})
+    assert (final["status"], final["reason_code"]) == ("failed", "invalid_configuration")
+
+
+def test_moving_tone_mp3_discovers_events_then_reports_missing_data(tmp_path):
     pytest.importorskip("dopplergeist.data_access")
     pytest.importorskip("dopplergeist.matching")
     pytest.importorskip("dopplergeist.tiled_search")
     payload = encoded_mp3(tmp_path, moving=True)
-    config = {"discovery": discovery} if discovery is not None else {}
-    final, directory = submit_and_wait(tmp_path, payload, time_window=WINDOW, config=config)
+    final, directory = submit_and_wait(tmp_path, payload, time_window=WINDOW, config={})
     assert final["status"] == "inconclusive" and final["reason_code"] == "data_unavailable", final
     assert len(final["events"]) >= 1
-    assert list((directory / "discovery").glob("event-*.png"))
+    # Curve images are drawn when they are first viewed.
+    assert not list((directory / "discovery").glob("event-*.png"))
     media = json.loads((directory / "discovery/event-media.json").read_text())
-    assert media["version"] == 6
+    assert media["version"] == 7
     assert media["events"]
-    assert any("audio" in entry and (directory / "discovery" / entry["audio"]["raw"]).is_file()
-               for entry in media["events"].values())
+    assert all("audio" not in entry for entry in media["events"].values())
+    assert media["groups"]
     assert final["coverage"]["data_status"] == "unavailable"
     from dataclasses import asdict
     from dopplergeist.discovery import DiscoverySettings
     receipt = json.loads((directory/"discovery/discovery.json").read_text())
-    assert receipt["settings"] == asdict(DiscoverySettings(**(discovery or {})))
-    assert len(receipt["chunks"]) > 1 if discovery else len(receipt["chunks"]) == 1
-    assert json.loads((directory/"operator.json").read_text()) == config
+    assert receipt["settings"] == asdict(DiscoverySettings())
+    assert len(receipt["chunks"]) == 1
+    assert json.loads((directory/"operator.json").read_text()) == {}
 
 
 def test_corrupt_upload_returns_predictable_decode_failure(tmp_path):
@@ -124,11 +128,11 @@ def test_subset_association_preserves_original_event_identity(tmp_path):
     search = {"status": "complete", "scoring_time_is_locked": True, "ranked": [
         {"event_indices": [1, 2], "unmatched_event_ids": ["event-0"], "flight_ids": ["second-flight", "third-flight"], "lat": 40., "lon": -100.,
          "score": -1., "recording_start_time_s": 1788897600., "event_diagnostics": [{"rmse_hz": .1}, {"rmse_hz": .2}]}]}
-    state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}}, "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+    state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}}, "coverage": {"search_complete": True, "data_status": "available", "limitations": [], "requested_area": {"coverage": "conus"}}}
     def finish(status, reason_code=None, message=None, **fields):
         return dict(status=status, reason_code=reason_code, message=message, **fields)
     final = _decide(search, events, events, [None]*3, [], None, state, tmp_path,
-                    {"refine_finalists": 0}, finish, lambda: None)
+                    {"refine_finalists": 0}, finish, lambda *args: None)
     assert final["status"] == "inconclusive"
     assert final["candidates"][0]["event_ids"] == ["event-1", "event-2"]
     diagnostics = read_json(tmp_path / "refined-candidates.json")["matching_diagnostics"]
@@ -157,8 +161,8 @@ def test_acquisition_budget_counts_utc_archive_days_across_midnight(tmp_path):
              "ridge": [{"time_s": float(t), "frequency_hz": 115.-t} for t in range(10)]}
     recording = SimpleNamespace(metadata={"time_window": window, "duration_s": 61.})
     request = {"schema_version": 1, "audio_path": "unused", "time_window": window, "search": {"coverage": "conus"}}
-    with pytest.raises(MissingData, match="acquisition budget"):
-        _search(request, recording, [event], tmp_path, {"cache_root": str(tmp_path), "max_acquisition_days": 1}, lambda: None)
+    with pytest.raises(MissingData, match="flight data of 2 days"):
+        _search(request, recording, [event], tmp_path, {"cache_root": str(tmp_path), "max_acquisition_days": 1}, lambda *args: None)
     assert not (tmp_path/"flights").exists()
 
 
@@ -197,11 +201,11 @@ def test_refinement_preserves_same_association_model_modes(tmp_path, monkeypatch
     index = SimpleNamespace(query=lambda *args: tracks)
     search = {"ranked": raw, "status": "complete", "scoring_time_is_locked": True, "alternative_modes_exhaustively_assessed": True}
     state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:14:20Z", "source": "user"}},
-             "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+             "coverage": {"search_complete": True, "data_status": "available", "limitations": [], "requested_area": {"coverage": "conus"}}}
     def finish(status, reason_code=None, message=None, **fields):
         return dict(status=status, **fields)
     final = automatic._decide(search, events, events, [None]*2, [index], None, state, tmp_path,
-                              {"refine_finalists": 5}, finish, lambda: None)
+                              {"refine_finalists": 5}, finish, lambda *args: None)
     assert set(seen) == {(row["lat"], row["lon"], row["recording_start_time_s"],
                           row.get("elev_m"), row.get("mode_id")) for row in raw}
     assert final["status"] == "inconclusive"
@@ -218,7 +222,8 @@ def test_an_explicit_event_cap_is_incomplete_work_not_missing_flight_data():
          "event_limit_reason": "Configured limit 3 omits proposed groups from this four-group recording."}, {})
     assert coverage["search_complete"] is False
     assert coverage["data_status"] == "available"
-    assert any("limit 3" in message for message in coverage["limitations"])
+    assert any("limit 3" in message for message in coverage["technical_details"])
+    assert any("Not every flyover" in message for message in coverage["limitations"])
 
 
 @pytest.mark.parametrize("options", [None, {"min_frequency_hz": 400.}, {"chunk_s": "bad"},
@@ -255,12 +260,13 @@ def test_model_support_work_is_explicit_in_product_coverage(flag, changes, compl
          "model_support_complete": flag, "model_support": support}, {})
     assert coverage["search_complete"] is complete
     assert coverage["data_status"] == "available"
-    assert any("Trajectory model" in item for item in coverage["limitations"]) is (not complete)
+    assert any("Trajectory model" in item for item in coverage["technical_details"]) is (not complete)
+    assert any("could not be compared" in item for item in coverage["limitations"]) is (not complete)
     if counts_known and not complete:
-        assert f'unknown clock trials: {support["unknown_trials"]}' in ' '.join(coverage["limitations"])
-        assert f'unreported trial envelopes: {support["unreported_trial_envelopes"]}' in ' '.join(coverage["limitations"])
+        assert f'unknown clock trials: {support["unknown_trials"]}' in ' '.join(coverage["technical_details"])
+        assert f'unreported trial envelopes: {support["unreported_trial_envelopes"]}' in ' '.join(coverage["technical_details"])
     elif not complete:
-        assert "unavailable or malformed" in ' '.join(coverage["limitations"])
+        assert "unavailable or malformed" in ' '.join(coverage["technical_details"])
 
 
 @pytest.mark.parametrize("missing", ["counters", "flag"])
@@ -275,6 +281,6 @@ def test_missing_model_support_evidence_cannot_become_completed_work(missing):
     coverage = _coverage({"search": {"coverage": "conus"}}, report, {})
     assert coverage["search_complete"] is False
     assert coverage["data_status"] == "available"
-    assert "Trajectory model assessment is incomplete" in ' '.join(coverage["limitations"])
+    assert "Trajectory model assessment is incomplete" in ' '.join(coverage["technical_details"])
     if missing == "counters":
-        assert "unavailable or malformed" in ' '.join(coverage["limitations"])
+        assert "unavailable or malformed" in ' '.join(coverage["technical_details"])

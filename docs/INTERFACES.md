@@ -30,7 +30,10 @@ File modification, download and upload timestamps are not recording metadata.
 
 No time window is a valid intake request. After probing metadata, the orchestrator
 returns `needs_input` with `required_fields: ["time_window"]` if a defensible window
-is still unavailable. Do not fabricate a timestamp. A derived best recording start
+is still unavailable. `dopplergeist search JOB_ID` and `POST /api/jobs/JOB_ID/search`
+then add the window in a new job, without repeating the audio analysis. The new
+request records the source job as `audio_source_job_id`; uploads cannot set this
+field. Do not fabricate a timestamp. A derived best recording start
 is a result field and must not be mislabeled independent timestamp evidence.
 
 `search.country` accepts `US` (CONUS), `DE` (Germany), `ES` (Spain), `FR`
@@ -105,13 +108,12 @@ They are not guaranteed true geometry; the matcher must account for uncertainty.
 (e.g. `ridge_rmse_hz`). A diagnostic score is not a calibrated probability.
 There is no blanket `confidence` float whose semantics different workers can guess.
 
-Default discovery retains its existing artifact, which has no explicit
-`schema_version` field. The shared event contract remains version 1. The isolated
-Python research module `episode_discovery` writes `schema_version: 2` with an
-`episodes` catalog that references compatible `events` children. Its research
-replay runner selects it with `--experimental-episodes`; the product `discover`
-CLI rejects that removed option. See [outputs and
-compatibility](AUDIO_DISCOVERY.md#outputs-and-compatibility).
+The discovery artifact has no explicit `schema_version` field. The shared event
+contract remains version 1. The experimental episode scanner writes
+`schema_version: 2` with an `episodes` catalog that references compatible `events`
+children. The installed command has no switch for it; run
+`scripts/validate_acoustic_episodes.py --experimental-episodes` from a checkout. See the
+[episodes report](ACOUSTIC_EPISODES_REPORT.md).
 
 Experimental children carry `quality.episode_model_version=2`, positive
 `quality.episode_frequency_scale`, and numeric `quality.matching_eligible`.
@@ -181,8 +183,40 @@ artifact. `source_job_id` is optional. This record does not change the event
 contract, scores or decision thresholds, but downstream reporting must distinguish
 the result from an unassisted automatic run.
 
+A group-reviewed reanalysis request adds `reviewed_groups` and
+`review_source_job_id`. Each reviewed group carries `group_id`, `start_s`,
+`end_s`, `band_hz`, optional `target`, optional `source_event_ids`, and optional
+detector slope limits. A merged group also carries `merged: true`,
+`member_group_ids`, and `merged_band_hz` (the honest union band); `band_hz`
+remains the dominant fundamental cluster actually used for measurement. A
+user-assisted straight-pass line adds
+`manual_line: {f0_hz, speed_mps, slant_range_m, cpa_receive_s}`. The new job
+measures those groups from the preserved audio, except that a manual-line group
+builds its ridge from `geometry.straight_doppler`, marks the event
+`manual_line: true`, and records `f0_hz`, `speed_mps`, `slant_range_m`,
+`cpa_receive_s` and `manual_line: 1.0` in event quality. The ranking remains available, but the location decision
+is inconclusive (`manual_line_evidence`) until every group is measured
+from the recording. It writes an optional
+`group_review` record: `source_job_id`, the measured group/event pairs with
+`real_curve` and `target`, `target_event_ids`, and optional `target_group_ids`;
+merged and manual fields are copied into those group records. The source job and
+its result are unchanged. Group labels are stored separately in
+`group-reviews.json`; the older per-event `event-reviews.json` labels are used
+only to seed group state when the group file is absent. Group merges are stored
+in `group-merges.json` (`schema_version: 1`, a `merges` list of
+`merged_id`/`member_ids`/`created_utc`; the merged ID is deterministic from the
+sorted members). Manual lines are stored in `manual-lines.json`
+(`schema_version: 1`, a `lines` map from group or merged ID to the four
+parameters plus `user_assisted: true` and `updated_utc`). Both documents are
+annotations: they never rewrite the source job. Bad groups are excluded from the
+new search; good non-target groups still constrain the shared location and
+clock. The confirmed non-jet aircraft policy still applies.
+
 Optional `coverage` has `search_complete` (boolean), `data_status` (`available`,
-`partial`, `unavailable`), and a list of known `limitations`. Optional
+`partial`, `unavailable`), and a list of known `limitations`. The limitations are
+sentences that a user without technical knowledge understands. Counts and internal
+terms belong in the optional list `technical_details`. Results from before this list
+have everything in `limitations`. Optional
 `requested_area` uses the request SearchArea shape; optional `missing_data` lists
 known missing provider/date/tile identifiers. Search completion means the algorithm
 finished the requested scope. Data availability means requested provider inputs
@@ -198,14 +232,31 @@ assessment is available.
 
 `artifacts` maps names to paths relative to that job's output directory, without
 absolute paths or `..` traversal. Suggested names are `report`, `provenance`, and
-event-specific plots/arrays. Automatic discovery writes per-event spectrogram
-crops, bounded raw and band-limited audio excerpts, ridge CSVs and
-`discovery/event-media.json`. The index carries a media `version` and, when a plot
+event-specific plots/arrays. Automatic discovery writes ridge CSVs and
+`discovery/event-media.json`; per-event spectrogram crops and raw and band-limited
+audio excerpts are generated on demand from `discovery/intake_high`. The artifact-list
+response includes `mtime_ns` for cache-busted media URLs. The index carries a
+media `version` and, when a plot
 was rendered, the crop `start_s`/`end_s`, display `window_s`, `hop_s`, `gap_s`,
-`columns`, `truncated` flag and sample rate so the image resolution, cropping and
-line breaks are inspectable.
-Its `groups` map indexes one compounded group-curve drawing per harmonic group,
-with ridge count, time/frequency bounds and linear/log scale. The band-limited
+`columns`, `truncated` flag, `fit` metadata and sample rate so the image resolution,
+cropping, dashed display approximation and line breaks are inspectable.
+Its `groups` map carries one entry per harmonic group with ridge count and
+report-only quality evidence, plus a compounded group-curve drawing with
+time/frequency bounds and linear/log scale when details were rendered. Version 7
+adds per-event gap, fragment, frequency-jump, reversal,
+plateau, continuity and shape fields, the explicit gate fields
+`doppler_shape_valid`, `doppler_shape_code`, `doppler_reversals`,
+`doppler_excursion_hz` and `doppler_monotonic_fraction`, and
+`groups[group_id].quality` with measured ridge overlap, rational harmonic
+support, temporal coverage, frequency span, review-priority flags, a bounded
+plausibility heuristic and `doppler_shape_valid`/`doppler_shape_reason`/
+`doppler_shape_invalid_ridges`/`doppler_shape_invalid_sample_fraction`.
+Advanced proposals also contribute `grouping_basis` and
+`physical_source_multiplicity` when available. The legacy scores are not
+probabilities, acceptance gates or aircraft identities. The separately named
+`doppler_shape_*` fields are informational. Automatic search retains
+flagged ridges. Only direct experiments with
+`matching.prepare_events(..., filter_shapes=True)` apply the shape filter. The band-limited
 excerpt is a listening aid only and must not feed detection or scoring. A
 media-render error is recorded per event or group and does not fail the analysis. The provenance artifact should record input/data/code
 hashes, configuration, time/altitude assumptions, searched/missing coverage and
@@ -218,6 +269,21 @@ envelope; it does not extend or rewrite `JobResult`. Recommendations include
 artifact-relative evidence pointers and an explicit unmeasured-benefit label.
 See [evidence-based next steps](INCONCLUSIVE_GUIDANCE.md) for the representation,
 replay commands and unresolved verification requirements.
+
+The local service also exposes `POST /api/jobs/JOB_ID/events/EVENT_ID/audio`
+(optional `{"overwrite": false}`) to render listening excerpts on demand from the
+preserved high-rate recording, and `GET /api/jobs/JOB_ID/review-export?format=json|csv`
+to export review labels with event/group metadata. Neither changes the saved
+result, scores or decision.
+
+`GET /api/jobs/JOB_ID/group-spectrogram?group_id=GROUP_ID` renders a cached
+1200×600 linear-frequency display crop for a raw or merged review group under
+`review-crops/`. The response carries `image`, `width`, `height`, `start_s`,
+`end_s`, `frequency_hz`, `scale`, `window_s`, `hop_s`, `source_sample_rate_hz`
+and `source`; the image itself is served through the normal artifact route. A
+reanalysis job uses its `review_source_job_id` source samples when it has no
+local decoded stream. The crop is display evidence, not measurement data, and
+does not change the result, scores or decision.
 
 ## Separate experimental acoustic categories
 

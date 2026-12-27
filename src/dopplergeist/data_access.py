@@ -21,7 +21,7 @@ import sqlite3
 import sys
 import tarfile
 import time
-from threading import Lock
+from threading import Lock, Thread
 
 import numpy as np
 import pandas as pd
@@ -29,7 +29,7 @@ import requests
 
 from .geometry import Track
 from .terrain import _glo90_tile_degrees
-from .tracks import _segment_velocity, adsblol_frame
+from .tracks import _segment_motion, adsblol_frame
 
 try:
     from ._native_index import payload_columns as _native_payload_columns
@@ -47,6 +47,9 @@ INDEX_VERSION = 2
 # mapping keyed by the current complete source hash: any later normalizer edit
 # falls back to the ordinary conservative mismatch behavior.
 _EQUIVALENT_NORMALIZERS = {
+    # Reading the ICAO type list in load_tracks changes nothing in an index.
+    "12375543826b906e4865ffb61115ac3fa8fbacb4e8797fb090213daab6ae7867": (
+        "097df705845aac028a66b06ba16c7ce8853962dc0dcf89109e991ab0815a698d",),
     # The non-jet policy only changes the legacy CSV importer; trace decoding,
     # segment velocity and all spatial-bound geometry remain unchanged.
     "cb66d1a8184ea393c9b906e803c14ee62246625d26dad84b0ffb575b44431b4b": (
@@ -71,7 +74,7 @@ def _staging_rows(frame):
 
 
 def _frame_track(name, frame):
-    velocity, inferred = _segment_velocity(frame)
+    lat, lon, altitude, velocity, inferred = _segment_motion(frame)
     codes = {str(value).strip().upper() for value in frame.typecode.to_numpy()
              if value is not None and str(value).strip() and str(value).lower() != "nan"} if "typecode" in frame else set()
     labels = {str(value).strip().lower() for value in frame.aircraft_class.to_numpy()
@@ -80,8 +83,7 @@ def _frame_track(name, frame):
     label = "jet" if "jet" in labels else next(iter(labels)) if len(labels) == 1 else "unclassified"
     if len(codes) > 1:
         label = "jet" if label == "jet" else "unclassified"
-    track = Track(name, frame.time_s.to_numpy(), frame.lat.to_numpy(), frame.lon.to_numpy(), frame.alt_m.to_numpy(),
-                  code, velocity)
+    track = Track(name, frame.time_s.to_numpy(), lat, lon, altitude, code, velocity)
     track.altitude_basis = frame.altitude_basis.tolist() if "altitude_basis" in frame else ["unspecified"] * len(frame)
     track.aircraft_class = label
     track.velocity_inferred_components = inferred
@@ -134,7 +136,7 @@ class _IndexColumns:
 def _payload_frame(records):
     """Avoid pandas construction for canonical float64/string index records.
 
-    Both paths still use _frame_track and _segment_velocity. Restrict this
+    Both paths still use _frame_track and _segment_motion. Restrict this
     shortcut to representations whose pandas column conversion is exact;
     mixed schemas, integer position fields and unusual labels keep pandas'
     original dtype inference and failure behavior.
@@ -172,7 +174,7 @@ def _payload_frame(records):
 
 _CANONICAL_FRAME_TRACK = _frame_track
 _CANONICAL_PAYLOAD_FRAME = _payload_frame
-_CANONICAL_SEGMENT_VELOCITY = _segment_velocity
+_CANONICAL_SEGMENT_MOTION = _segment_motion
 _CANONICAL_TRACK = Track
 _PREPARED_ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
@@ -404,7 +406,7 @@ def download(url, path, *, size=None, digest=None, offline=False, session=None,
 class SplitReader(io.RawIOBase):
     """Read archive parts as one stream without copying/extracting the archive."""
     def __init__(self, paths):
-        self.paths, self.current = iter(paths), None
+        self.paths, self.current, self.bytes_read = iter(paths), None, 0
 
     def readable(self):
         return True
@@ -418,6 +420,7 @@ class SplitReader(io.RawIOBase):
                 self.current = Path(path).open("rb")
             count = self.current.readinto(buffer)
             if count:
+                self.bytes_read += count
                 return count
             self.current.close()
             self.current = None
@@ -428,27 +431,48 @@ class SplitReader(io.RawIOBase):
         super().close()
 
 
-def _archive_members(paths, max_member_bytes):
+def _archive_members(paths, max_member_bytes, spans=None, position=None):
+    """Yield every trace of an archive, or only those at the given ``(offset, size)``.
+
+    ``position`` is an optional dictionary that receives the bytes read so far.
+    """
+    position = {} if position is None else position
     try:
-        with io.BufferedReader(SplitReader(paths)) as stream:
+        if spans is not None:
+            from .flight_area import read_spans
+            if any(size > max_member_bytes for _, size in spans):
+                raise DataUnavailable("Oversized trace member")
+            done = 0
+            for raw in read_spans(paths, spans):
+                position["bytes_done"] = done = done + len(raw)
+                yield raw
+            return
+        parts = SplitReader(paths)
+        with io.BufferedReader(parts) as stream:
             with tarfile.open(fileobj=stream, mode="r|*") as archive:
                 for member in archive:
                     if not member.isfile() or "trace_full_" not in member.name or not member.name.endswith(".json"):
                         continue
                     if member.size > max_member_bytes:
                         raise DataUnavailable(f"Oversized trace member: {member.name}")
-                    yield archive.extractfile(member).read()
+                    raw = archive.extractfile(member).read()
+                    position["bytes_done"] = parts.bytes_read
+                    yield raw
     except (tarfile.TarError, EOFError, OSError, ValueError) as error:
         raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
 
 
-def _decode_archive_frame(raw, max_member_bytes):
+def _load_archive_trace(raw, max_member_bytes):
     if raw[:2] == b"\x1f\x8b":
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as compressed:
             raw = compressed.read(max_member_bytes + 1)
         if len(raw) > max_member_bytes:
             raise DataUnavailable("Oversized expanded trace")
-    return adsblol_frame(json.loads(raw))
+    return json.loads(raw)
+
+
+def _decode_archive_frame(raw, max_member_bytes):
+    return adsblol_frame(_load_archive_trace(raw, max_member_bytes))
 
 
 def archive_frames(paths, max_member_bytes=64 * 1024 * 1024):
@@ -493,7 +517,7 @@ def _archive_confirmed_nonjet(frame):
     return frame.iloc[:0]
 
 
-def _archive_nonjet_staging(frame, class_map):
+def _archive_nonjet_rows(frame, class_map):
     # Examine type metadata before discarding invalid positions, so a
     # conflicting record cannot be hidden by coordinate validation.
     if "typecode" in frame:
@@ -505,19 +529,108 @@ def _archive_nonjet_staging(frame, class_map):
         clean = clean.iloc[:0]
     clean = _archive_confirmed_nonjet(clean)
     altitude = clean.altitude_basis.value_counts().to_dict() if "altitude_basis" in clean else {"unspecified": len(clean)}
+    return clean, invalid, altitude
+
+
+def _archive_nonjet_staging(frame, class_map):
+    clean, invalid, altitude = _archive_nonjet_rows(frame, class_map)
     return list(_staging_rows(clean)), invalid, altitude
 
 
-def _stage_archive_member(raw):
-    frame = _decode_archive_frame(raw, _STAGING_MEMBER_LIMIT)
+def _excluded_trace(trace, class_map):
+    """Whether the type policy drops this aircraft and all its rows are valid.
+
+    Such a trace adds nothing to the index, so its normalized table need not be
+    built. Any unusual value returns False: the complete path then decides and
+    counts invalid rows.
+    """
+    number = (int, float)
+    rows = [p for p in trace["trace"] if isinstance(p[3], number)]
+    default = trace.get("t", "")
+    codes = [p[8].get("t", default) if len(p) > 8 and isinstance(p[8], dict) else default for p in rows]
+    if not rows or not all(isinstance(code, str) for code in set(codes)):
+        return False
+    labels = {class_map.get(code, "unclassified") for code in set(codes)}
+    if len(labels) == 1 and labels.issubset({"piston", "turbine"}):
+        return False
+    return (isinstance(trace["icao"], str) and isinstance(trace["timestamp"], number)
+            and abs(trace["timestamp"]) < 1e11 and all(
+                isinstance(p[0], number) and abs(p[0]) < 1e11
+                and isinstance(p[1], number) and -90 <= p[1] <= 90
+                and isinstance(p[2], number) and -180 <= p[2] <= 180 and abs(p[3]) < 1e7
+                and (len(p) <= 10 or p[10] is None or isinstance(p[10], number) and abs(p[10]) < 1e7)
+                for p in rows))
+
+
+@dataclass
+class _FinishedAircraft:
+    """Index rows of one aircraft, built from its complete daily trace."""
+
+    flight: str | None
+    samples: int
+    segments: list
+    invalid: int
+    altitude: dict
+
+
+class _RepeatedAircraft(Exception):
+    """An archive delivered one aircraft in several members."""
+
+
+def _archive_batch(raw, class_map, max_member_bytes, segments=None):
+    """Normalize one archive member, optionally as finished index rows.
+
+    ``segments=(max_gap_s, max_flight_samples, namespace)`` is only valid when
+    this member holds the aircraft's whole day, as native archives do.
+    """
+    trace = _load_archive_trace(raw, max_member_bytes)
+    if _excluded_trace(trace, class_map):
+        return ([], 0, {}) if segments is None else _FinishedAircraft(None, 0, [], 0, {})
+    frame = adsblol_frame(trace)
     if frame.empty:
         return None
-    return _archive_nonjet_staging(frame, _STAGING_CLASS_MAP)
+    if segments is None:
+        return _archive_nonjet_staging(frame, class_map)
+    clean, invalid, altitude = _archive_nonjet_rows(frame, class_map)
+    if clean.empty:
+        return _FinishedAircraft(None, 0, [], invalid, altitude)
+    flight = str(clean.flight_id.iloc[0])
+    max_gap_s, max_flight_samples, namespace = segments
+    if len(clean) > max_flight_samples:
+        raise DataUnavailable(f"Flight {flight} exceeds {max_flight_samples} sample memory limit")
+    # Keep the staged path's JSON rounding. Its stable time order also keeps
+    # the first observation at a repeated time first.
+    rows = json.loads(clean.to_json(orient="records", double_precision=15))
+    rows.sort(key=lambda row: row["time_s"])
+    return _FinishedAircraft(flight, len(rows), _flight_segments(flight, rows, max_gap_s, namespace), invalid, altitude)
+
+
+def _archive_worker_batch(raw, segments):
+    return _archive_batch(raw, _STAGING_CLASS_MAP, _STAGING_MEMBER_LIMIT, segments)
 
 
 def _index_workers():
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     return max(1, available - 1)
+
+
+def _exit_with_owner(initializer, initargs):
+    """Start a pool worker that ends when the process that owns the pool ends.
+
+    Waiting workers hold both ends of the pool's queue, so a killed owner never
+    closes it for them. Watch the parent's process ID, which changes on Linux
+    and macOS, and Python's handle on the owner, which also works on Windows.
+    """
+    owner, parent_pid = multiprocessing.parent_process(), os.getppid()
+
+    def watch():
+        while os.getppid() == parent_pid and owner.is_alive():
+            time.sleep(1)
+        os._exit(1)
+
+    Thread(target=watch, name="pool-owner-watch", daemon=True).start()
+    if initializer is not None:
+        initializer(*initargs)
 
 
 @contextmanager
@@ -529,7 +642,7 @@ def _index_pool(workers, initializer=None, initargs=()):
     os.environ.update({name: "1" for name in names})
     try:
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
-                                 initializer=initializer, initargs=initargs) as pool:
+                                 initializer=_exit_with_owner, initargs=(initializer, initargs)) as pool:
             yield pool
     finally:
         for name, value in saved.items():
@@ -540,74 +653,93 @@ def _index_pool(workers, initializer=None, initargs=()):
 
 
 def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 * 1024,
-                    progress_callback=None):
+                    progress_callback=None, segments=None, spans=None):
     """Prepare confirmed non-jet archive rows with bounded parallelism."""
     if workers is None:
         workers = _index_workers()
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
-    if workers == 1:
-        batches = 0
-        for frame in archive_frames(paths, max_member_bytes):
-            batches += 1
-            if progress_callback:
-                progress_callback(phase="decoding_archive", batches=batches)
-            yield _archive_nonjet_staging(frame, class_map)
-        return
-    try:
+    paths, position = list(paths), {"bytes_done": 0}
+
+    def results():
+        members = _archive_members(paths, max_member_bytes, spans, position)
+        if workers == 1:
+            for raw in members:
+                yield _archive_batch(raw, class_map, max_member_bytes, segments)
+            return
         with _index_pool(workers, _init_staging_worker, (class_map, max_member_bytes)) as pool:
             pending = deque()
-            batches = 0
-            for raw in _archive_members(paths, max_member_bytes):
-                pending.append(pool.submit(_stage_archive_member, raw))
-                if len(pending) >= workers:
-                    batch = pending.popleft().result()
-                    batches += 1
-                    if progress_callback:
-                        progress_callback(phase="decoding_archive", batches=batches)
-                    if batch is not None:
-                        yield batch
+            for raw in members:
+                pending.append(pool.submit(_archive_worker_batch, raw, segments))
+                # A few queued members per worker keep the others busy while
+                # the oldest one, whose turn it is to be written, is long.
+                if len(pending) >= 4 * workers:
+                    yield pending.popleft().result()
             while pending:
-                batch = pending.popleft().result()
-                batches += 1
-                if progress_callback:
-                    progress_callback(phase="decoding_archive", batches=batches)
-                if batch is not None:
-                    yield batch
+                yield pending.popleft().result()
+
+    try:
+        batches, total = 0, None
+        if progress_callback:
+            total = sum(Path(path).stat().st_size for path in paths) if spans is None else sum(size for _, size in spans)
+        for batches, batch in enumerate(results(), 1):
+            if progress_callback:
+                progress_callback(phase="decoding_archive", batches=batches, bytes_total=total, **position)
+            if batch is not None:
+                yield batch
+        if progress_callback:
+            progress_callback(phase="decoding_archive", batches=batches, bytes_done=total, bytes_total=total)
     except (EOFError, OSError, ValueError) as error:
         raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
 
 
 def _build_flight_segments(flight, records, max_gap_s, namespace):
-    frame = pd.DataFrame([json.loads(row) for row in records]).drop_duplicates("time_s")
+    return _flight_segments(flight, json.loads("[" + ",".join(records) + "]"), max_gap_s, namespace)
+
+
+def _flight_segments(flight, rows, max_gap_s, namespace):
+    frame = pd.DataFrame(rows).drop_duplicates("time_s")
     groups = (frame.time_s.diff() > max_gap_s).cumsum()
     segments = []
     for index, (_, chunk) in enumerate(frame.groupby(groups)):
         if len(chunk) < 3:
             continue
         name = flight + (f"@{namespace}" if namespace else "") + (f":{index}" if groups.max() else "")
-        track = _frame_track(name, chunk)
+        lat, lon, altitude, velocity, _ = _segment_motion(chunk)
+        track = Track(name, chunk.time_s.to_numpy(), lat, lon, altitude, "", velocity)
         payload = gzip.compress(chunk.to_json(orient="records", double_precision=15).encode(), compresslevel=6, mtime=0)
         segments.append((name, float(chunk.time_s.iloc[0]), float(chunk.time_s.iloc[-1]),
                          payload, hashlib.sha256(payload).hexdigest(), _continuous_bounds(track)))
     return segments
 
 
-def _flight_inputs(db, max_flight_samples):
-    for (flight,) in db.execute("SELECT DISTINCT flight FROM samples ORDER BY flight"):
-        count = db.execute("SELECT count(*) FROM samples WHERE flight=?", (flight,)).fetchone()[0]
+def _flight_inputs(db, max_flight_samples, compressed=False):
+    table = "sample_batches" if compressed else "samples"
+    for (flight,) in db.execute(f"SELECT DISTINCT flight FROM {table} ORDER BY flight"):
+        count = db.execute(
+            "SELECT sum(sample_count) FROM sample_batches WHERE flight=?" if compressed else
+            "SELECT count(*) FROM samples WHERE flight=?", (flight,)).fetchone()[0]
         if count > max_flight_samples:
             raise DataUnavailable(f"Flight {flight} exceeds {max_flight_samples} sample memory limit")
-        records = [row[0] for row in db.execute("SELECT row FROM samples WHERE flight=? ORDER BY time,rowid", (flight,))]
+        if compressed:
+            rows = []
+            for (payload,) in db.execute("SELECT payload FROM sample_batches WHERE flight=? ORDER BY rowid", (flight,)):
+                rows.extend(json.loads(gzip.decompress(payload)))
+            # Stable ordering retains the first source observation at duplicate
+            # times, exactly as ORDER BY time,rowid in the arbitrary-order path.
+            rows.sort(key=lambda row: row[0])
+            records = [row[1] for row in rows]
+        else:
+            records = [row[0] for row in db.execute("SELECT row FROM samples WHERE flight=? ORDER BY time,rowid", (flight,))]
         yield flight, records
 
 
-def _parallel_flight_segments(db, max_flight_samples, max_gap_s, namespace, workers):
+def _parallel_flight_segments(db, max_flight_samples, max_gap_s, namespace, workers, compressed=False):
     # Keep source order and cap queued serialized inputs as well as task count.
     max_pending_bytes = 128 * 1024 * 1024
     with _index_pool(workers) as pool:
         pending, queued_bytes = deque(), 0
-        for flight, records in _flight_inputs(db, max_flight_samples):
+        for flight, records in _flight_inputs(db, max_flight_samples, compressed):
             size = sum(len(row.encode("utf-8")) for row in records)
             while pending and (len(pending) >= workers or queued_bytes + size > max_pending_bytes):
                 future, used = pending.popleft()
@@ -699,7 +831,7 @@ class FlightIndex:
             return pickle.loads(cached)
         track = None
         if (prepared is not None and _frame_track is _CANONICAL_FRAME_TRACK
-                and _segment_velocity is _CANONICAL_SEGMENT_VELOCITY
+                and _segment_motion is _CANONICAL_SEGMENT_MOTION
                 and _payload_frame is _CANONICAL_PAYLOAD_FRAME
                 and Track is _CANONICAL_TRACK and np.geterr() == _PREPARED_ERROR_POLICY):
             source_hash, packed, packed_hash = prepared
@@ -760,7 +892,7 @@ class FlightIndex:
         count = size = 0
         last_report = time.monotonic()
         if (_frame_track is not _CANONICAL_FRAME_TRACK
-                or _segment_velocity is not _CANONICAL_SEGMENT_VELOCITY
+                or _segment_motion is not _CANONICAL_SEGMENT_MOTION
                 or _payload_frame is not _CANONICAL_PAYLOAD_FRAME
                 or Track is not _CANONICAL_TRACK or np.geterr() != _PREPARED_ERROR_POLICY):
             return {"version": 1, "builder": None, "tracks": count, "bytes": size}
@@ -837,14 +969,19 @@ class FlightIndex:
 
     @classmethod
     def build(cls, path, frames, *, sources, coverage, max_gap_s=30.0, max_flight_samples=250000, class_map=None,
-              prepared=False, prepare_scope=None, progress_callback=None):
+              prepared=False, prepare_scope=None, progress_callback=None, compressed_staging=False, finished=False):
         """Disk staging permits arbitrary source order without whole-table RAM.
+
+        ``finished`` frames are already complete per aircraft (see
+        ``build_archive``) and skip staging.
 
         Explicit source coverage is required: cropped or prop-only historical
         data must never become an apparently complete national all-type index.
         The optional callback reports build phases and observed counts only.
         """
         path = Path(path)
+        if compressed_staging and not prepared:
+            raise ValueError("Compressed staging requires prepared native archive batches")
         path.parent.mkdir(parents=True, exist_ok=True)
         class_map = class_map or {}
         identity = {"index_version": INDEX_VERSION, "sources": sources, "coverage": coverage,
@@ -884,10 +1021,13 @@ class FlightIndex:
                 emit_progress(force=True)
                 if progress_callback:
                     db.set_progress_handler(sqlite_progress, 1_000_000)
+                staging_table = "sample_batches" if compressed_staging else "samples"
+                staging_schema = ("CREATE TABLE sample_batches(flight TEXT, sample_count INTEGER, payload BLOB);"
+                                  if compressed_staging else "CREATE TABLE samples(flight TEXT, time REAL, row TEXT);")
                 db.executescript("""
                     PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-16384;
                     PRAGMA temp_store=FILE;
-                    CREATE TABLE samples(flight TEXT, time REAL, row TEXT);
+                    """ + staging_schema + """
                     CREATE TABLE segments(id INTEGER PRIMARY KEY, name TEXT UNIQUE, start REAL, end REAL,
                         payload BLOB, payload_hash TEXT);
                     CREATE VIRTUAL TABLE spatial USING rtree(id, west, east, south, north);
@@ -896,9 +1036,24 @@ class FlightIndex:
                 """)
                 rows, invalid, altitude = 0, 0, Counter()
                 batches = 0
+
+                def finished_flights():
+                    nonlocal rows, invalid
+                    seen = set()
+                    for aircraft in frames:
+                        invalid += aircraft.invalid
+                        altitude.update(aircraft.altitude)
+                        if aircraft.flight is None:
+                            continue
+                        if aircraft.flight in seen:
+                            raise _RepeatedAircraft(aircraft.flight)
+                        seen.add(aircraft.flight)
+                        rows += aircraft.samples
+                        yield aircraft.segments
+
                 emit_progress(phase="staging_samples", rows=rows, batches=batches,
                               invalid_rows=invalid, force=True)
-                for frame in frames:
+                for frame in () if finished else frames:
                     if prepared:
                         staged, invalid_count, altitude_counts = frame
                         count = len(staged)
@@ -907,12 +1062,23 @@ class FlightIndex:
                         count, staged = len(clean), _staging_rows(clean)
                     invalid += invalid_count
                     altitude.update(altitude_counts)
-                    db.executemany("INSERT INTO samples VALUES(?,?,?)", staged)
+                    if compressed_staging and count:
+                        flight = staged[0][0]
+                        if any(row[0] != flight for row in staged):
+                            raise DataUnavailable("Native archive batch contains multiple aircraft")
+                        if count > max_flight_samples:
+                            raise DataUnavailable(f"Flight {flight} exceeds {max_flight_samples} sample memory limit")
+                        payload = gzip.compress(json.dumps([(row[1], row[2]) for row in staged],
+                            separators=(",", ":")).encode(), compresslevel=1, mtime=0)
+                        db.execute("INSERT INTO sample_batches VALUES(?,?,?)", (flight, count, payload))
+                    elif not compressed_staging:
+                        db.executemany("INSERT INTO samples VALUES(?,?,?)", staged)
                     rows += count
                     batches += 1
                     emit_progress(phase="staging_samples", rows=rows, batches=batches, invalid_rows=invalid)
                 emit_progress(phase="creating_sample_lookup", rows=rows, batches=batches, force=True)
-                db.execute("CREATE INDEX flight_samples ON samples(flight,time)")
+                db.execute("CREATE INDEX flight_samples ON sample_batches(flight)" if compressed_staging else
+                           "CREATE INDEX flight_samples ON samples(flight,time)")
                 db.commit()
                 segments = 0
                 flights_processed = 0
@@ -920,11 +1086,13 @@ class FlightIndex:
                               flights=flights_processed, force=True)
                 namespace = coverage.get("release_tag", "")
                 workers = _index_workers() if prepared else 1
-                if workers > 1:
-                    flights = _parallel_flight_segments(db, max_flight_samples, max_gap_s, namespace, workers)
+                if finished:
+                    flights = finished_flights()
+                elif workers > 1:
+                    flights = _parallel_flight_segments(db, max_flight_samples, max_gap_s, namespace, workers, compressed_staging)
                 else:
                     flights = (_build_flight_segments(flight, records, max_gap_s, namespace)
-                               for flight, records in _flight_inputs(db, max_flight_samples))
+                               for flight, records in _flight_inputs(db, max_flight_samples, compressed_staging))
                 for flight_segments in flights:
                     flights_processed += 1
                     for name, start, end, payload, payload_hash, bounds in flight_segments:
@@ -934,7 +1102,7 @@ class FlightIndex:
                         segments += 1
                     emit_progress(phase="building_segments", rows=rows, segments=segments,
                                   flights=flights_processed)
-                db.execute("DROP TABLE samples")
+                db.execute(f"DROP TABLE {staging_table}")
                 report = dict(identity, input_hash=content_hash(identity), rows=rows, invalid_rows=invalid,
                               segments=segments, altitude_basis_counts=dict(altitude),
                               jets_excluded=coverage.get("aircraft_policy") == "confirmed_nonjet",
@@ -948,8 +1116,9 @@ class FlightIndex:
                     db, prepare_scope, progress_callback=track_progress)
                 db.execute("INSERT INTO metadata VALUES(?)", (json.dumps(report),))
                 db.commit()
-                emit_progress(phase="compacting_flight_index", rows=rows, segments=segments, force=True)
-                db.execute("VACUUM")
+                if not finished:  # Finished rows leave no staging pages to reclaim.
+                    emit_progress(phase="compacting_flight_index", rows=rows, segments=segments, force=True)
+                    db.execute("VACUUM")
                 db.close()
                 temporary.replace(path)
                 emit_progress(phase="flight_index_ready", rows=rows, segments=segments, force=True)
@@ -958,6 +1127,29 @@ class FlightIndex:
                 db.close()
                 temporary.unlink(missing_ok=True)
                 raise
+
+    @classmethod
+    def build_archive(cls, path, archives, *, class_map, max_gap_s=30.0, max_flight_samples=250000,
+                      progress_callback=None, spans=None, **kwargs):
+        """Index a native daily archive, which holds each aircraft's day in one member.
+
+        ``spans`` limits the index to the traces at these places in the archive.
+
+        Workers finish an aircraft's index rows as soon as they have decoded it,
+        so no normalized sample is written to disk, read back or parsed again.
+        An archive that repeats an aircraft uses the ordinary staged build.
+        """
+        def frames(segments=None):
+            return archive_staging(archives, class_map, progress_callback=progress_callback, segments=segments,
+                                   spans=spans)
+
+        kwargs.update(class_map=class_map, max_gap_s=max_gap_s, max_flight_samples=max_flight_samples,
+                      prepared=True, progress_callback=progress_callback)
+        try:
+            namespace = kwargs["coverage"].get("release_tag", "")
+            return cls.build(path, frames((max_gap_s, max_flight_samples, namespace)), finished=True, **kwargs)
+        except _RepeatedAircraft:
+            return cls.build(path, frames(), compressed_staging=True, **kwargs)
 
     @classmethod
     def from_parquet(cls, path, parquet, *, coverage, **kwargs):
@@ -1085,11 +1277,16 @@ class FlightIndex:
                     samples += len(track.time)
                     yield track
 
-    def coverage_for(self, bounds, time_range):
+    def contains_scope(self, bounds, time_range):
+        """A cached search can contain this window without having seen every aircraft."""
         source = self.report["coverage"]
         box, times = source["bounds"], source["time_range_s"]
-        complete = (box[0] <= bounds[0] <= bounds[2] <= box[2] and box[1] <= bounds[1] <= bounds[3] <= box[3]
-                    and times[0] <= time_range[0] <= time_range[1] <= times[1]
+        return (box[0] <= bounds[0] <= bounds[2] <= box[2] and box[1] <= bounds[1] <= bounds[3] <= box[3]
+                and times[0] <= time_range[0] <= time_range[1] <= times[1])
+
+    def coverage_for(self, bounds, time_range):
+        source = self.report["coverage"]
+        complete = (self.contains_scope(bounds, time_range) and "overview_sha256" not in source
                     and (source.get("all_aircraft", False) or source.get("aircraft_policy") == "confirmed_nonjet"))
         return {"requested_bounds": list(bounds), "requested_time_range_s": list(time_range),
                 "source": source, "scope_complete": bool(complete), "receiver_completeness_known": False,
@@ -1102,52 +1299,96 @@ class FlightCache:
         self.root, self.offline = Path(root), offline
         self.session = session or requests.Session()
 
-    def acquire_day(self, day, *, provider="staging-0", prepare_scope=None, progress_callback=None):
+    def _find_release(self, day, providers):
+        """Return the provider and metadata of the first public archive of one day."""
+        # The archive of 31 December can be in the next year's repository.
+        years = (day.year, day.year + 1) if (day.month, day.day) == (12, 31) else (day.year,)
+        for provider in providers:
+            for year in years:
+                tag = f"v{day:%Y.%m.%d}-planes-readsb-{provider}"
+                try:
+                    response = self.session.get(
+                        f"https://api.github.com/repos/adsblol/globe_history_{year}/releases/tags/{tag}", timeout=60)
+                    if response.status_code == 404:
+                        continue
+                    response.raise_for_status()
+                    return provider, response.json()
+                except requests.RequestException as error:
+                    raise DataUnavailable(f"Could not read the list of public flight archives for {day}: {error}") from error
+        raise DataUnavailable(f"No public flight archive was found for {day}. A day's archive appears on the following day.")
+
+    def acquire_day(self, day, *, provider=None, prepare_scope=None, area=None, progress_callback=None):
+        """Prefer a daily index. With area=(bounds, times), allow a partial overview index."""
         from . import tracks as normalizer
         day = date.fromisoformat(day)
+        # Some days have only the second archive. Prefer the one that is already saved.
+        providers = (provider,) if provider else ("staging-0", "prod-0")
+        saved = [name for name in providers for folder in [self.root / day.isoformat() / name]
+                 if (folder / "release.json").exists() or any(folder.glob("nonjet-v*.sqlite"))]
+        provider = saved[0] if saved else providers[0]
+        if not saved and not self.offline:
+            provider, release = self._find_release(day, providers)
+            folder = self.root / day.isoformat() / provider
+            folder.mkdir(parents=True, exist_ok=True)
+            write_json(folder / "release.json", release)
         tag = f"v{day:%Y.%m.%d}-planes-readsb-{provider}"
         directory = self.root / day.isoformat() / provider
         directory.mkdir(parents=True, exist_ok=True)
         normalizer_hash = sha256(normalizer.__file__)
+        start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
         index = directory / f"nonjet-v{INDEX_VERSION}-{normalizer_hash[:12]}.sqlite"
-        if index.exists():
-            existing = FlightIndex(index)
-            if (existing.report.get("coverage", {}).get("aircraft_policy") != "confirmed_nonjet"
-                    or existing.report.get("jets_excluded") is not True):
-                raise DataUnavailable("Cached flight index does not establish confirmed non-jet scope")
+
+        def cached(path, expected_hash, overview=None):
+            existing = FlightIndex(path)
+            report = existing.report
+            source = report.get("coverage", {})
+            if (not isinstance(source, dict) or report.get("index_version") != INDEX_VERSION
+                    or report.get("normalizer_sha256") != expected_hash
+                    or source.get("aircraft_policy") != "confirmed_nonjet"
+                    or report.get("jets_excluded") is not True or source.get("all_aircraft") is not False
+                    or source.get("release_tag") != tag or source.get("overview_sha256") != overview):
+                raise DataUnavailable("Cached flight index metadata mismatch")
+            try:
+                if overview is None:
+                    if not existing.coverage_for((-180, -90, 180, 90), (start, start + 86400))["scope_complete"]:
+                        raise DataUnavailable("Daily flight index has incomplete coverage")
+                else:
+                    if not start <= source["time_range_s"][0] <= source["time_range_s"][1] <= start + 86400:
+                        raise DataUnavailable("Overview index has the wrong date")
+                    if not existing.contains_scope(bounds, times):
+                        return None
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                raise DataUnavailable("Invalid cached flight coverage") from error
             if progress_callback:
-                progress_callback(phase="cached_flight_index", rows=existing.report.get("rows", 0),
-                                  segments=existing.report.get("segments", 0))
+                progress_callback(phase="cached_flight_index", rows=report.get("rows", 0),
+                                  segments=report.get("segments", 0))
             return existing
-        for old_hash in _EQUIVALENT_NORMALIZERS.get(normalizer_hash, ()):
-            old_index = directory / f"nonjet-v{INDEX_VERSION}-{old_hash[:12]}.sqlite"
-            if old_index.exists():
-                existing = FlightIndex(old_index)
-                start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
-                try:
-                    full_day = existing.coverage_for((-180, -90, 180, 90), (start, start + 86400))["scope_complete"]
-                except (KeyError, TypeError, ValueError):
-                    full_day = False
-                if (existing.report.get("index_version") != INDEX_VERSION or
-                        existing.report.get("normalizer_sha256") != old_hash or
-                        existing.report.get("coverage", {}).get("aircraft_policy") != "confirmed_nonjet" or
-                        existing.report.get("jets_excluded") is not True or
-                        existing.report.get("coverage", {}).get("release_tag") != tag or not full_day):
-                    raise DataUnavailable("Compatible flight index metadata mismatch")
-                if progress_callback:
-                    progress_callback(phase="cached_flight_index", rows=existing.report.get("rows", 0),
-                                      segments=existing.report.get("segments", 0))
-                return existing
+
+        versions = (normalizer_hash, *_EQUIVALENT_NORMALIZERS.get(normalizer_hash, ()))
+        for version in versions:
+            daily = directory / f"nonjet-v{INDEX_VERSION}-{version[:12]}.sqlite"
+            if daily.exists():
+                return cached(daily, version)
+        if area is not None:
+            from . import flight_area
+            bounds = list(area[0])
+            times = [max(area[1][0], start), min(area[1][1], start + 86400)]
+            if (len(bounds) != 4 or not np.isfinite(bounds + times).all() or times[1] < times[0]
+                    or not -180 <= bounds[0] <= bounds[2] <= 180 or not -90 <= bounds[1] <= bounds[3] <= 90):
+                raise ValueError("Invalid overview index bounds or time range")
+            overview_hash = sha256(flight_area.__file__)
+            prefix = f"area-v{INDEX_VERSION}-{normalizer_hash[:12]}-{overview_hash[:12]}"
+            for version in versions:
+                for path in sorted(directory.glob(
+                        f"area-v{INDEX_VERSION}-{version[:12]}-{overview_hash[:12]}-*.sqlite")):
+                    existing = cached(path, version, overview_hash)
+                    if existing is not None:
+                        return existing
         release_path = directory / "release.json"
         if not release_path.exists():
             if self.offline:
                 raise DataUnavailable(f"Offline release metadata missing: {day}")
-            try:
-                response = self.session.get(f"https://api.github.com/repos/adsblol/globe_history_{day.year}/releases/tags/{tag}", timeout=60)
-                response.raise_for_status()
-                write_json(release_path, response.json())
-            except requests.RequestException as error:
-                raise DataUnavailable(f"Historical release unavailable: {day}") from error
+            write_json(release_path, self._find_release(day, (provider,))[1])
         try:
             release = json.loads(release_path.read_text())
         except (OSError, json.JSONDecodeError) as error:
@@ -1167,7 +1408,6 @@ class FlightCache:
                                     digest=digest.split(":", 1)[1] if digest else None, offline=self.offline,
                                     session=self.session, progress_callback=progress_callback,
                                     progress_label=f"Historical flight archive {number}/{len(assets)}"))
-        start = pd.Timestamp(day.isoformat(), tz="UTC").timestamp()
         coverage = {"bounds": [-180, -90, 180, 90], "time_range_s": [start, start + 86400],
                     "all_aircraft": False, "aircraft_policy": "confirmed_nonjet", "provider": "ADSB.lol", "release_tag": tag,
                     "release_sha256": sha256(release_path), "license": "ODbL", "missing_receiver_data_possible": True}
@@ -1186,11 +1426,17 @@ class FlightCache:
             description = value.get("desc", "") if isinstance(value, dict) else (value[2] if len(value) > 2 else "")
             # ICAO T also covers helicopter turboshafts; keep the family label broad.
             class_map[code] = {"J": "jet", "T": "turbine", "P": "piston"}.get(description[-1:], "unclassified")
-        return FlightIndex.build(index, archive_staging([s["path"] for s in sources], class_map,
-                                                        progress_callback=progress_callback),
-                                 sources=sources + [type_source],
-                                 coverage=coverage, class_map=class_map, prepared=True,
-                                 prepare_scope=prepare_scope, progress_callback=progress_callback)
+        archives, spans = [s["path"] for s in sources], None
+        if area is not None:
+            if progress_callback:
+                progress_callback(phase="selecting_aircraft_in_reach")
+            spans = flight_area.traces_in_reach(archives, start, bounds, times)
+        if spans is not None:
+            coverage.update(bounds=bounds, time_range_s=times, overview_sha256=overview_hash)
+            index = directory / f"{prefix}-{content_hash([bounds, times])[:12]}.sqlite"
+        return FlightIndex.build_archive(index, archives, sources=sources + [type_source],
+                                         coverage=coverage, class_map=class_map, prepare_scope=prepare_scope,
+                                         progress_callback=progress_callback, spans=spans)
 
 
 class CachedTerrain:
@@ -1208,6 +1454,7 @@ class CachedTerrain:
         self.files, self.ocean_tiles, self.failures = {}, set(), []
         self._tile_cache = OrderedDict()
         self._tile_cache_bytes = 0
+        self._window = None
         self.adopt_existing = adopt_existing
         catalog = self.root / "tileList.txt"
         self._file(self.base + "/tileList.txt", catalog, raster=False)
@@ -1293,6 +1540,17 @@ class CachedTerrain:
                 if np.ma.getmaskarray(values).any() or not np.isfinite(values).all():
                     raise DataUnavailable(f"Raster nodata at candidate points: {path}")
                 return np.asarray(values, dtype=float)
+            window = self._window
+            if window is not None and window[0] == (path, signature):
+                # A refinement asks for thousands of single points within a few geoid pixels.
+                _, data, left, top, crs, inverse = window
+                x, y = _terrain_transformer(crs).transform(lon, lat)
+                col, row = inverse @ (np.asarray(x), np.asarray(y))
+                col, row = np.floor(col).astype(int) - left, np.floor(row).astype(int) - top
+                if np.all((col >= 0) & (col < data.shape[1]) & (row >= 0) & (row < data.shape[0])):
+                    values = data[row, col]
+                    if not np.ma.getmaskarray(values).any() and np.isfinite(values).all():
+                        return np.asarray(values, dtype=float)
             with rasterio.open(path) as raster:
                 x, y = _terrain_transformer(raster.crs).transform(lon, lat)
                 col, row = (~raster.transform) @ (np.asarray(x), np.asarray(y))
@@ -1319,8 +1577,14 @@ class CachedTerrain:
                     values = np.ma.array(entry[1][row, col], mask=entry[2][row, col])
                 else:
                     left, top, right, bottom = int(col.min()), int(row.min()), int(col.max()), int(row.max())
+                    if right - left < 64 and bottom - top < 64:
+                        # Read a margin too, so that the next points need no file access.
+                        left, top = max(left - 8, 0), max(top - 8, 0)
+                        right, bottom = min(right + 8, raster.width - 1), min(bottom + 8, raster.height - 1)
                     data = raster.read(1, window=Window(left, top, right-left+1, bottom-top+1), masked=True)
                     values = data[row-top, col-left]
+                    if data.size <= 80 * 80:
+                        self._window = (path, signature), data, left, top, raster.crs, ~raster.transform
                 if np.ma.getmaskarray(values).any() or not np.isfinite(values).all():
                     raise DataUnavailable(f"Raster nodata at candidate points: {path}")
                 return np.asarray(values, dtype=float)
@@ -1345,16 +1609,19 @@ class AcquiredInputs:
 
 def acquire_inputs(request, recording, *, cache_root, index_paths=None, offline=False,
                    terrain_options=None, max_sound_range_m=20000.0, earliest_emission_s=None,
-                   latest_emission_s=None, progress_callback=None):
+                   latest_emission_s=None, progress_callback=None, flight_index_scope="daily"):
     """Contract adapter for orchestration; no hand-prepared Parquet is required.
 
     `index_paths` is an operator-owned explicit offline override, not a user
     search input. Its source scope remains visible. The default obtains complete
-    daily all-type archives once and reuses their disk indexes on later jobs.
+    daily archives and indexes all confirmed non-jets. The opt-in overview
+    mode may miss aircraft and cannot establish complete coverage.
     The optional progress callback reports acquisition activity, not coverage.
     """
     from .contracts import utc_timestamp, validate_request, validate_recording
-    from .geography import profile_for_search
+    from .geography import audible_bounds, profile_for_search
+    if flight_index_scope not in ("daily", "overview"):
+        raise ValueError("flight_index_scope must be daily or overview")
     request, recording = validate_request(request), validate_recording(recording)
     window = request.get("time_window") or recording.get("time_window")
     if window is None:
@@ -1385,8 +1652,10 @@ def acquire_inputs(request, recording, *, cache_root, index_paths=None, offline=
         first, last = (datetime.fromtimestamp(t, timezone.utc).date() for t in times)
         indexes = []
         day = first
+        area = (audible_bounds(bounds, max_sound_range_m), times) if flight_index_scope == "overview" else None
         while day <= last:
             indexes.append(cache.acquire_day(day.isoformat(), prepare_scope=(bounds, times),
+                                             area=area,
                                              progress_callback=progress_callback))
             day += timedelta(days=1)
     options = dict(terrain_options or {})

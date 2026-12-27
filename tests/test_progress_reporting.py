@@ -85,6 +85,17 @@ def test_acquisition_moves_within_its_band():
     assert fractions == sorted(fractions) and 0.45 <= fractions[0] and fractions[-1] < 0.55
 
 
+def test_reading_the_archive_moves_the_progress():
+    def fraction(**details):
+        return automatic._acquisition_fraction(details)
+
+    # The first reports of the later steps come before the archive is read.
+    assert fraction(phase="creating_sample_lookup", rows=0) == fraction(phase="building_segments", rows=0, segments=0) == 0.45
+    assert fraction(phase="decoding_archive", bytes_done=0, bytes_total=100) == 0.45
+    assert fraction(phase="decoding_archive", bytes_done=50, bytes_total=100) == pytest.approx(0.475)
+    assert fraction(phase="decoding_archive", bytes_done=100, bytes_total=100) == fraction(phase="building_segments", rows=5)
+
+
 def test_decode_progress_and_throttle():
     fraction, message = automatic._decode_progress(0.05, 0.14, "Decoding audio", decoded_s=90, duration_s=180)
     assert fraction == pytest.approx(0.095) and message == "Decoding audio: 1:30 of 3:00 decoded."
@@ -95,6 +106,14 @@ def test_decode_progress_and_throttle():
     forward(phase="decoding_high_rate", decoded_s=2)
     forward(phase="tracking_ridges")
     assert [call.get("phase") for call in calls] == ["decoding_high_rate", "tracking_ridges"]
+
+
+def test_ridge_tracking_shows_the_position_in_the_recording():
+    first, message = automatic._discovery_progress("tracking_ridges")
+    assert first == 0.25 and message == "Discovery: tracking Doppler ridges across the recording."
+    middle, message = automatic._discovery_progress("tracking_ridges", done_s=300, duration_s=600)
+    assert middle == pytest.approx(0.285) and message == "Discovery: tracking Doppler ridges, 5:00 of 10:00."
+    assert middle < automatic._discovery_progress("grouping_proposals")[0]
 
 
 REAL_RECORDING = os.environ.get("DOPPLERGEIST_REAL_RECORDING")
@@ -136,11 +155,11 @@ def test_intake_progress_wrapper_passes_message_by_keyword(tmp_path, monkeypatch
         metadata = {"source_sha256": "0" * 64, "duration_s": 10.0, "sample_rate_hz": 4000,
                     "channels": 1, "source_format": "wav"}
 
-    def fake_intake(source, output, *, time_window=None, progress_callback=None):
+    def fake_intake(source, output, high_output, *, time_window=None, progress_callback=None):
         progress_callback(decoded_s=0.0, duration_s=10.0)
-        return Recording()
+        return Recording(), Recording()
 
-    monkeypatch.setattr("dopplergeist.intake.intake_recording", fake_intake)
+    monkeypatch.setattr("dopplergeist.intake.intake_pair", fake_intake)
     monkeypatch.setattr("dopplergeist.discovery.discover_events", lambda *args, **kwargs: [])
     monkeypatch.setattr(automatic, "_save_audio_checkpoint", lambda *args, **kwargs: None)
     source = tmp_path / "source.wav"

@@ -1,4 +1,5 @@
 """Optional batched-fit parity checks using observed audio and aircraft tracks."""
+import cProfile
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,27 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from dopplergeist import native_trials
 from dopplergeist.batch_ridge import first_event_fits
 from dopplergeist.data_access import FlightIndex
 from dopplergeist.geometry import ecef
-from dopplergeist.matching import (_cache_ridge_fits, _fit_ridge_uncached, _frequency_scale,
+from dopplergeist.matching import (_cache_ridge_fits, _fit_ridge_uncached, _frequency_scale, _prepare_score_inputs,
                                    association_candidates, batch_acoustic_trials, prepare_events)
 from dopplergeist.search import filter_association_event, score_candidate
+from dopplergeist.tiled_search import _association_clock_window
+
+
+def clock_options(fixture):
+    """Return the clock limits that the search applies to a fixture's associations.
+
+    Enumerating every possible clock from a broad CPA table changes that workload
+    and can exhaust its association budget before the check at hand runs.
+    """
+    if fixture.get("recording_start_window_s") is None:
+        return {}
+    center, tolerance = _association_clock_window(
+        fixture["recording_start_window_s"], fixture.get("scoring", {}).get("time_sweep_s", 5.0))
+    return {"time_origin": center, "time_tolerance_s": tolerance}
 
 
 @pytest.fixture
@@ -71,33 +87,25 @@ def test_real_association_results_match_scalar_fits(recorded, monkeypatch):
     import dopplergeist.batch_ridge as batch_ridge
 
     fixture, events, measurements, table, tracks = recorded
-    options = {}
-    if "recording_start_window_s" in fixture:
-        from dopplergeist.tiled_search import _association_clock_window
-        # Preserve the frozen workload's declared clock domain. Enumerating
-        # every possible clock from a broad CPA table changes that workload
-        # and can exhaust its association budget before this fit check runs.
-        center, tolerance = _association_clock_window(
-            fixture["recording_start_window_s"], fixture.get("scoring", {}).get("time_sweep_s", 5.0))
-        options = {"time_origin": center, "time_tolerance_s": tolerance}
-    candidates, _ = association_candidates(table, events, max_candidates=20000, **options)
+    candidates, _ = association_candidates(table, events, max_candidates=20000, **clock_options(fixture))
     selected = sorted(random.Random(20261103).sample(range(len(candidates)), min(100, len(candidates))))
     point = SimpleNamespace(**{"x": 0., "y": 0., **fixture["point"]})
 
     @_cache_ridge_fits
-    def run():
-        return [score_candidate(candidates[i], point, tracks, events, measurements,
+    def run(prepare=False):
+        inputs = _prepare_score_inputs(events, measurements) if prepare else (events, measurements)
+        return [score_candidate(candidates[i], point, tracks, *inputs,
                                 mode="robust_ridge", score_floor=0.) for i in selected]
 
     with monkeypatch.context() as patch:
-        patch.setattr(batch_ridge, "first_event_fits", lambda *args: None)
+        patch.setattr(batch_ridge, "first_event_fits", lambda *args, **kwargs: None)
         scalar = run()
     calls = 0
     original = batch_ridge.first_event_fits
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         nonlocal calls
-        result = original(*args)
+        result = original(*args, **kwargs)
         calls += result is not None
         return result
 
@@ -105,4 +113,12 @@ def test_real_association_results_match_scalar_fits(recorded, monkeypatch):
         patch.setattr(batch_ridge, "first_event_fits", counted)
         batched = run()
     assert calls > 0
-    assert json.dumps(scalar, sort_keys=True, allow_nan=True) == json.dumps(batched, sort_keys=True, allow_nan=True)
+    # The search prepares its inputs first, which selects the native pass over all
+    # clock trials. A replaced function turns that pass off, so only observe it.
+    profile = cProfile.Profile()
+    default = profile.runcall(run, prepare=True)
+    if native_trials._packed_functions():
+        assert "_consume_validated_trials" in {getattr(entry.code, "co_name", "") for entry in profile.getstats()}
+    expected = json.dumps(scalar, sort_keys=True, allow_nan=True)
+    assert expected == json.dumps(batched, sort_keys=True, allow_nan=True)
+    assert expected == json.dumps(default, sort_keys=True, allow_nan=True)

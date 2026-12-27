@@ -96,35 +96,41 @@ Set `DOPPLERGEIST_REAL_REFERENCE_ROOT` to its restored checkout and
 that test file. These are development receiver hypotheses, not microphone ground
 truth or complete aircraft coverage.
 
-At the two recorded hypotheses, the proof admits 26 and 15 track/receiver pairs;
-36 and 11 remain unsupported. The resulting 27 and 20 CPA rows exactly match the
-unchanged sparse proposer with only the whole-track validator bypassed for this
-diagnostic comparison. That bypass supplies no physical support; the spatial
-inequalities supply the narrower CPA support. The measured-ridge offset workload
-keeps the same 28 ranked candidates, scores and 7,623 unknown clock trials while
-recovering two CPA rows from one previously excluded track. Separate checks retain
-two actual first-interval passages and a final-interval passage on unchanged
-tracks. Acoustic arrivals from invalid native intervals remain unknown, including
-the arrival-envelope endpoints. The finite ledgers
-retain the same 28 scored modes and 168 unknown-score bound envelopes, with
-identical validated stage checksums.
+The second receiver is chosen by a rule: the first in a sample of the archived
+ranking where two aircraft with unsupported motion are recovered and another stays
+unresolved. The motion estimate of December 2026 and the restriction to confirmed
+non-jets leave 16 such flights on the recorded day. The proof admits one and two
+track/receiver pairs at the two receivers; one and two remain unsupported. The
+resulting one and three CPA rows exactly match the unchanged sparse proposer with
+only the whole-track validator bypassed for this diagnostic comparison. That
+bypass supplies no physical support; the spatial inequalities supply the narrower
+CPA support. In the measured-ridge search at the second receiver the proof adds
+three CPA rows from two previously excluded tracks. The 100 ranked candidates,
+their scores and the 375 retained modes stay the same, and so does the assessment
+of every association without a recovered track. Associations with a recovered track
+add their own unknown clock trials (124,480 instead of 123,226). The first- and
+final-interval checks use 83 and 168 recorded passages. Acoustic arrivals from
+invalid native intervals remain unknown, including the arrival-envelope endpoints.
 
-The recovered track contributes no retained mode or unknown-score envelope within
-that original limited clock window. A separate component check calls
-`Track.acoustic` at all 47 recovered CPA receive times and obtains finite
-supported output. The same recovered track also reaches the ordinary free-clock
-scorer with the unchanged measured ridges: 35 associations produce 20 finite
-hypotheses, while 253 clock trials remain unknown. Rows and trial assessments
-exactly match the diagnostic original CPA path. This check uses the normal clock
-hypothesis generator outside the original start window; it does not establish
-the recording clock, aircraft association or receiver location.
+The archived receivers reach only these two recovered flights. A further check
+therefore places receivers at ellipsoid height zero below points of every flight with
+unsupported motion. The proof recovers four of the 16 flights at 20 of these
+receivers, again with exactly the proposals of the unchanged proposer.
 
-The independent two-second dense proposer returns 25 and 18 rows. Its minima
+A separate component check calls `Track.acoustic` at all four recovered CPA receive
+times and obtains finite supported output. The two recovered tracks also reach the
+ordinary free-clock scorer with the unchanged measured ridges: 16 and 38
+associations produce 9 and 23 finite hypotheses, while 115 and 721 clock trials
+remain unknown. Rows and trial assessments exactly match the diagnostic original
+CPA path. This check uses the normal clock hypothesis generator outside the
+original start window; it does not establish the recording clock, aircraft
+association or receiver location.
+
+The independent two-second dense proposer returns one and two rows. Its minima
 rule uses the sequence of per-edge minimum distances, which can erase a high
-shared vertex between nearby passes. The four extra sparse proposals are
-interior passes, not new endpoints. A 0.125-second continuous-spline reference
+shared vertex between nearby passes. A 0.125-second continuous-spline reference
 finds a nearby minimum for every sparse row, with maximum observed differences
-of 1.20 seconds and 16.03 metres. It also finds additional narrow minima. These
+of 0.74 seconds and 1.88 metres. These
 comparisons do not claim equality of the existing dense and sparse proposers or
 continuous-minimum completeness. The increment preserves the existing finite
 proposal algorithm and its known sampling limits.

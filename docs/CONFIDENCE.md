@@ -7,6 +7,17 @@ last field in an artifact and only adds accepted contract fields to JobResult.
 Ranked candidates may be retained for inspection when the outcome is inconclusive;
 the UI must not show them as an accepted recorder position.
 
+`message` is for people: one or two plain sentences with the main reason. The exact
+finding is in `diagnostics["detail"]`, and automatic results repeat it in
+`coverage.technical_details`. The message flags a poor fit when the displayed
+average score per flyover for the first place is below 0.50. This is the same
+warning as on the map. The threshold has no effect on ranking or acceptance.
+A higher score alone cannot confirm a place. For example, the [17 Livermore
+recordings with archived traffic](../benchmarks/LIVERMORE.md) yielded 16 first
+choices. The two that put the wrong aircraft first scored 0.80 and 0.86. Those
+scores fall within the range of 0.69 to 0.89 for the 14 that put the right
+aircraft first. None of the 17 searches confirmed a location.
+
 The function validates the inputs without changing them or reading evaluation
 truth. Malformed producer evidence returns `failed / invalid_evidence`. Missing
 recording-clock input remains the orchestrator's `needs_input`; acquisition or

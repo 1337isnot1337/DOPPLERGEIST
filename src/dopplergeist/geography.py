@@ -16,10 +16,13 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .world_profiles import WORLD_PROFILES
+
+COUNTRIES_URL = "https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/docs/COUNTRIES.md"
 
 
 @dataclass(frozen=True)
@@ -56,7 +59,7 @@ _COVERAGE_COUNTRIES = {p.coverage: code for code, p in _PROFILES.items()}
 # BEGINN is 2025-04-11.  Pin the actual feature, not an assumed download vintage.
 # The digest covers canonical {properties, geometry, crs}, excluding the WFS
 # request timestamp.  A server update requires deliberate review of a new pin.
-BKG_BOUNDARY_SHA256 = "b5e9276fe37ca1c0d65b4542a075cc246e97194ed70d3259b0d7900ad944a1d3"
+BKG_BOUNDARY_SHA256 = "b125eb0a5823b69b04b67d950e96761f1403d86d8283e82a8ff96194262b2d68"
 BKG_BOUNDARY_URL = "https://sgx.geodatenzentrum.de/wfs_vg250?" + urlencode({
     "service": "WFS", "version": "2.0.0", "request": "GetFeature",
     "typeNames": "vg250:vg250_sta", "outputFormat": "application/json",
@@ -85,16 +88,25 @@ def profile_for_search(search=None):
     coverage = search.get("coverage")
     if "country" in search:
         if not isinstance(country, str) or country.upper() not in _PROFILES:
-            raise ValueError("Unsupported country; use an ISO 3166-1 alpha-2 code listed in docs/COUNTRIES.md, e.g. US (CONUS) or DE (Germany)")
+            raise ValueError(f"Unsupported country; use an ISO 3166-1 alpha-2 code, e.g. US (CONUS) or DE (Germany). The codes are listed at {COUNTRIES_URL}")
         country = country.upper()
     if "coverage" in search and (not isinstance(coverage, str) or coverage not in _COVERAGE_COUNTRIES):
-        raise ValueError("Unsupported coverage; use a coverage name listed in docs/COUNTRIES.md, e.g. conus (US/CONUS) or germany (DE)")
+        raise ValueError(f"Unsupported coverage; use a coverage name, e.g. conus (US/CONUS) or germany (DE). The names are listed at {COUNTRIES_URL}")
     if country is None:
         country = _COVERAGE_COUNTRIES.get(coverage, "US")
     profile = _PROFILES[country]
     if coverage is not None and coverage != profile.coverage:
         raise ValueError(f"Country {country} requires coverage {profile.coverage}")
     return profile
+
+
+def audible_bounds(bounds, max_distance_m):
+    """Return the box around ``bounds`` from which an aircraft can be heard inside it, with a reserve."""
+    west, south, east, north = bounds
+    angular = (1.6 * max_distance_m + 15000) / 110000
+    lon_margin = angular / max(0.1, math.cos(math.radians(max(abs(south), abs(north)))))
+    return [max(-180, west - lon_margin), max(-90, south - angular),
+            min(180, east + lon_margin), min(90, north + angular)]
 
 
 def public_profiles():
@@ -193,8 +205,7 @@ class ReceiverMask:
         envelope = box(left - 10.0, bottom - 10.0, right + 10.0, top + 10.0)
         if not self._geometry.intersects(envelope):
             raise EmptySearchArea("empty_search_area",
-                "The selected rectangle contains no German land in the BKG receiver boundary. "
-                "Choose an area that includes a supported receiver location.")
+                "The chosen area contains no land in Germany. Choose an area in Germany.")
 
         xmin, ymin, xmax, ymax = _grid_extent(bounds_wsen, spacing_m, crs)
         total = (xmax - xmin + 1) * (ymax - ymin + 1)
@@ -204,9 +215,8 @@ class ReceiverMask:
             if len(points):
                 return True
             raise EmptySearchArea("empty_search_grid",
-                "The selected rectangle contains no German receiver points on the configured "
-                f"{spacing_m:g} m coarse grid. Choose a wider area containing German land, "
-                "or ask the operator to use a smaller coarse-grid spacing.")
+                f"The chosen area is too small: the points to search are {spacing_m / 1000:g} km apart, "
+                "and none of them lies in it and in Germany. Choose a larger area.")
 
         overlap = self._geometry.intersection(envelope)
         native_to_grid = Transformer.from_crs("EPSG:25832", crs, always_xy=True)
@@ -274,8 +284,16 @@ def receiver_mask_for_search(search, *, cache_root, offline=True):
         if offline:
             raise DataUnavailable(f"Germany receiver boundary is not cached at {path}; enable online acquisition once to obtain the pinned BKG land mask")
         request = Request(BKG_BOUNDARY_URL, headers={"User-Agent": "DOPPLERGEIST/0.1 country-boundary"})
-        with urlopen(request, timeout=60) as response:
-            raw = response.read(_MAX_BOUNDARY_BYTES + 1)
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=30) as response:
+                    raw = response.read(_MAX_BOUNDARY_BYTES + 1)
+                break
+            except OSError as error:
+                # The server sometimes times out. Refusals such as 404 are final.
+                if attempt == 2 or getattr(error, "code", 500) < 500:
+                    raise
+                time.sleep(2 * (attempt + 1))
         if len(raw) > _MAX_BOUNDARY_BYTES:
             raise ValueError("BKG Germany boundary exceeds the download limit")
         collection = json.loads(raw)

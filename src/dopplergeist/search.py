@@ -654,8 +654,12 @@ def _ridge_result(diagnostics):
             "score_kind": "negative_robust_ridge_loss_hz"}
 
 
+_CANONICAL_PACKED_RESULT_FUNCTIONS = (_ridge_result, _association_trial_bound)
+
+
 def _batched_ridge_trials(tracks, events, measurements, observer, starts, c,
-                         acoustic_batches, score_floor, use_dual, legacy_first_batch=False):
+                         acoustic_batches, score_floor, use_dual, legacy_first_batch=False,
+                         *, packed=False):
     """Batch only clocks that survive the preceding event's existing screen.
 
     Event order within each clock is unchanged. A later event sees precisely the
@@ -666,13 +670,37 @@ def _batched_ridge_trials(tracks, events, measurements, observer, starts, c,
     from .batch_ridge import first_event_fits, _first_event_fits_with_ceilings
     from .matching import _frequency_scale, fit_ridge
     from .trial_prefix import request
+    from .unsupported_fits import incomplete_acoustic_rows, incomplete_ridge_fit
 
-    reusable = request(tracks, events, measurements, observer, starts, c, acoustic_batches,
-                       score_floor, use_dual, legacy_first_batch)
-    if reusable is not None:
-        previous = reusable.lookup()
-        if previous is not None:
-            return previous
+    fresh = None
+    if packed:
+        from .native_trials import (PackedTrialSummary, TrialFallback,
+                                    try_fresh_batched_trial_summary)
+
+        fresh = try_fresh_batched_trial_summary(
+            tracks, events, measurements, observer, starts, c, acoustic_batches,
+            score_floor, use_dual, legacy_first_batch)
+    if fresh is None:
+        reusable = request(tracks, events, measurements, observer, starts, c, acoustic_batches,
+                           score_floor, use_dual, legacy_first_batch)
+        if reusable is not None:
+            previous = reusable.lookup()
+            if previous is not None:
+                return previous
+    else:
+        reusable = fresh.reusable
+        if fresh.cached is not None:
+            return fresh.cached
+        summary = fresh.result
+        if isinstance(summary, PackedTrialSummary):
+            if summary.pruned_outcomes is not None:
+                reusable.remember(summary.processed_events, summary.pruned_outcomes,
+                                  summary.rejected_count, summary.floor_count)
+            return summary, summary.rejected_count, summary.floor_count
+        if isinstance(summary, TrialFallback):
+            # A failed packed attempt must not propagate the same acoustic
+            # samples again or change the original generator's sample budget.
+            acoustic_batches = summary.replay_batches
 
     diagnostics = [[] for _ in starts]
     outcomes = [None] * len(starts)
@@ -747,9 +775,13 @@ def _batched_ridge_trials(tracks, events, measurements, observer, starts, c,
             active = indices[~below_floor].tolist()
             continue
         next_active = []
+        incomplete = (incomplete_acoustic_rows(reusable, index, measurement, event, batch, len(starts))
+                      if fitted is None and eligible else None)
         for fit_index, trial in enumerate(eligible):
             try:
-                if fitted is None:
+                if incomplete is not None and incomplete[trial]:
+                    fit = incomplete_ridge_fit()
+                elif fitted is None:
                     acoustic = None if batch is None else (batch[0][trial], batch[1][trial])
                     fit = fit_ridge(track, observer, measurement, starts[trial],
                         event["f0_range_hz"], c, _frequency_scale(event),
@@ -926,6 +958,7 @@ def score_candidate(candidate, point, tracks, events, measurements, mode="bright
     dual_pruned = 0
     floor_dual_pruned = 0
     batched_trials = None
+    packed_summary = None
     # Bound the retained per-clock diagnostics; large products keep the scalar
     # traversal rather than allocating an unbounded event-by-clock table.
     if (mode == "robust_ridge" and not skip_fits and batches is not None
@@ -935,8 +968,23 @@ def score_candidate(candidate, point, tracks, events, measurements, mode="bright
             lazy_batches if lazy_batches is not None else batches,
             score_floor if association else None,
             association and score_floor is not None and time_origin is None,
-            legacy_first_batch and association and score_floor is not None and time_origin is None)
-    for trial, shift in enumerate(() if skip_fits else shifts):
+            legacy_first_batch and association and score_floor is not None and time_origin is None,
+            packed=True)
+        from .native_trials import PackedTrialSummary
+
+        if isinstance(batched_trials, PackedTrialSummary):
+            packed_summary = batched_trials
+            assessment.update(evaluated_trials=packed_summary.evaluated_trials,
+                              rejected_trials=packed_summary.rejected_trials,
+                              unknown_trials=packed_summary.unknown_trials)
+            reasons.update(packed_summary.reasons)
+            partial_prunes = packed_summary.partial_prunes
+            if packed_summary.best_result is not None:
+                shift = shifts[packed_summary.best_trial]
+                best = dict(packed_summary.best_result,
+                            recording_start_time_s=float(anchor+shift),
+                            time_adjustment_s=float(shift))
+    for trial, shift in enumerate(() if skip_fits or packed_summary is not None else shifts):
         if mode == "robust_ridge":
             from .matching import score_ridges
             def acoustic_at(index):
@@ -1067,11 +1115,19 @@ def score_candidate(candidate, point, tracks, events, measurements, mode="bright
                     unknown_score_bound_kind="matched_group_support_minus_normalized_residual",
                     unknown_score_bound_method="group_count_ceiling")
             else:
-                finite_bounds = [value for value in unknown_bounds if value is not None and np.isfinite(value)]
+                if packed_summary is None:
+                    finite_bounds = [value for value in unknown_bounds if value is not None and np.isfinite(value)]
+                    bounded_trials = sum(value is not None for value in unknown_bounds)
+                    bounded_rejections = sum(value == -np.inf for value in unknown_bounds if value is not None)
+                    upper_bound = max(finite_bounds) if finite_bounds else None
+                else:
+                    bounded_trials = packed_summary.bounded_unknown_trials
+                    bounded_rejections = packed_summary.bounded_unknown_rejections
+                    upper_bound = packed_summary.unknown_score_upper_bound
                 assessment.update(
-                    bounded_unknown_trials=sum(value is not None for value in unknown_bounds),
-                    bounded_unknown_rejections=sum(value == -np.inf for value in unknown_bounds if value is not None),
-                    unknown_score_upper_bound=max(finite_bounds) if finite_bounds else None,
+                    bounded_unknown_trials=bounded_trials,
+                    bounded_unknown_rejections=bounded_rejections,
+                    unknown_score_upper_bound=upper_bound,
                     unknown_score_bound_kind="matched_group_support_minus_normalized_residual",
                     unknown_score_bound_method=("nonnegative_loss_validated_fits_and_acoustic_floor_dual"
                                                 if floor_dual_pruned else

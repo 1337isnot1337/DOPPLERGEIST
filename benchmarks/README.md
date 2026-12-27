@@ -1,5 +1,8 @@
 # Evaluation corpus and separation
 
+To measure the whole program on real recordings with one command, see
+[How close the first place is on the Livermore recordings](LIVERMORE.md).
+
 Current reports use the updated 1,000 m acceptance target and show the 100, 500
 and 1,000 m tiers separately. Historical runs retain their original 100 m target.
 Uncalibrated sensitivity and diagnostic candidates are distinct from measured

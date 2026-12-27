@@ -46,7 +46,8 @@ def test_finite_scope_assesses_supported_frozen_seeds_and_preserves_ids(tmp_path
         search["core_assessed_mode_ids"] = "mode-a"
     before = deepcopy(search)
     state = {"recording": {"time_window": {"start_utc": "2026-09-21T14:13:20Z", "end_utc": "2026-09-21T14:13:20Z", "source": "user"}},
-             "coverage": {"search_complete": True, "data_status": "available", "limitations": []}}
+             "coverage": {"search_complete": True, "data_status": "available", "limitations": [],
+                          "requested_area": {"coverage": "conus"}}}
     tracks = [SimpleNamespace(id=name, time=[0., 1.], altitude_basis=["ellipsoidal"]) for name in ("a", "b")]
     index = SimpleNamespace(query=lambda *args: tracks)
     # Deliberately omit mode_id in producer returns: the orchestrator must retain
@@ -62,7 +63,7 @@ def test_finite_scope_assesses_supported_frozen_seeds_and_preserves_ids(tmp_path
     def finish(status, reason_code=None, message=None, **fields):
         return dict(status=status, reason_code=reason_code, **fields)
     final = automatic._decide(search, events, events, [None]*2, [index], None, state, tmp_path,
-                              {"refine_finalists": 1}, finish, lambda: None)
+                              {"refine_finalists": 1}, finish, lambda *_: None)
     receipt = read_json(tmp_path/"refined-candidates.json")
     diagnostics = receipt["matching_diagnostics"]
     assert search == before
@@ -77,6 +78,7 @@ def test_finite_scope_assesses_supported_frozen_seeds_and_preserves_ids(tmp_path
         decision = read_json(tmp_path/"decision.json")
         assert decision["diagnostics"]["finite_search"]["continuous_space_uniqueness"] == "not established"
         assert decision["candidates"] == final["candidates"]
+        assert state["coverage"]["technical_details"] == [decision["diagnostics"]["detail"]]
         if bad_core == "near_cluster":
             uncertainty = final["candidates"][0]["uncertainty"]
             assert uncertainty["method"] == "finite_mode_and_tested_profile_union"
@@ -89,9 +91,9 @@ def test_finite_scope_assesses_supported_frozen_seeds_and_preserves_ids(tmp_path
         assert diagnostics["assessed_mode_ids"] == expected
 
 
-def test_finite_scope_limitations_are_visible_in_coverage():
+def test_finite_scope_is_a_technical_detail():
     limit = "Only evaluated parameter points, not continuous uniqueness."
     coverage = automatic._coverage({"search": {"coverage": "conus"}},
         {"tiles_total": 1, "tiles_completed": 1, "data_scope_complete": True,
          "finite_search_evidence": {"limitations": [limit]}}, {})
-    assert limit in coverage["limitations"]
+    assert limit in coverage["technical_details"]

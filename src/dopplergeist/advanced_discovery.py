@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import hashlib
 import os
 import numpy as np
@@ -7,13 +7,20 @@ from scipy import ndimage, signal, optimize
 from scipy.fft import rfft
 from scipy.interpolate import PchipInterpolator
 from dopplergeist import discovery as baseline
+from dopplergeist.audio import band_power
 
 
 def local_median(image):
     """Frequency-axis background filter, with an explicitly selected CUDA backend."""
     backend = os.environ.get('DOPPLERGEIST_MEDIAN_BACKEND', 'cpu')
     if backend == 'cpu':
-        return median_filter(image, size=(31, 1), mode='nearest')
+        # SciPy's one-dimensional filter is about ten times faster than its
+        # two-dimensional one. Join the columns, each with its own edge padding;
+        # an odd-window median is always one of the samples, so nothing changes.
+        half = 15
+        columns = np.pad(image.T, ((0, 0), (half, half)), mode='edge')
+        filtered = median_filter(columns.ravel(), size=2 * half + 1, mode='nearest')
+        return np.ascontiguousarray(filtered.reshape(columns.shape)[:, half:-half].T)
     if backend != 'cuda':
         raise ValueError('DOPPLERGEIST_MEDIAN_BACKEND must be cpu or cuda')
     try:
@@ -138,12 +145,13 @@ def catalog(events, variant):
 def decoded_sample_rate_hz(variant):
     return 4000
 
-def discover(recording, output, variant, aux_recording=None):
+def discover(recording, output, variant, aux_recording=None, progress=None):
+    """Find curves and group them. ``progress(done_s, duration_s)`` reports the slowest stage."""
     events = baseline._discover_baseline_events(recording, output_dir=output / 'baseline-tracks', plot_summary=False, plot_event_details=False)
     proposals, decisions = catalog(events, 'coherent_adaptive' if variant.startswith('ridge_dp') else variant)
     diagnostics = []
     if variant.startswith('ridge_dp'):
-        extra, diagnostics = dp_front(aux_recording, variant)
+        extra, diagnostics = dp_front(aux_recording, variant, progress)
         proposed, joins = group_coherent(extra, min_samples=5)
         lookup = {e['event_id']: e for e in events + extra}
         attachments = []
@@ -165,6 +173,7 @@ def discover(recording, output, variant, aux_recording=None):
     if variant in {'ridge_dp_accel_broad_final_v24', 'ridge_dp_accel_broad_final_v25'}:
         final = anchored_catalog(result, aux_recording, 'pass_v25' if variant.endswith('_v25') else 'pass_v24')
         final.update(variant=variant, candidate_catalog=result['events'], sequence_diagnostics=diagnostics, baseline_settings=result['settings'], sequence_settings=dict(chunk_s=120.0, overlap_s=60.0, low_band_hz=[20.0, 1600.0], high_band_hz=[1600.0, 8000.0], low_windows_s=[0.5, 2.0], low_hops_s=[0.125, 0.5], high_window_s=0.5, high_hop_s=0.125, log_bins_per_octave=[144, 576], high_background_sigma_hz=100.0, iteration_limit=32, maximum_fractional_rate_per_s=[0.3, 0.05], sequence_emission_bias=1.5), scope='Acoustic contour/episode proposals. No aircraft identity or physical source-motion verification.')
+        final['sequence_settings']['source_nyquist_hz'] = aux_recording.source_nyquist_hz
         return final
     return result
 
@@ -223,43 +232,83 @@ def best_sequence(image, hop, bins_per_octave=144, bias=1.5):
         t -= 1
     return (score, np.asarray(path[::-1], dtype=int))
 
-def dp_front(recording, variant):
+def dp_front(recording, variant, progress=None):
     events = []
     diagnostics = []
+    source_limit = recording.source_nyquist_hz
+    if source_limit <= 20.0:
+        return events, diagnostics
+    dense, broad = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')), 'broad' in variant
+
+    def levels(data, n, step, window):
+        """Frequencies, level in dB, and level above the low and high band backgrounds."""
+        # The low band and its peak search end below low_top. The broad high band
+        # has its own background and, in dense variants, reads only 0.5 s windows.
+        top, low_top = min(8200.0, source_limit), 1.01 * 1600.0 + 4 / window
+        high_band = broad and not (dense and window != 0.5)
+        if dense and broad and window != 0.5:
+            top = min(top, low_top + 16 / window)
+        if 'reassigned' in variant:
+            f, _, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+            keep = (f >= 10) & (f <= top)
+            f, p = f[keep], p[keep]
+        else:
+            f, _, p = band_power(data, recording.metadata['sample_rate_hz'], n, step, 10, top)
+        if len(f) < 2:
+            return f, p, p, p
+        db = 10 * np.log10(np.maximum(p, 1e-30))
+        low_rows = int(np.searchsorted(f, low_top)) if broad else len(f)
+        local = db[:low_rows] - local_median(db[:low_rows + 15])[:low_rows]
+        high_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest') if high_band else db[:0]
+        return f, db, local, high_local
+
+    carried = {}
     for chunk, (start, data) in enumerate(recording.iter_chunks(120.0, 60.0)):
+        if progress:
+            progress(start, recording.metadata['duration_s'])
         profiles = [(0.5, 0.125), (2.0, 0.5)]
-        if variant.startswith(('ridge_dp_dense', 'ridge_dp_accel')):
+        if dense and not broad:
             profiles.append((1.0, 0.25))
         for window, hop in profiles:
             n = round(window * recording.metadata['sample_rate_hz'])
             step = round(hop * recording.metadata['sample_rate_hz'])
             if len(data) < n:
                 continue
-            if 'reassigned' in variant:
-                f, t, p = reassigned_power(data, recording.metadata['sample_rate_hz'], n, step)
+            # Neighbouring chunks overlap: carry over the frames that are already measured.
+            before, f, *images = carried.get(window, (start, None))
+            passed = round((start - before) * recording.metadata['sample_rate_hz'])
+            earlier = [image[:, passed // step:] for image in images] if passed % step == 0 else []
+            fresh = data[earlier[0].shape[1] * step:] if earlier else data
+            if len(fresh) >= n:
+                f, *images = levels(fresh, n, step, window)
+                if len(f) < 2:
+                    continue
+                if earlier:
+                    images = [np.hstack(pair) for pair in zip(earlier, images)]
             else:
-                f, t, p = signal.spectrogram(data, fs=recording.metadata['sample_rate_hz'], nperseg=n, noverlap=n - step, window='hann', scaling='density')
-            keep = (f >= 10) & (f <= 8200)
-            f = f[keep]
-            db = 10 * np.log10(np.maximum(p[keep], 1e-30))
-            t = t + start
-            local = db - local_median(db)
+                images = earlier
+            carried[window] = start, f, *images
+            db, local, high_local = images
+            t = np.arange(n / 2, len(data) - n / 2 + 1, step) / float(recording.metadata['sample_rate_hz']) + start
             for band, (low, high) in enumerate([(20.0, 1600.0), (1600.0, 8000.0)]):
-                dense = variant.startswith(('ridge_dp_dense', 'ridge_dp_accel'))
-                high_window = 0.5 if 'broad' in variant else 1.0
+                high = min(high, source_limit)
+                if high <= low:
+                    continue
+                high_window = 0.5 if broad else 1.0
                 if dense and (band == 1 and window != high_window or (band == 0 and window == 1.0)):
                     continue
                 bins_per_octave = 576 if dense and band == 1 else 144
                 band_local = local
-                if 'broad' in variant and band == 1:
-                    band_local = db - ndimage.gaussian_filter1d(db, 100.0 / (f[1] - f[0]), axis=0, mode='nearest')
-                centres, image = log_image(f, band_local, low, high, bins_per_octave=bins_per_octave)
+                if broad and band == 1:
+                    band_local = high_local
+                centres, image = log_image(f[:len(band_local)], band_local, low, high, bins_per_octave=bins_per_octave)
                 accepted = 0
                 rejected = {}
                 last_score = None
+                image = np.asfortranarray(image)  # One frame after another, as the path search reads it.
+                sequences = _CurvedSequences(image.T, hop, bins_per_octave) if variant.startswith('ridge_dp_accel') else None
                 for iteration in range(32):
-                    solver = best_sequence_curved if variant.startswith('ridge_dp_accel') else best_sequence
-                    score, path = solver(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
+                    score, path = sequences.best() if sequences else best_sequence(image, hop, bins_per_octave=bins_per_octave, bias=1.5)
                     last_score = score
                     if score < 25.0:
                         break
@@ -267,6 +316,8 @@ def dp_front(recording, variant):
                     z = image[rows, cols].copy()
                     for off in range(-2, 3):
                         image[np.clip(rows + off, 0, len(centres) - 1), cols] = -4.0
+                    if sequences:
+                        sequences.changed(cols, rows - 2, rows + 2)
                     strong = np.flatnonzero(z > 1.0)
                     if len(strong) < 6:
                         rejected['few_observations'] = rejected.get('few_observations', 0) + 1
@@ -329,6 +380,7 @@ def dp_front(recording, variant):
                         eid = f'dp-{chunk}-{window}-{band}-{iteration}-{len(events)}'
                         events.append(dict(event_id=eid, start_s=max(0.0, float(tt[0] - window / 2)), end_s=min(recording.metadata['duration_s'], float(tt[-1] + window / 2)), band_hz=[float(max(0.01, ff.min() - 2 / window)), float(ff.max() + 2 / window)], ridge=[dict(time_s=float(x), frequency_hz=float(y), weight=float(z)) for x, y, z in a], quality=dict(sequence_score=score, mean_foreground=float(np.mean(ww)), median_local_snr_db=float(np.median(snrs)), moving_vs_flat_db=float(np.mean(flat)), frequency_resolution_hz=1 / window, window_s=window, hop_s=hop, fractional_excursion=excursion, variation_ratio=variation, moving_fraction=moving, support_fraction=support)))
                         accepted += 1
+                sequences = None  # Free the states before the next band needs its own.
                 diagnostics.append(dict(chunk_start_s=start, window_s=window, band_hz=[low, high], accepted_tracks=accepted, rejections=rejected, last_sequence_score=last_score, iteration_limit=32, budget_reached=iteration == 31 and last_score >= 25.0))
     return (events, diagnostics)
 
@@ -521,23 +573,186 @@ def best_sequence_curved(image, hop, bins_per_octave=144, bias=1.5):
         t -= 1
     return (float(score), np.asarray(path[::-1], dtype=int))
 
+@njit(cache=True, fastmath={'nnan', 'nsz'})
+def _update_curved_states(image, maximum_velocity, bias, state, peak, changed_from, changed_to):
+    """Bring every ``_curved_forward`` state up to date after image cells changed.
+
+    Frame ``t`` changed in rows ``changed_from[t]:changed_to[t]``. A state depends
+    on the image cell and three states of the frame before, so only rows in reach
+    of a change are recomputed, with the same double precision subtractions. The
+    two flags allow vector maxima; they never reorder or fuse the arithmetic.
+    """
+    nt, nf = image.shape
+    nv = 2 * maximum_velocity + 1
+    before_start = np.zeros((nv, nf), np.float32)
+    fresh = np.empty(nf, np.float32)
+    first_changed, last_changed = nf, 0
+    for t in range(nt):
+        low, high = changed_from[t], changed_to[t]
+        if first_changed < last_changed:
+            low = min(low, max(0, first_changed - maximum_velocity))
+            high = max(high, min(nf, last_changed + maximum_velocity))
+        first_changed, last_changed = nf, 0
+        if low >= high:
+            continue
+        previous = state[t - 1] if t else before_start
+        for v in range(nv):
+            velocity = v - maximum_velocity
+            first = max(low, velocity)
+            last = min(high, nf + velocity)
+            count = last - first
+            if count <= 0:
+                continue
+            penalty = 0.03 * abs(velocity)
+            kept = previous[v, first - velocity:last - velocity]
+            slower = previous[v - 1 if v else 1, first - velocity:last - velocity]
+            faster = previous[v + 1 if v + 1 < nv else nv - 2, first - velocity:last - velocity]
+            cells = image[t, first:last]
+            stored = state[t, v, first:last]
+            for i in range(count):
+                turned = max(slower[i], faster[i]) - 0.8 - penalty
+                straight = kept[i] - 0.0 - penalty
+                fresh[i] = cells[i] - bias + max(max(turned, straight), 0.0)
+            start, stop = 0, count
+            while start < stop and fresh[start] == stored[start]:
+                start += 1
+            if start == stop:
+                continue
+            while fresh[stop - 1] == stored[stop - 1]:
+                stop -= 1
+            for i in range(start, stop):
+                stored[i] = fresh[i]
+            first_changed = min(first_changed, first + start)
+            last_changed = max(last_changed, first + stop)
+        if first_changed < last_changed:
+            top = np.float32(-np.inf)
+            for v in range(nv):
+                for value in state[t, v]:
+                    top = max(top, value)
+            peak[t] = top
+
+
+@njit(cache=True)
+def _trace_curved_states(state, maximum_velocity, peak):
+    """Follow the best path back, reading each transition from the stored states."""
+    nt, nv, nf = state.shape
+    t = 0
+    for candidate in range(1, nt):
+        if peak[candidate] > peak[t]:
+            t = candidate
+    score = peak[t]
+    j, v = 0, 0
+    while state[t, v, j] != score:
+        v += 1
+        if v == nv:
+            j, v = j + 1, 0
+    path = np.empty((t + 1, 2), np.int64)
+    length = 0
+    while True:
+        path[length] = t, j
+        length += 1
+        velocity = v - maximum_velocity
+        k = j - velocity
+        if t == 0 or k < 0 or k >= nf:
+            break
+        penalty = 0.03 * abs(velocity)
+        best, choice = 0.0, 127
+        for change in (-1, 0, 1):
+            if 0 <= v + change < nv:
+                value = state[t - 1, v + change, k] - 0.8 * abs(change) - penalty
+                if value > best:
+                    best, choice = value, change
+        if choice == 127:
+            break
+        t, j, v = t - 1, k, v + choice
+    return score, path[:length][::-1].copy()
+
+
+class _CurvedSequences:
+    """``best_sequence_curved`` for one image whose best path is erased and searched again.
+
+    The states of the previous search are kept (about 60 MB for a 120 s chunk), so
+    each further search recomputes only what the erased cells could influence.
+    ``frames`` is read again on every search; report its changes with ``changed``.
+    """
+
+    def __init__(self, frames, hop, bins_per_octave=144, bias=1.5):
+        rate = 0.05 if bins_per_octave > 144 else 0.3
+        self.frames, self.bias = frames, bias
+        self.velocity = max(2, int(np.ceil(rate * hop * bins_per_octave / np.log(2.0))))
+        nt, self.nf = frames.shape
+        self._state = np.full((nt, 2 * self.velocity + 1, self.nf), -np.inf, np.float32)
+        self._peak = np.full(nt, -np.inf, np.float32)
+        self._from, self._to = np.zeros(nt, np.int64), np.full(nt, self.nf, np.int64)
+
+    def best(self):
+        _update_curved_states(self.frames, self.velocity, self.bias, self._state, self._peak, self._from, self._to)
+        self._from[:], self._to[:] = self.nf, 0
+        score, path = _trace_curved_states(self._state, self.velocity, self._peak)
+        return float(score), path
+
+    def changed(self, frames, first_rows, last_rows):
+        """Record that ``first_rows..last_rows`` (inclusive) changed in each listed frame."""
+        self._from[frames] = np.maximum(first_rows, 0)
+        self._to[frames] = np.minimum(last_rows + 1, self.nf)
+
+
+class _VerificationSpectra:
+    """The same independent windows, read on demand with four bounded blocks."""
+
+    def __init__(self, recording, block_windows=128):
+        self.path = recording.samples_path
+        self.sample_rate_hz = recording.metadata['sample_rate_hz']
+        size = os.stat(self.path).st_size
+        if not size or size % 4:
+            raise ValueError('Independent verification requires nonempty float32 samples')
+        self.sample_count = size // 4
+        self.window_samples = min(round(self.sample_rate_hz * 0.5), self.sample_count)
+        self.block_windows = block_windows
+        self._cache = OrderedDict()
+        frequency = np.fft.rfftfreq(self.window_samples, 1 / self.sample_rate_hz)
+        self._keep = (frequency >= 10) & (frequency <= min(8200.0, recording.source_nyquist_hz))
+        self.frequency_hz = frequency[self._keep]
+        # Match SciPy's original window centers, including its short-input case.
+        self.time_s = np.arange(self.window_samples / 2,
+            self.sample_count - self.window_samples / 2 + 1,
+            self.window_samples) / float(self.sample_rate_hz)
+
+    def column(self, index):
+        if not 0 <= index < len(self.time_s):
+            raise IndexError('Independent spectral window is outside the recording')
+        block, column = divmod(int(index), self.block_windows)
+        if block not in self._cache:
+            first_window = block * self.block_windows
+            windows = min(self.block_windows, len(self.time_s) - first_window)
+            count = windows * self.window_samples
+            samples = np.fromfile(self.path, dtype='<f4', count=count,
+                offset=first_window * self.window_samples * 4)
+            if len(samples) != count:
+                raise ValueError('Recording samples changed during independent verification')
+            _, _, power = signal.spectrogram(samples, fs=self.sample_rate_hz,
+                nperseg=self.window_samples, noverlap=0, window='hann', scaling='density')
+            if len(self._cache) == 4:
+                self._cache.popitem(last=False)
+            self._cache[block] = 10 * np.log10(np.maximum(power[self._keep], 1e-30))
+        self._cache.move_to_end(block)
+        return self._cache[block][:, column]
+
+
 def verify_tracks(recording, events, variant):
-    sr = recording.metadata['sample_rate_hz']
-    x = np.memmap(recording.samples_path, dtype='<f4', mode='r')
     window = 0.5
-    hop = 0.5
-    n = round(sr * window)
-    f, t, p = signal.spectrogram(x, fs=sr, nperseg=n, noverlap=0, window='hann', scaling='density')
-    keep = (f >= 10) & (f <= 8200)
-    f = f[keep]
-    power = p[keep]
-    db = 10 * np.log10(np.maximum(power, 1e-30))
+    spectra = _VerificationSpectra(recording)
+    f, t = spectra.frequency_hz, spectra.time_s
+    source_limit = recording.source_nyquist_hz
     accepted = []
     rejected = []
     evidence = {}
     for event in events:
         path = ridge(event)
         tt, ff, ww = path.T
+        if np.any(ff > source_limit):
+            rejected.append(dict(event_id=event['event_id'], reason='outside_source_band'))
+            continue
         columns = np.flatnonzero((t >= tt[0]) & (t <= tt[-1]))
         if len(columns) < 5:
             rejected.append(dict(event_id=event['event_id'], reason='too_few_independent_windows'))
@@ -556,29 +771,30 @@ def verify_tracks(recording, events, variant):
         previous = np.maximum(0, following - 1)
         observed = np.minimum(abs(t[columns] - tt[following]), abs(t[columns] - tt[previous])) <= 0.5
         for col, predicted, rate, has_measurement in zip(columns, ft, slope, observed):
+            db = spectra.column(col)
             radius = max(4.0, abs(rate) * window * 0.6)
             radius = min(radius, max(4.0, 0.03 * predicted))
             lo = int(np.searchsorted(f, predicted - radius))
             hi = int(np.searchsorted(f, predicted + radius))
             if hi <= lo:
                 continue
-            peak = lo + int(np.argmax(db[lo:hi, col]))
-            level = float(db[peak, col])
+            peak = lo + int(np.argmax(db[lo:hi]))
+            level = float(db[peak])
             spread = max(24.0, 0.1 * predicted, 4 * radius)
             l = int(np.searchsorted(f, predicted - spread))
             r = int(np.searchsorted(f, predicted + spread))
             left = f[l:r] < predicted - radius - 2.0
             right = f[l:r] > predicted + radius + 2.0
-            reference = db[l:r, col][left | right]
+            reference = db[l:r][left | right]
             if len(reference) < 6:
                 continue
             noise = float(np.median(reference))
             upper = float(np.quantile(reference, 0.9))
             a = peak
             b = peak
-            while a > 0 and db[a - 1, col] >= level - 3.0:
+            while a > 0 and db[a - 1] >= level - 3.0:
                 a -= 1
-            while b < len(f) - 1 and db[b + 1, col] >= level - 3.0:
+            while b < len(f) - 1 and db[b + 1] >= level - 3.0:
                 b += 1
             width = float(f[b] - f[a] + 2.0)
             coherent = has_measurement and level - noise >= 8.0 and (level - upper >= (0.0 if variant.startswith('consensus') else 3.0)) and (width <= max(12.0, 2 * abs(rate) * window + 4.0))
@@ -589,7 +805,7 @@ def verify_tracks(recording, events, variant):
             widths.append(width)
             measured = float(f[peak])
             if variant.startswith(('clear', 'consensus')) and 0 < peak < len(f) - 1:
-                a0, b0, c0 = db[peak - 1:peak + 2, col]
+                a0, b0, c0 = db[peak - 1:peak + 2]
                 den = a0 - 2 * b0 + c0
                 if abs(den) > 1e-09:
                     measured += float(np.clip(0.5 * (a0 - c0) / den, -0.5, 0.5)) * 2.0
@@ -822,28 +1038,29 @@ def joint_pass_evidence(events):
     start = min((a[0, 0] for a in paths))
     end = max((a[-1, 0] for a in paths))
     span = end - start
-    arrays = [((a[:, 0] - start) / span, a[:, 1]) for a in paths]
+    arrays = []
+    for a, e in zip(paths, events):
+        resolution = e['quality'].get('frequency_resolution_hz', 2.0)
+        arrays.append(((a[:, 0] - start) / span, a[:, 1], resolution, max(resolution, 0.005 * np.median(a[:, 1]))))
 
-    def residual(p, details=False):
-        values = []
-        stats = []
-        for (t, f), e in zip(arrays, events):
-            z = t - p[0]
-            shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
-            scale = np.dot(shape, f) / np.dot(shape, shape)
-            delta = scale * shape - f
-            resolution = e['quality'].get('frequency_resolution_hz', 2.0)
-            sigma = max(resolution, 0.005 * np.median(f))
-            values.extend((delta / sigma).tolist())
-            stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
-        return stats if details else np.asarray(values)
+    def fitted(p, t, f):
+        z = t - p[0]
+        shape = 1 - p[2] * z / np.sqrt(z * z + p[1] * p[1])
+        scale = np.dot(shape, f) / np.dot(shape, shape)
+        return scale, scale * shape - f
+
+    def residual(p):
+        return np.concatenate([fitted(p, t, f)[1] / sigma for t, f, _, sigma in arrays])
     best = None
     for center in [0.2, 0.5, 0.8]:
         fit = optimize.least_squares(residual, [center, 0.25, 0.2], bounds=([-0.5, 0.02, 0.01], [1.5, 3.0, 0.8]), loss='soft_l1', max_nfev=100)
         score = float(np.mean(np.minimum(residual(fit.x) ** 2, 25.0)))
         if best is None or score < best[0]:
             best = (score, fit.x)
-    stats = residual(best[1], True)
+    stats = []
+    for (t, f, resolution, _), e in zip(arrays, events):
+        scale, delta = fitted(best[1], t, f)
+        stats.append(dict(event_id=e['event_id'], residual_q90_hz=float(np.quantile(abs(delta), 0.9)), residual_q99_hz=float(np.quantile(abs(delta), 0.99)), excursion_hz=float(np.ptp(f)), scale_hz=float(scale), resolution_hz=resolution))
     valid = all((s['residual_q90_hz'] <= max(2.0, 2 * s['resolution_hz'], 0.01 * s['scale_hz']) and s['residual_q90_hz'] <= max(2.0, s['resolution_hz'], 0.15 * s['excursion_hz']) for s in stats))
     return dict(compatible=bool(valid), center_s=float(start + best[1][0] * span), width_s=float(best[1][1] * span), fractional_shift=float(best[1][2]), track_residuals=stats)
 
@@ -1164,3 +1381,325 @@ def group_moving_contours(events):
         used.update(ids)
         decisions.append(dict(kind='measured_moving_harmonic_contour', seed=seed['event_id'], raw_event_ids=sorted(ids), independent_frequency_components=len(scales), trajectory_relationships=relationships, motion_evidence={e['event_id']: stats[e['event_id']] for e in members}, interpretation='Precisely shared moving harmonic contour; intrinsic FM versus physical Doppler remains unverified'))
     return (groups, decisions)
+
+
+# One pass gives every harmonic of a source the same curve in log frequency,
+# shifted by a constant level. The limits below are fractions of frequency.
+_CURVE_STEP_S = 0.5
+_CURVE_TOLERANCE = (0.006, 0.015)
+_CURVE_SAME_LEVEL = 0.008
+_CURVE_MIN_KEPT = 0.5
+_CURVE_MIN_SAMPLES = 5
+# Following a curve past its last ridge: 1 s spectra every half second.
+_FOLLOW_MAX_S = 60.0
+_FOLLOW_GAP_S = 5.0
+_FOLLOW_SEARCH = 0.010
+_FOLLOW_AGREEMENT = 0.005
+_FOLLOW_MAX_RATE = 0.02
+_FOLLOW_SNR_DB = 8.0
+_FOLLOW_SHARE = 0.3
+_FOLLOW_VISIBLE = 0.3
+# Diagnostics of one tracked ridge that no longer describe a combined ridge.
+_TRACK_DIAGNOSTICS = ('support_fraction', 'fragment_count', 'max_observed_gap_s', 'frequency_drop_hz',
+                      'harmonic_count', 'fractional_excursion', 'variation_ratio', 'moving_fraction',
+                      'independent_visible_windows', 'median_verified_snr_db')
+
+
+def _curve_pieces(event, index):
+    """Measured samples of one ridge, split where it steps abruptly in frequency."""
+    a = ridge(event)
+    lf = np.log(a[:, 1])
+    step = np.abs(np.diff(lf))
+    # A steep pass has large steps too, but its neighbouring steps are similar.
+    cuts = np.flatnonzero(step > np.maximum(0.02, 3 * median_filter(step, size=7, mode='nearest'))) + 1
+    # The tone goes on falling during a pause, so a step across one may be larger.
+    pause = np.diff(a[:, 0])
+    rate = median_filter(step / pause, size=7, mode='nearest')
+    paused = {int(k) for k in cuts if step[k - 1] <= 3 * rate[k - 1] * pause[k - 1]}
+    resolution = event['quality'].get('frequency_resolution_hz', 2.0)
+    pieces, last = [], None
+    for rows in np.split(np.arange(len(a)), cuts):
+        if len(rows) >= 3:
+            sigma = max(0.0015, 0.15 * resolution / float(np.median(a[rows, 1])))
+            pieces.append(dict(event=index, points=a[rows], log_f=lf[rows], sigma=sigma,
+                               after_pause=int(rows[0]) in paused and last == rows[0] - 1,
+                               tolerance=float(np.clip(3 * sigma, *_CURVE_TOLERANCE))))
+            last = rows[-1]
+    return pieces
+
+
+def _between_measurements(t, value, grid):
+    """Interpolate between measurements at most one second apart, NaN elsewhere."""
+    right = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
+    supported = (grid >= t[0]) & (grid <= t[-1]) & (t[right] - t[right - 1] <= 1.01)
+    return np.where(supported, np.interp(grid, t, value), np.nan)
+
+
+def _common_level(values, tolerance):
+    """Centre and size of the densest cluster no wider than twice the tolerance."""
+    values = np.sort(values)
+    counts = np.searchsorted(values, values + 2 * tolerance, side='right') - np.arange(len(values))
+    first = int(np.argmax(counts))
+    return float(np.median(values[first:first + counts[first]])), int(counts[first])
+
+
+def _weighted_median(values, weights):
+    order = np.argsort(values, kind='stable')
+    mass = np.cumsum(weights[order])
+    return values[order[np.searchsorted(mass, mass[-1] / 2)]]
+
+
+def shared_curve(events):
+    """Fit ``log f_i(t) = level_i + curve(t)`` to the measured ridges of one group.
+
+    The curve is free: no speed, distance or straight pass is assumed. A level is
+    the most common offset, not an average, so a ridge that spends part of its
+    time on a neighbouring harmonic does not pull the others. Returns the pieces
+    that follow the common curve, each with its level, or None.
+    """
+    pieces = [piece for index, event in enumerate(events) for piece in _curve_pieces(event, index)]
+    if not pieces:
+        return None
+    first = np.floor(min(p['points'][0, 0] for p in pieces) / _CURVE_STEP_S)
+    last = np.ceil(max(p['points'][-1, 0] for p in pieces) / _CURVE_STEP_S)
+    grid = np.arange(first, last + 1) * _CURVE_STEP_S
+    image = np.stack([_between_measurements(p['points'][:, 0], p['log_f'], grid) for p in pieces])
+    seen = np.isfinite(image)
+    links = []
+    for i in range(len(pieces)):
+        for j in range(i + 1, len(pieces)):
+            both = seen[i] & seen[j]
+            if both.sum() < 4:
+                continue
+            level, count = _common_level(image[j, both] - image[i, both],
+                                         max(pieces[i]['tolerance'], pieces[j]['tolerance']))
+            if count >= max(4, 0.6 * both.sum()):
+                links.append((-count, i, j, level))
+        # Nothing overlaps across a pause of all harmonics. There a ridge that was
+        # tracked over it is the last resort, because it stays on one harmonic.
+        if i and pieces[i]['after_pause'] and pieces[i - 1]['event'] == pieces[i]['event']:
+            links.append((0, i - 1, i, 0.0))
+    # Connect the pieces through their longest agreements first.
+    owner = np.arange(len(pieces))
+    level = np.zeros(len(pieces))
+    for _, i, j, difference in sorted(links):
+        if owner[i] != owner[j]:
+            moved = owner == owner[j]
+            level[moved] += level[i] + difference - level[j]
+            owner[moved] = owner[i]
+    samples = np.array([len(p['points']) for p in pieces])
+    member = owner == max(sorted(set(owner.tolist())), key=lambda name: samples[owner == name].sum())
+    weight = np.array([1 / p['sigma'] for p in pieces])
+    for _ in range(8):
+        shifted = np.where(seen & member[:, None], image - level[:, None], np.nan)
+        curve = np.full(len(grid), np.nan)
+        for column in np.flatnonzero(np.isfinite(shifted).any(axis=0)):
+            rows = np.flatnonzero(np.isfinite(shifted[:, column]))
+            curve[column] = _weighted_median(shifted[rows, column], weight[rows])
+        known = np.isfinite(curve)
+        previous = level.copy()
+        for k, piece in enumerate(pieces):
+            both = seen[k] & known
+            member[k] = both.sum() >= 3
+            if member[k]:
+                level[k], count = _common_level(image[k, both] - curve[both], piece['tolerance'])
+                member[k] = count >= max(3, 0.6 * both.sum())
+        if not member.any():
+            return None
+        if np.max(np.abs(level - previous)) < 1e-5:
+            break
+    kept = []
+    for k in np.flatnonzero(member):
+        piece = pieces[k]
+        error = piece['log_f'] - level[k] - np.interp(piece['points'][:, 0], grid[known], curve[known])
+        good = np.abs(error) <= piece['tolerance']
+        if good.sum() >= 3 and good.mean() >= 0.6:
+            kept.append(dict(event=piece['event'], points=piece['points'][good], level=float(level[k])))
+    if sum(len(p['points']) for p in kept) < _CURVE_MIN_KEPT * sum(len(e['ridge']) for e in events):
+        return None
+    return dict(pieces=kept, time_s=grid[known], log_curve=curve[known])
+
+
+def _sample_quality(points):
+    """Quality fields that describe the samples of a combined ridge."""
+    t, f, w = np.asarray(points, dtype=float).T
+    ends = max(3, len(f) // 6)
+    return dict(support_fraction=len(t) / (np.ptp(t) / 0.5 + 1), independent_visible_windows=len(t),
+                max_observed_gap_s=float(np.max(np.diff(t))),
+                frequency_drop_hz=float(np.median(f[:ends]) - np.median(f[-ends:])),
+                median_verified_snr_db=float(np.median(w)))
+
+
+def reconcile_group(events):
+    """Replace one group's overlapping fragments by one measured ridge per harmonic.
+
+    Samples are kept as measured. Those that leave the group's shared curve, such
+    as a jump to a neighbouring harmonic or a hook at the start, are dropped.
+    Returns the ridges and a report, or None when the group is not one curve.
+    """
+    model = shared_curve(events)
+    if model is None:
+        return None
+    levels = []
+    for piece in sorted(model['pieces'], key=lambda p: p['level']):
+        if levels and piece['level'] - levels[-1][-1]['level'] <= _CURVE_SAME_LEVEL:
+            levels[-1].append(piece)
+        else:
+            levels.append([piece])
+    ridges, combined = [], {}
+    for members in levels:
+        points = np.concatenate([p['points'] for p in members])
+        points = points[np.lexsort((-points[:, 2], points[:, 0]))]
+        points = points[np.unique(points[:, 0], return_index=True)[1]]
+        if len(points) < _CURVE_MIN_SAMPLES:
+            continue
+        counts = np.bincount([p['event'] for p in members], weights=[len(p['points']) for p in members])
+        source = events[int(np.argmax(counts))]
+        sources = [events[k] for k in np.flatnonzero(counts)]
+        level = float(np.average([p['level'] for p in members], weights=[len(p['points']) for p in members]))
+        event_id = source['event_id']
+        if event_id in combined:
+            event_id += f'-level-{len(ridges) + 1}'
+        combined[event_id] = sorted(e['event_id'] for e in sources)
+        quality = {k: v for k, v in source['quality'].items() if k not in _TRACK_DIAGNOSTICS}
+        quality.update(level=level, **_sample_quality(points))
+        ridges.append(dict(source, event_id=event_id, quality=quality,
+            start_s=max(min(e['start_s'] for e in sources), float(points[0, 0] - 0.25)),
+            end_s=min(max(e['end_s'] for e in sources), float(points[-1, 0] + 0.25)),
+            band_hz=[float(points[:, 1].min()), float(points[:, 1].max())],
+            ridge=[dict(time_s=float(a), frequency_hz=float(b), weight=float(c)) for a, b, c in points]))
+    if not ridges:
+        return None
+    lowest = min(e['quality']['level'] for e in ridges)
+    for event in ridges:
+        event['quality'].update(episode_frequency_scale=float(np.exp(event['quality'].pop('level') - lowest)),
+                                harmonic_count=float(len(ridges)))
+    used = {name for names in combined.values() for name in names}
+    return ridges, dict(combined_ridges=combined,
+        unused_ridges=sorted(e['event_id'] for e in events if e['event_id'] not in used),
+        kept_samples=sum(len(p['points']) for p in model['pieces']),
+        group_samples=sum(len(e['ridge']) for e in events),
+        scope='Shared acoustic shape only; source identity and physical motion unverified')
+
+
+class _HalfSecondSpectra:
+    """Power spectra in dB of one second around 0.25 + 0.5 n seconds, on demand."""
+
+    def __init__(self, recording):
+        self.samples = np.memmap(recording.samples_path, dtype='<f4', mode='r')
+        self.rate = recording.metadata['sample_rate_hz']
+        self.window = np.hanning(self.rate + 1)[:-1].astype(np.float32)
+        self.ceiling_hz = 0.95 * min(self.rate / 2, getattr(recording, 'source_nyquist_hz', None) or np.inf)
+        self.columns = {}
+
+    def column(self, index):
+        """Spectrum of frame ``index`` with 1 Hz bins, or None outside the recording."""
+        if index not in self.columns:
+            first = round((0.25 + 0.5 * index) * self.rate) - self.rate // 2
+            inside = first >= 0 and first + self.rate <= len(self.samples)
+            self.columns[index] = 10 * np.log10(np.maximum(np.abs(rfft(
+                self.samples[first:first + self.rate] * self.window)) ** 2, 1e-30)) if inside else None
+        return self.columns[index]
+
+    def peak(self, index, frequency_hz):
+        """Strongest local peak near a frequency as ``(frequency, dB above its surroundings)``."""
+        column = self.column(index)
+        if column is None or not 20 <= frequency_hz * (1 + _FOLLOW_SEARCH) < self.ceiling_hz:
+            return None
+        radius = max(1.0, _FOLLOW_SEARCH * frequency_hz)
+        first, last = int(np.ceil(frequency_hz - radius)), int(frequency_hz + radius)
+        k = first + int(np.argmax(column[first:last + 1]))
+        if column[k] < column[k - 1] or column[k] < column[k + 1]:
+            return None
+        spread = int(max(12, 0.05 * frequency_hz))
+        around = np.concatenate([column[max(0, k - spread):k - 2], column[k + 3:k + spread + 1]])
+        before, here, after = column[k - 1:k + 2]
+        bend = before - 2 * here + after
+        offset = float(np.clip(0.5 * (before - after) / bend, -0.5, 0.5)) if bend < 0 else 0.0
+        return k + offset, float(here - np.median(around))
+
+
+def _measure_shift(spectra, frame, levels, shift):
+    """Common frequency shift of the harmonics in one frame, and their peaks."""
+    found = {}
+    for name, level in levels.items():
+        peak = spectra.peak(frame, float(np.exp(level + shift)))
+        if peak is not None and peak[1] >= _FOLLOW_SNR_DB:
+            found[name] = peak
+    if not found:
+        return None, {}
+    shifts = {name: float(np.log(peak[0])) - levels[name] for name, peak in found.items()}
+    centre, _ = _common_level(np.array(list(shifts.values())), _FOLLOW_AGREEMENT)
+    return centre, {name: peak for name, peak in found.items()
+                    if abs(shifts[name] - centre) <= max(_FOLLOW_AGREEMENT, 0.5 / peak[0])}
+
+
+def _follow(spectra, levels, times, curve, direction):
+    """Continue a shared curve past one end while its harmonics still agree.
+
+    ``levels`` maps a ridge to its log-frequency level. Returns
+    ``{frame: {ridge: (frequency, dB)}}`` for the added frames.
+    """
+    ends = np.argsort(-direction * times)[:10]
+    recent = [(float(times[k]), float(curve[k])) for k in ends]
+    # Only harmonics visible at the end of the measured curve can be followed.
+    visible = [name for time, shift in recent
+               for name in _measure_shift(spectra, round((time - 0.25) / 0.5), levels, shift)[1]]
+    levels = {name: level for name, level in levels.items()
+              if visible.count(name) >= _FOLLOW_VISIBLE * len(recent)}
+    if len(levels) < 2:
+        return {}
+    needed = max(2, int(np.ceil(_FOLLOW_SHARE * len(levels))))
+    last = frame = round((recent[0][0] - 0.25) / 0.5)
+    added = {}
+    while (abs(frame - last) * 0.5 < _FOLLOW_GAP_S and len(added) * 0.5 < _FOLLOW_MAX_S):
+        frame += direction
+        if spectra.column(frame) is None:
+            break
+        t, shifts = np.array(recent[:10]).T
+        rate = float(np.clip(np.polyfit(t, shifts, 1)[0], -_FOLLOW_MAX_RATE, _FOLLOW_MAX_RATE)) if len(t) > 3 else 0.0
+        time = 0.25 + 0.5 * frame
+        shift, found = _measure_shift(spectra, frame, levels,
+                                      float(np.median(shifts) + rate * (time - np.median(t))))
+        if len(found) >= needed:
+            recent.insert(0, (time, shift))
+            added[frame] = found
+            last = frame
+    return added
+
+
+def extend_group(ridges, recording):
+    """Follow a combined group's harmonics past the ends of its measured curve.
+
+    Weak tones are often too faint for a ridge of their own but still visible at
+    the frequencies the other harmonics predict. A frame is added only when at
+    least two harmonics, and three in ten of those visible at the end of the
+    curve, have a measured peak at the same frequency shift. Returns the ridges
+    and the number of added frames.
+    """
+    if len(ridges) < 2 or any('episode_frequency_scale' not in e['quality'] for e in ridges):
+        return ridges, 0
+    levels = {k: float(np.log(e['quality']['episode_frequency_scale'])) for k, e in enumerate(ridges)}
+    samples = defaultdict(list)
+    for k, event in enumerate(ridges):
+        for time, frequency, _ in ridge(event):
+            samples[round((time - 0.25) / 0.5)].append(np.log(frequency) - levels[k])
+    frames = np.array(sorted(samples))
+    curve = median_filter(np.array([np.median(samples[k]) for k in frames]), size=3, mode='nearest')
+    spectra = _HalfSecondSpectra(recording)
+    added = {}
+    for direction in (-1, 1):
+        added.update(_follow(spectra, levels, 0.25 + 0.5 * frames, curve, direction))
+    if not added:
+        return ridges, 0
+    extended = []
+    for k, event in enumerate(ridges):
+        points = [dict(time_s=0.25 + 0.5 * frame, frequency_hz=float(found[k][0]), weight=float(found[k][1]))
+                  for frame, found in added.items() if k in found]
+        path = sorted(event['ridge'] + points, key=lambda p: p['time_s'])
+        frequencies = [p['frequency_hz'] for p in path]
+        quality = dict(event['quality'], **_sample_quality([[p['time_s'], p['frequency_hz'], p['weight']] for p in path]))
+        extended.append(dict(event, ridge=path, quality=quality,
+            start_s=min(event['start_s'], path[0]['time_s'] - 0.25), end_s=max(event['end_s'], path[-1]['time_s'] + 0.25),
+            band_hz=[min(event['band_hz'][0], *frequencies), max(event['band_hz'][1], *frequencies)]))
+    return extended, len(added)

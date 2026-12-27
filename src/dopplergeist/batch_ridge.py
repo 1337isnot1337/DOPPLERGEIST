@@ -327,6 +327,17 @@ def _first_event_fits_uncached(measurement, event, factors, emissions, *, legacy
 
 
 def _fit_diagnostics(score, alpha, beta, rmse, outlier, span, reference, cap, sample_count, independent):
+    native = matching._native_fit_diagnostics
+    if (native is not None and native is matching._CANONICAL_NATIVE_DIAGNOSTICS
+            and getattr(matching._native_ridge_module, "fit_diagnostics", None) is native
+            and type(sample_count) is int and type(independent) is int
+            and 0 < independent <= sample_count <= np.iinfo(np.intp).max
+            and all(type(array) is np.ndarray and array.dtype == np.float64 and array.ndim == 1
+                    and array.shape == score.shape for array in (score, alpha, beta, rmse, outlier, span, reference, cap))
+            and np.geterr() == matching._NATIVE_RIDGE_ERROR_POLICY):
+        result = native(score, alpha, beta, rmse, outlier, span, reference, cap, sample_count, independent)
+        if result is not None:
+            return result
     return [{"score": float(score[i]), "f0_hz": float(alpha[i]),
              "source_drift_hz": float(beta[i]), "source_drift_hz_s": float(beta[i]/span[i]),
              "source_reference_emission_time_s": float(reference[i]), "source_span_s": float(span[i]),

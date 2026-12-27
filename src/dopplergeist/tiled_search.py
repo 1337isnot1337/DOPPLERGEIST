@@ -4,6 +4,7 @@ Every tile sees all overlapping original flight segments and the same event
 clocks, propagation model and scoring units. Overloaded single cells may also
 partition association anchors without narrowing the physical fit intervals.
 """
+from bisect import insort
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -22,10 +23,14 @@ from pyproj import Transformer
 
 from .data_access import CONUS, DataUnavailable, cached_sha256, content_hash, sha256, write_json
 from .finite_search import RetentionLedger, bounded_assessment, classified_assessment, identify_mode, mode_seed
+from .geography import audible_bounds
 from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
 from .native_cpa import CPA_BACKEND
+from .native_screen import SCREEN_BACKEND
+from .native_trials import TRIALS_BACKEND
+from .places import spread_rows
 from .search import (_CPA_DTYPE, _PreparedCPATrack, _ordered_cpa_rows,
                      filter_association_event, pair_candidates, score_candidate)
 
@@ -97,38 +102,89 @@ def _key(row):
             tuple(seed["position"]), seed["recording_start_time_s"])
 
 
+def _aircraft(row):
+    return " ".join(sorted(set((row.get("mode_seed") or row)["flight_ids"])))
+
+
+def _keep_best(rows, top_k):
+    """The ``top_k`` best of ``rows``, which are ordered best first.
+
+    Up to half of the places go to the best row of each aircraft. One aircraft
+    can fit at hundreds of grid points. It then took every place, and the right
+    aircraft was dropped before its place could be refined.
+    """
+    leaders = {}
+    for index, row in enumerate(rows):
+        leaders.setdefault(_aircraft(row), index)
+    places = set(list(leaders.values())[:top_k // 2])
+    for index in range(len(rows)):
+        if len(places) >= top_k:
+            break
+        places.add(index)
+    return [rows[index] for index in sorted(places)]
+
+
+def _score_floors(kept, top_k):
+    """The score a new row must reach to enter a full list, for each aircraft.
+
+    The entry "" is for aircraft without an entry of their own. The result is
+    None while the list has room.
+    """
+    if len(kept) < top_k:
+        return None
+    leaders, shared = {}, math.inf
+    for row in kept:
+        aircraft = _aircraft(row)
+        if aircraft not in leaders and len(leaders) < top_k // 2:
+            leaders[aircraft] = row["score"]
+        else:
+            shared = min(shared, row["score"])
+    floors = {aircraft: min(score, shared) for aircraft, score in leaders.items()}
+    # A free leader's place takes any row of an aircraft that has none yet.
+    floors[""] = min([shared, *leaders.values()]) if len(leaders) == top_k // 2 else 0.0
+    return floors
+
+
+def _floor_applies(row):
+    return (row.get("core_assessment_complete") is True
+            and row.get("score_kind") == "matched_group_support_minus_normalized_residual"
+            and math.isfinite(row["score"]))
+
+
 class _RetainedScoreFloor:
-    """A lower bound on the kth score from distinct, assessed modes only."""
+    """The lowest score worth finishing, from distinct, assessed modes only."""
 
     def __init__(self, top_k, initial=None):
         self.top_k, self.initial = top_k, initial
-        self.scores = {}
-        self.value = initial
+        self.kept, self.floors = [], None
+
+    def value(self, row):
+        aircraft = _aircraft(row)
+        return max([0.0, *(floors.get(aircraft, floors[""]) for floors in (self.initial, self.floors)
+                           if floors is not None)])
 
     def observe(self, row):
-        if (row.get("core_assessment_complete") is not True
-                or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-                or not math.isfinite(row["score"])):
+        if not _floor_applies(row):
             return
-        identity, score = identify_mode(row), row["score"]
-        if (identity not in self.scores and len(self.scores) == self.top_k
-                and score <= min(self.scores.values())):
+        score = row["score"]
+        if self.floors is not None and score <= self.floors.get(_aircraft(row), self.floors[""]):
             return
-        self.scores[identity] = max(score, self.scores.get(identity, -math.inf))
-        if len(self.scores) > self.top_k:
-            del self.scores[min(self.scores, key=self.scores.get)]
-        if len(self.scores) == self.top_k:
-            local = min(self.scores.values())
-            self.value = local if self.initial is None else max(local, self.initial)
+        identity = identify_mode(row)
+        for index, other in enumerate(self.kept):
+            if other["mode_id"] == identity:
+                if other["score"] >= score:
+                    return
+                del self.kept[index]
+                break
+        insort(self.kept, {"mode_id": identity, "score": score, "mode_seed": row["mode_seed"]},
+               key=lambda other: -other["score"])
+        self.kept = _keep_best(self.kept, self.top_k)
+        self.floors = _score_floors(self.kept, self.top_k)
 
 
 def _retained_score_floor(rows, top_k):
     # merge_candidates already returned distinct, ordered modes, at most top_k.
-    if len(rows) != top_k or any(row.get("core_assessment_complete") is not True
-            or row.get("score_kind") != "matched_group_support_minus_normalized_residual"
-            or not math.isfinite(row["score"]) for row in rows):
-        return None
-    return min(row["score"] for row in rows)
+    return _score_floors(rows, top_k) if all(map(_floor_applies, rows)) else None
 
 
 def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
@@ -140,7 +196,7 @@ def merge_candidates(rows, top_k, *, ledger=None, stage=None, bounds=()):
         key = identify_mode(row)
         if key not in unique or row["score"] > unique[key]["score"]:
             unique[key] = row
-    kept = sorted(unique.values(), key=lambda row: (-row["score"], _key(row)))[:top_k]
+    kept = _keep_best(sorted(unique.values(), key=lambda row: (-row["score"], _key(row))), top_k)
     if ledger is not None:
         if stage is None:
             raise ValueError("Retention accounting requires a stage identity")
@@ -745,12 +801,13 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
     # Sparse tiles showed no benefit from caching batched propagation. Keep
     # the exact-input cache for dense association sets, where repetition can
     # outweigh key and copy costs, and preserve the ordinary path elsewhere.
-    if not screened or len(candidates) < 1000:
+    # With one event group no two associations share a propagation at all.
+    if not screened or len(candidates) < 1000 or len(events) == 1:
         from .matching import _ridge_fit_cache
         _ridge_fit_cache.get().acoustic_limit = 0
     # Every accepted association has a nonnegative score, even before K modes
     # exist. A strict zero floor can reject only residual-incompatible trials.
-    cutoff = _RetainedScoreFloor(budget.top_k, 0.0 if score_floor is None else max(0.0, score_floor)) if screened else None
+    cutoff = _RetainedScoreFloor(budget.top_k, score_floor) if screened else None
     if screened:
         # Find competitive multi-group modes before spending fits on singletons.
         # All remaining modes still receive a score or a persisted score bound.
@@ -785,8 +842,8 @@ def _score(points, tracks, events, measurements, budget, parameters, filters, st
             else:
                 settings.update(time_origin=(lo + hi) / 2, time_sweep_s=(hi - lo) / 2)
         point = lookup[candidate["point_id"]]
-        if cutoff is not None and cutoff.value is not None:
-            settings["score_floor"] = cutoff.value
+        if cutoff is not None:
+            settings["score_floor"] = cutoff.value({"flight_ids": [p["flight_id"] for p in candidate["passes"]]})
         try:
             row = score_candidate(scoring_candidate, point, track_lookup, events, measurements, **settings)
         except AcousticSupportError as error:
@@ -1017,6 +1074,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         runtime_identity["acoustic_backend"] = ACOUSTIC_BACKEND
     if CPA_BACKEND != "python-cpa-v1":
         runtime_identity["cpa_backend"] = CPA_BACKEND
+    if SCREEN_BACKEND != "python-screen-v1":
+        runtime_identity["screen_backend"] = SCREEN_BACKEND
+    if TRIALS_BACKEND != "python-trials-v1":
+        runtime_identity["trials_backend"] = TRIALS_BACKEND
     identity = {"indexes": [{"input_hash": i.report["input_hash"], "file_sha256": cached_sha256(i.path)} for i in indexes],
                 "terrain": terrain_signature, "additional_input_hashes": input_hashes or {},
                 "events": events, "acoustic_hashes": acoustic, "bounds": list(bounds), "time_range_s": list(time_range_s),
@@ -1308,14 +1369,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     fine_stages = 0
     fine_resumed = 0
     if ranked and budget.refine_spacing_m < budget.spacing_m:
-        chosen, seen = [], set()
-        for row in ranked:
-            approach = (tuple(row["flight_ids"]), tuple(round(t) for t in row["pass_emission_times_s"]))
-            if approach not in seen:
-                chosen.append(row)
-                seen.add(approach)
-            if len(chosen) >= budget.refine_finalists:
-                break
+        # The fine grid reaches one coarse step in every direction from its row.
+        chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
         try:
             fine = budget.refine_spacing_m
             width = math.ceil(budget.spacing_m / fine)
@@ -1336,61 +1391,64 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                 from .data_access import _index_pool
                 from .parallel_tiles import discard_pending_fine_ledgers, score_fine_tile
 
+                # Every finalist's square is known now, so all pieces share one
+                # ordered queue; workers need not wait for a finalist to finish.
+                pending = deque()
+                for seed_index, row in enumerate(chosen):
+                    cx, cy = round(row["x"] / fine), round(row["y"] / fine)
+                    pending.extend((seed_index, tuple(completed_rectangles),
+                                    (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
+                                     min(cy + width + 1, y0 + budget.tile_cells)))
+                                   for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
+                                   for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
+                    completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+                inflight = deque()
                 with _index_pool(workers, initialize_tile_worker, initargs) as fine_pool:
-                    for seed_index, row in enumerate(chosen):
-                        cx, cy = round(row["x"] / fine), round(row["y"] / fine)
-                        pending = deque((x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
-                                         min(cy + width + 1, y0 + budget.tile_cells))
-                                        for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
-                                        for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
-                        inflight = deque()
-                        try:
-                            while pending or inflight:
-                                while pending and len(inflight) < workers:
-                                    cells = pending.popleft()
-                                    stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
-                                    # The currently retained floor is conservative for every
-                                    # submitted piece, even if later merges raise it.
-                                    floor = _retained_score_floor(ranked, budget.top_k)
-                                    cached = fine_checkpoint(stage, cells, completed_rectangles, floor)
-                                    if cached is None:
-                                        future = fine_pool.submit(score_fine_tile, stage, cells, fine,
-                                                                  tuple(completed_rectangles), floor)
-                                    else:
-                                        future = Future()
-                                        future.set_result((cached, None))
-                                    inflight.append((cells, stage, future, floor))
-                                cells, stage, future, floor = inflight.popleft()
-                                try:
-                                    payload, worker_path = future.result()
-                                except (DataUnavailable, ValueError, OSError) as error:
-                                    if isinstance(error, TileFailure):
-                                        restore_terrain(error.provenance)
-                                    parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
-                                    if not parts:
-                                        raise
-                                    pending.extendleft(reversed(parts))
-                                    continue
-                                restore_terrain(payload)
-                                refinement_points_skipped += payload["skipped"]
-                                if worker_path is None and "retention_checksum" not in payload:
-                                    advance_fine_progress(cells)
-                                    continue
-                                if worker_path is not None:
-                                    import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
-                                    discard_retention_stage(worker_path)
-                                    fine_checkpoint(stage, cells, completed_rectangles, floor, payload)
+                    try:
+                        while pending or inflight:
+                            while pending and len(inflight) < 2 * workers:
+                                seed_index, exclusions, cells = pending.popleft()
+                                stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
+                                # The currently retained floor is conservative for every
+                                # submitted piece, even if later merges raise it.
+                                floor = _retained_score_floor(ranked, budget.top_k)
+                                cached = fine_checkpoint(stage, cells, exclusions, floor)
+                                if cached is None:
+                                    future = fine_pool.submit(score_fine_tile, stage, cells, fine, exclusions, floor)
                                 else:
-                                    fine_resumed += 1
-                                _record_support(output, stage, payload["counts"], support)
-                                fine_stages += 1
-                                refinement_points_searched += payload["grid_points"]
-                                ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
-                                                          ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
+                                    future = Future()
+                                    future.set_result((cached, None))
+                                inflight.append((cells, stage, future, floor, seed_index, exclusions))
+                            cells, stage, future, floor, seed_index, exclusions = inflight.popleft()
+                            try:
+                                payload, worker_path = future.result()
+                            except (DataUnavailable, ValueError, OSError) as error:
+                                if isinstance(error, TileFailure):
+                                    restore_terrain(error.provenance)
+                                parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
+                                if not parts:
+                                    raise
+                                pending.extendleft((seed_index, exclusions, part) for part in reversed(parts))
+                                continue
+                            restore_terrain(payload)
+                            refinement_points_skipped += payload["skipped"]
+                            if worker_path is None and "retention_checksum" not in payload:
                                 advance_fine_progress(cells)
-                        finally:
-                            discard_pending_fine_ledgers(inflight)
-                        completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+                                continue
+                            if worker_path is not None:
+                                import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
+                                discard_retention_stage(worker_path)
+                                fine_checkpoint(stage, cells, exclusions, floor, payload)
+                            else:
+                                fine_resumed += 1
+                            _record_support(output, stage, payload["counts"], support)
+                            fine_stages += 1
+                            refinement_points_searched += payload["grid_points"]
+                            ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
+                                                      ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
+                            advance_fine_progress(cells)
+                    finally:
+                        discard_pending_fine_ledgers(inflight)
             else:
                 for seed_index, row in enumerate(chosen):
                     # Subdivide the refinement square as well, retaining hard grid limits.
@@ -1456,10 +1514,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     # Aircraft outside the receiver rectangle can still be audible inside it.
     # Use a conservative geographic envelope for scope accounting as well as
     # expanded per-tile queries; country-cropped inputs have visible border gaps.
-    angular = (1.6 * radius + 15000) / 110000
-    lon_margin = angular / max(0.1, math.cos(math.radians(max(abs(bounds[1]), abs(bounds[3])))))
-    flight_bounds = [max(-180, bounds[0] - lon_margin), max(-90, bounds[1] - angular),
-                     min(180, bounds[2] + lon_margin), min(90, bounds[3] + angular)]
+    flight_bounds = audible_bounds(bounds, radius)
     # Sources partitioning time can jointly cover the request; union interval
     # coverage is checked only for all-type sources covering the whole spatial box.
     intervals = sorted(i.report["coverage"]["time_range_s"] for i in indexes if i.coverage_for(flight_bounds, i.report["coverage"]["time_range_s"])["scope_complete"])
@@ -1467,7 +1522,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     for lo, hi in intervals:
         if lo <= covered_until:
             covered_until = max(covered_until, hi)
-    data_complete = bool(covered_until >= time_range_s[1])
+    data_complete = bool(intervals and any(lo <= time_range_s[0] <= hi for lo, hi in intervals)
+                         and covered_until >= time_range_s[1])
     model_complete = not (support["unsupported_cpa_track_evaluations"] or support["unclassified_score_candidates"])
     model_assessed = not (support["unsupported_cpa_track_evaluations"] or support["unbounded_score_candidates"]
                          or support["unreported_trial_envelopes"])
@@ -1481,9 +1537,6 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
     finite = ledger.evidence(ranked, complete=complete, spacing_m=budget.spacing_m,
                              refine_spacing_m=min(budget.spacing_m, budget.refine_spacing_m), max_event_groups=len(events),
                              expected_stages={"coarse": done, "global": done, "fine": fine_stages, "fine-global": fine_stages})
-    finite["limitations"].append("Only aircraft classified as piston or turbine were searched; jets and unknown types were excluded.")
-    if unclassified_only:
-        finite["limitations"].append("No confirmed non-jet tracks were selected; aircraft-type metadata may be missing.")
     if tile_budget_exhausted:
         finite["limitations"].append(
             "The per-invocation coarse tile-evaluation budget was exhausted; unvisited tiles remain.")

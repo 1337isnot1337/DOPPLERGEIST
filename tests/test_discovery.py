@@ -1,9 +1,12 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 import soundfile as sf
 
 from dopplergeist.contracts import validate_event
-from dopplergeist.discovery import DiscoverySettings, _stitch_fragments, discover_events
+from dopplergeist.discovery import DiscoverySettings, _event_quality_evidence, _stitch_fragments, discover_events
 from dopplergeist.intake import intake_recording
 from dopplergeist.matching import prepare_events
 
@@ -98,15 +101,19 @@ def test_switching_stationary_tones_do_not_make_a_flyover(tmp_path):
     assert discover_events(intake_recording(path, tmp_path / "intake")) == []
 
 
-def test_interrupted_tone_is_one_event_without_invented_gap_observations(tmp_path):
-    recording = _audio(tmp_path, [(65, 120, [1, 2])], duration=140, mute=(58, 69))
-    events = discover_events(recording)
-    assert len(_groups(events)) == 1
-    event = events[0]
-    assert event["quality"]["fragment_count"] >= 2
-    assert event["quality"]["max_observed_gap_s"] >= 7
-    assert not any(60 < point["time_s"] < 67 for point in event["ridge"])
-    assert event["quality"]["frequency_sigma_hz"] == event["quality"]["frequency_uncertainty_hz"]
+def test_interrupted_measured_tone_is_one_ridge_without_invented_gap_observations():
+    # The reference recording gave no samples of this tone between 3091 and 3103.5 s.
+    data = Path(__file__).parent / "data/real-search-workloads.json"
+    event = next(e for e in json.loads(data.read_text())["events"] if e["event_id"] == "event-0013")
+    measured = np.array([[p["time_s"], p["frequency_hz"], p["weight"]] for p in event["ridge"]])
+    before, after = np.split(measured, np.flatnonzero(np.diff(measured[:, 0]) > 10) + 1)
+    links = []
+    ridge, = _stitch_fragments([after, before], DiscoverySettings(), links)
+    np.testing.assert_array_equal(ridge, measured)
+    assert not np.any((ridge[:, 0] > 3091) & (ridge[:, 0] < 3103.5))
+    assert [(link["gap_s"], link["accepted"]) for link in links] == [(12.5, True)]
+    quality = _event_quality_evidence(dict(event, quality={}), DiscoverySettings())
+    assert quality["fragment_count"] == 2 and quality["max_gap_s"] == 12.5
 
 
 def test_ambiguous_fragment_continuations_remain_separate():

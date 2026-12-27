@@ -83,9 +83,18 @@ class ContainerPublishCurrentMainTests(unittest.TestCase):
     image = "ghcr.io/1337isnot1337/dopplergeist"
     sha_tag = image + ":sha-" + REVISION
     main_tag = image + ":main"
-    digest = image + "@sha256:" + "a" * 64
+    digest = "sha256:" + "a" * 64
 
-    def run_publication(self, remote, tags=None):
+    def pushes(self, calls):
+        """Tags uploaded from the tested image directory with its digests preserved."""
+        copies = [call for call in calls if call[:2] == ["skopeo", "copy"]]
+        for call in copies:
+            self.assertEqual(call[2:4], ["--preserve-digests", "dir:/runner/dopplergeist-image"])
+            self.assertEqual(len(call), 5)
+            self.assertTrue(call[4].startswith("docker://"))
+        return [call[4].removeprefix("docker://") for call in copies]
+
+    def run_publication(self, remote, tags=None, registry_digest=digest):
         calls = []
 
         def run(arguments, **kwargs):
@@ -98,15 +107,18 @@ class ContainerPublishCurrentMainTests(unittest.TestCase):
                 if isinstance(remote, Exception):
                     raise remote
                 return subprocess.CompletedProcess(arguments, 0, stdout=remote)
-            if arguments[:3] == ["docker", "image", "inspect"]:
-                return subprocess.CompletedProcess(arguments, 0, stdout=json.dumps([self.digest]))
-            self.assertIn(arguments[:2], (["docker", "tag"], ["docker", "push"]))
+            self.assertTrue(kwargs["check"])
+            if arguments[:2] == ["skopeo", "inspect"]:
+                self.assertEqual(arguments[-1], calls[-2][-1])
+                return subprocess.CompletedProcess(arguments, 0, stdout=registry_digest + "\n")
+            self.assertEqual(arguments[:2], ["skopeo", "copy"])
             return subprocess.CompletedProcess(arguments, 0)
 
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "summary.md"
             environment = {"IMAGE_TAGS": json.dumps(tags or [self.sha_tag, self.main_tag]),
-                           "IMAGE_REVISION": REVISION, "GITHUB_STEP_SUMMARY": str(summary)}
+                           "IMAGE_REVISION": REVISION, "GITHUB_STEP_SUMMARY": str(summary),
+                           "IMAGE_DIGEST": self.digest, "RUNNER_TEMP": "/runner"}
             with mock.patch.dict(os.environ, environment), mock.patch.object(subprocess, "run", run):
                 failure = None
                 try:
@@ -118,18 +130,25 @@ class ContainerPublishCurrentMainTests(unittest.TestCase):
     def test_current_main_pushes_both_tags_with_last_moment_ref_check(self):
         calls, failure, summary = self.run_publication(REVISION + "\trefs/heads/main\n")
         self.assertIsNone(failure)
-        pushes = [call[-1] for call in calls if call[:2] == ["docker", "push"]]
-        self.assertEqual(pushes, [self.sha_tag, self.main_tag])
-        main_push = calls.index(["docker", "push", self.main_tag])
+        self.assertEqual(self.pushes(calls), [self.sha_tag, self.main_tag])
+        main_push = next(index for index, call in enumerate(calls)
+                         if call[:2] == ["skopeo", "copy"] and call[-1] == "docker://" + self.main_tag)
         self.assertEqual(calls[main_push - 1][0], "git")
-        self.assertIn(self.digest, summary)
+        self.assertIn(self.image + "@" + self.digest, summary)
+
+    def test_registry_digest_must_equal_the_tested_image(self):
+        calls, failure, summary = self.run_publication(
+            REVISION + "\trefs/heads/main\n", registry_digest="sha256:" + "b" * 64)
+        self.assertIsInstance(failure, RuntimeError)
+        self.assertIn("the tested image is " + self.digest, str(failure))
+        self.assertEqual(self.pushes(calls), [self.sha_tag])
+        self.assertNotIn("Published `", summary)
 
     def test_stale_main_keeps_sha_and_records_skipped_mutable_tag(self):
         current = "6eca37d6208d5006551ae7be7b62053e7ace2dd6"
         calls, failure, summary = self.run_publication(current + "\trefs/heads/main\n")
         self.assertIsNone(failure)
-        self.assertEqual([call[-1] for call in calls if call[:2] == ["docker", "push"]],
-                         [self.sha_tag])
+        self.assertEqual(self.pushes(calls), [self.sha_tag])
         self.assertIn("Skipped `" + self.main_tag + "`", summary)
         self.assertIn(current, summary)
         self.assertIn(REVISION, summary)
@@ -141,8 +160,7 @@ class ContainerPublishCurrentMainTests(unittest.TestCase):
             with self.subTest(remote=remote):
                 calls, failure, summary = self.run_publication(remote)
                 self.assertIsInstance(failure, RuntimeError)
-                self.assertEqual([call[-1] for call in calls if call[:2] == ["docker", "push"]],
-                                 [self.sha_tag])
+                self.assertEqual(self.pushes(calls), [self.sha_tag])
                 self.assertIn("current public main could not be verified", summary)
 
     def test_release_publication_does_not_depend_on_main(self):
@@ -150,7 +168,7 @@ class ContainerPublishCurrentMainTests(unittest.TestCase):
         calls, failure, summary = self.run_publication("", tags=tags)
         self.assertIsNone(failure)
         self.assertFalse(any(call[0] == "git" for call in calls))
-        self.assertEqual([call[-1] for call in calls if call[:2] == ["docker", "push"]], tags)
+        self.assertEqual(self.pushes(calls), tags)
 
 
 if __name__ == "__main__":

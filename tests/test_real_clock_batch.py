@@ -12,6 +12,7 @@ from dopplergeist.data_access import FlightIndex
 from dopplergeist.geometry import AcousticSupportError, ecef
 from dopplergeist.matching import _cache_ridge_fits, association_candidates, prepare_events
 from dopplergeist.search import score_candidate
+from test_real_batch_ridge import clock_options
 import dopplergeist.matching as matching
 
 
@@ -29,12 +30,12 @@ def test_real_batched_clock_scores_and_bounded_fallback(monkeypatch):
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the saved real-audio/flight CPA diagnostic")
     fixture = json.loads(Path(fixture_path).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
-    assert len(candidates) == 10549
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     tracks = {t.id: t for t in FlightIndex(fixture["real_index"]).query(
         fixture["query_bounds"], fixture["query_time_s"])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
-    selected = [candidates[i] for i in (895, 1874, 2188, 3101, 5120, 10545)]
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
+    selected = candidates[::len(candidates) // 20]
 
     @_cache_ridge_fits
     def evaluate():
@@ -43,6 +44,8 @@ def test_real_batched_clock_scores_and_bounded_fallback(monkeypatch):
 
     batch = matching.batch_acoustic_trials
     actual = evaluate()
+    trials = [row["scoring_assessment"] for row in json.loads(actual)]
+    assert sum(row["evaluated_trials"] for row in trials) > 0 and sum(row["rejected_trials"] for row in trials) > 0
     with monkeypatch.context() as patch:
         patch.setattr(matching, "batch_acoustic_trials", lambda tracks, measurements, *args, **kwargs:
                       [None] * len(measurements))
@@ -77,11 +80,12 @@ def test_real_harmonic_group_uses_same_clock_and_fits(monkeypatch):
     fixture = json.loads(Path(fixture_path).read_text())
     events, measurements = prepare_events(json.loads(Path(discovery_path).read_text())["events"])
     harmonic_index = next(i for i, event in enumerate(events) if len(event["event_ids"]) >= 3)
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     candidate = next(c for c in candidates if harmonic_index in c["event_indices"])
     tracks = {t.id: t for t in FlightIndex(fixture["real_index"]).query(
         fixture["query_bounds"], fixture["query_time_s"])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     batched = score_candidate(candidate, point, tracks, events, measurements, mode="robust_ridge")
     with monkeypatch.context() as patch:
         patch.setattr(matching, "batch_acoustic_trials", lambda tracks, measurements, *args, **kwargs:

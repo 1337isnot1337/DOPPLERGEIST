@@ -13,6 +13,7 @@ from dopplergeist.finite_search import bounded_assessment
 from dopplergeist.matching import association_candidates, prepare_events
 from dopplergeist import matching
 from dopplergeist.search import score_candidate
+from test_real_batch_ridge import clock_options
 
 
 def test_real_score_ceiling_rejects_malformed_support_claims():
@@ -21,9 +22,10 @@ def test_real_score_ceiling_rejects_malformed_support_claims():
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     singleton = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 1)
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     row = score_candidate(singleton, point, {}, events, measurements, mode="robust_ridge", score_floor=2.0)
     assert bounded_assessment(row)
 
@@ -46,11 +48,12 @@ def test_real_singleton_retains_source_drift_parameter_errors():
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
     singleton = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 1)
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(
         [singleton["passes"][0]["flight_id"]])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     index = singleton["event_indices"][0]
     for fraction in (-0.1, 0.2, float("nan")):
         configured = list(events)
@@ -68,11 +71,12 @@ def test_real_partial_residual_ceiling_skips_fits_without_claiming_support(monke
         pytest.skip("set DOPPLERGEIST_REAL_CPA_FIXTURE to the real reference diagnostic")
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
-    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000)
-    pair = next(candidate for candidate in candidates if len(candidate["event_indices"]) == 2)
+    candidates, _ = association_candidates(pd.DataFrame(fixture["cpa_rows"]), events, max_candidates=20000,
+                                           **clock_options(fixture))
+    pairs = [candidate for candidate in candidates if len(candidate["event_indices"]) == 2]
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).lookup(
-        [entry["flight_id"] for entry in pair["passes"]])}
-    point = SimpleNamespace(**fixture["point"], x=0.0, y=0.0)
+        sorted({entry["flight_id"] for pair in pairs for entry in pair["passes"]}))}
+    point = SimpleNamespace(**{"x": 0.0, "y": 0.0, **fixture["point"]})
     original = matching._fit_ridge_uncached
     calls = []
 
@@ -85,21 +89,27 @@ def test_real_partial_residual_ceiling_skips_fits_without_claiming_support(monke
     from dopplergeist import batch_ridge
     monkeypatch.setattr(batch_ridge, "first_event_fits", lambda *args, **kwargs: None)
     monkeypatch.setattr(matching, "_fit_ridge_uncached", counted)
-    baseline = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge", time_sweep_s=0)
-    full_fits = len(calls)
-    calls.clear()
-    screened = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge",
-                               time_sweep_s=0, score_floor=2.0)
-    assessment = screened["scoring_assessment"]
-    assert len(calls) < full_fits
-    assert bounded_assessment(screened)
-    assert assessment["complete"] is False
-    assert assessment["retention_pruned_trials"] == assessment["unknown_trials"]
-    upper = assessment["unknown_score_upper_bound"]
-    if upper is None:
-        assert assessment["bounded_unknown_rejections"] == assessment["unknown_trials"]
-        upper = -float("inf")
-    assert baseline["score"] <= upper < 2.0
+    finite = 0
+    for pair in pairs:
+        calls.clear()
+        baseline = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge", time_sweep_s=0)
+        full_fits = len(calls)
+        calls.clear()
+        screened = score_candidate(pair, point, tracks, events, measurements, mode="robust_ridge",
+                                   time_sweep_s=0, score_floor=2.0)
+        assessment = screened["scoring_assessment"]
+        assert len(calls) < full_fits
+        assert bounded_assessment(screened)
+        assert assessment["complete"] is False
+        assert assessment["retention_pruned_trials"] == assessment["unknown_trials"]
+        upper = assessment["unknown_score_upper_bound"]
+        if upper is None:
+            assert assessment["bounded_unknown_rejections"] == assessment["unknown_trials"]
+            upper = -float("inf")
+        assert baseline["score"] <= upper < 2.0
+        finite += baseline["score"] > -float("inf")
+    # A pair without any accepted fit has no score that a ceiling could cut off.
+    assert finite
 
     # A skipped group's invalid model parameter still fails, using the same
     # recorded observations and candidate rather than generated field data.

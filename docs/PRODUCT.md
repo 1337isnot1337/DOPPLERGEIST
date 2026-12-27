@@ -24,14 +24,29 @@ dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
 Open `http://127.0.0.1:8765`. The same persistent directory must be supplied after
 restarting. Each upload gets a new job ID and its own original file, normalized
 request, provenance, intermediate diagnostics, result and worker log. Completed
-jobs are read back without rerunning. Interrupted jobs are explicitly failed;
-they are never silently replayed. Stopping preserves partial artifacts. After
+jobs are read back without rerunning. Stopping the
+service cancels its running and waiting jobs, and their message says that the
+service was stopped. After a crash, the next start marks unfinished jobs as failed.
+No job is silently replayed. Stopping preserves partial artifacts. After
 whole-recording discovery finishes, the job writes an atomic `resume.json`.
 Use **Resume job** to continue a stopped job with that checkpoint. Completed
 audio discovery is reused, as are valid completed search tiles; a partially
 processed stage or tile is repeated. Input, detector and checkpoint integrity
 are checked before reuse; incompatible search checkpoints fail explicitly.
 Stopping before discovery completes cannot resume from that stage.
+
+To try another recording time or area, use **Add the recording time** or
+**Change time or area** on a finished job, or `dopplergeist search JOB_ID`. This
+creates a new job that reuses the saved upload, curves and reviews, so nothing is
+uploaded or measured again. The original job does not change. Options that you
+leave out keep their saved values. If the saved audio analysis cannot be verified,
+for example because an upgrade changed the detector, the new job says so and
+measures the saved upload again. Review marks then stay with the original job.
+
+**Delete job** and `dopplergeist delete JOB_ID` remove a stopped job with its recording,
+results and reviews. This cannot be undone. A job whose curves you reviewed and analyzed
+again supplies the audio of the later job, so delete the later one first.
+
 Completed scored fine-grid pieces are also saved and reused when their scoring and
 retention evidence match. Fine-stage checkpoint reuse currently requires the
 same effective search worker count; use a new output directory if that count
@@ -57,27 +72,40 @@ The server binds to loopback by default. For Docker bridge networking, use
 [Docker setup](DOCKER.md). The local Host/Origin checks remain enabled.
 It runs one analysis process at a time, accepts up
 to four pending jobs, limits uploads to 100 MiB by default, and limits analysis
-to one hour by default. Set `--max-upload-mb` and `--max-runtime` to change these
+to four hours by default. Set `--max-upload-mb` and `--max-runtime` to change these
 operator limits. Cancellation terminates the analysis process group, including
 decoders. No API credentials or paid service are required by the local service.
 `--online` enables public flight and terrain downloads into `~/.cache/dopplergeist`
-when a job has a defensible recording time. Archives and indexes can take tens of gigabytes or more and hours; no automatic
-disk-space limit is currently enforced. The example gives each job four hours; adjust `--max-runtime`
+when a job has a defensible recording time. Each day of flights takes about 5 GB, and its first search can take an hour; no automatic
+disk-space limit is currently enforced. Adjust `--max-runtime`
 for your system. Omit `--online` and supply `--config operator.json` to use
 preconfigured offline data. An unconfigured backend reports missing data.
 
-CLI equivalents:
+For a short search in one region, you can try an overview index. Put
+`{"flight_index_scope": "overview"}` in the JSON file passed to `--config`.
+This reduces work on the first search by decoding fewer traces. It saves no
+download time. A flight can pass between samples, so an overview alone gives
+partial data and an inconclusive result. Set the option to `"daily"` or omit
+it for a full pass over the same archive. An existing daily index takes
+priority in both modes. An explicit `flight_indexes` list still takes
+precedence over archive acquisition.
+
+CLI equivalents. A running `serve` keeps its jobs folder to itself, so `analyze`,
+`search` and `resume` use another one here:
 
 ```bash
-dopplergeist analyze recording.mp3 --jobs jobs --online --max-runtime 14400 \
+dopplergeist analyze recording.mp3 --jobs cli-jobs --online --max-runtime 14400 \
   --start-utc "$RECORDING_START_UTC_MIN" --end-utc "$RECORDING_START_UTC_MAX" \
   --time-source 'Your evidence for this recording time'
-dopplergeist job JOB_ID --jobs jobs
-dopplergeist job JOB_ID --jobs jobs --watch --interval 10
+dopplergeist search JOB_ID --jobs cli-jobs --start-utc "$RECORDING_START_UTC_MIN" \
+  --end-utc "$RECORDING_START_UTC_MAX" --time-source 'Your evidence for this recording time'
+dopplergeist jobs --jobs cli-jobs
+dopplergeist job JOB_ID --jobs cli-jobs
+dopplergeist job JOB_ID --jobs cli-jobs --watch --interval 10
+dopplergeist cancel JOB_ID --jobs cli-jobs
+dopplergeist resume JOB_ID --jobs cli-jobs
+# For a job of the running service:
 dopplergeist cancel JOB_ID
-dopplergeist cancel JOB_ID --jobs jobs
-dopplergeist resume JOB_ID --jobs jobs
-# If the upload service still owns the job store:
 dopplergeist resume JOB_ID --server-url http://127.0.0.1:8765
 dopplergeist job JOB_ID --jobs jobs --watch
 ```
@@ -102,14 +130,14 @@ sea and border areas of neighboring countries; use independently justified
 `--bounds` for a regional search.
 
 `analyze` prints the job ID and a monitor command to standard error as soon as
-the upload is queued. Search progress is based on completed grid work and is
+the upload is queued, then shows its progress there. Search progress is based on completed grid work and is
 persisted after a 2.5 percentage-point increase or at least every 15 seconds
 when another tile completes. A single long-running tile cannot report partial
 work it has not completed. The CLI and upload UI hide the percentage when an
 active job's status has not refreshed for 60 seconds; the job may still be
 processing.
-`job --watch` reports the status-file progress field, the
-count/rate of matching coarse and fine search filenames, the newest matching
+`job --watch` shows the same progress line as `analyze`. With `--counters` it reports
+the status-file progress field, the count/rate of matching coarse and fine search filenames, the newest matching
 file modification age, and the job status-file age on standard error. These are
 unverified filesystem indicators: the watcher does not validate payload hashes
 or retention evidence, and the file-count rate is not a completed-work rate or
@@ -118,8 +146,12 @@ pending leaves or evidence that the search is converging. Remotely staged work
 appears after it is imported. Pressing Ctrl-C stops the watcher without
 cancelling the analysis.
 
-Direct `analyze` and `resume --jobs` print the terminal result as JSON and exit
-with status 1 for a failed job or 130 for cancellation. They exit 0 for
+Direct `analyze`, `search` and `resume --jobs` print a short summary in a terminal
+and the complete result as JSON when the output goes to a pipe or a file. Use
+`--json` to get JSON in a terminal too. `job` and `jobs` use the same output rules.
+Commands that run a local analysis and `job --watch` exit with status 1 for a
+failed job or 130 for cancellation. A plain `job` lookup can read a failed job
+successfully. The analysis commands exit 0 for
 `succeeded`, `needs_input`, or `inconclusive`: a zero exit status means the
 command completed, not that a location was established. Automation must inspect
 the JSON `status`. A server-side resume only requests that the job be queued;
@@ -145,32 +177,64 @@ Monitor it with `job --watch` and the service's `--jobs` directory. Without
 that no service currently owns its lock.
 
 The UTC window bounds the recording start, not the event occurrence or upload.
+Keep it as short as you can defend: with one flyover, a minute already lets [wrong places fit](../benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be).
 Missing time is a required-input result. Scores are ranking statistics, not
 probabilities. Sensitivity radii must not be described as calibrated confidence.
-An inconclusive result may retain candidate hypotheses for inspection.
+An inconclusive result may retain candidate hypotheses for inspection. The first
+ranks often hold neighbouring points of one flyover, so the browser and the
+terminal also list the best place of other aircraft, and places of the same
+aircraft that are more than 1 km apart. US aircraft are named by registration,
+worked out from the transponder address. In the browser an aircraft links to its
+track of that day on adsb.lol, which is contacted only when the link is opened.
+
+The form shows the time window in your local time zone under the UTC fields.
+Changing the time zone on your computer changes this preview only.
+
+The numbers on the map match the list of places. Colours compare each score
+with the highest score. For jobs that report support per matched group, the
+page also gives an average score per flyover. It counts curves from the same
+harmonic group once. A displayed average below 0.50 for the first place turns
+every point red. This warning affects only the display. It changes neither
+the ranking nor the decision.
 
 ## Curve evidence and local review
 
 Automatic jobs write one media record per discovered ridge in `discovery/`:
 
-- `{event_id}.png`: a spectrogram crop with the measured ridge overlaid;
-- `{event_id}-audio.wav`: a bounded excerpt of the preserved recording, with
-  1.5 s of padding and at most 60 s of audio;
-- `{event_id}-band.wav`: an illustrative band-limited excerpt for listening;
+- `{event_id}.png`: a spectrogram crop with the measured ridge overlaid, drawn
+  the first time it is viewed;
 - `{event_id}.csv`: the measured ridge points;
 - `event-media.json`: an index of the generated media and any per-event render
-  errors, including one compounded group-curve image per harmonic group.
+  errors, including one compounded group-curve image per harmonic group;
+- `overview.png` and `overview.json`: the full-recording display spectrogram and
+  its time/frequency axes; curves are overlaid by the browser as SVG;
+- `{event_id}-audio.wav` and `{event_id}-band.wav`: bounded listening excerpts,
+  generated **on demand** from the preserved high-rate recording.
 
-The raw excerpt is the primary listening evidence. The band-limited excerpt is
-not used for detection, scoring or acceptance. A media-rendering failure is
-recorded in `event-media.json` and does not fail the analysis. Jobs analyzed
-before this feature show the measured ridge chart and data, with a note that
-media generation requires a new analysis.
+Drawing one crop per ridge used to take longer than detection. The browser now
+requests `GET /api/jobs/{id}/events/{event_id}/image`, which draws the crop from
+`discovery/intake_high`, saves it and returns the same file afterwards. To save
+every crop during the analysis instead, pass `analyze --plot-event-details` or set
+`"plot_event_details": true` in the operator configuration.
+
+New analyses no longer write every per-event WAV during discovery. The browser
+shows **Generate audio excerpts** on each event that has none; the clip is
+created from `discovery/intake_high` and added to the media index. Existing jobs
+with clips keep them. The raw excerpt is the primary listening evidence; the
+band-limited excerpt is not used for detection, scoring or acceptance. A
+media-rendering failure is recorded in `event-media.json` and does not fail the
+analysis. Jobs analyzed before this feature show the measured ridge chart and
+data, with a note that media generation requires a new analysis.
 
 The spectrogram crop uses the event's own detector window when the discovery
 producer recorded it, so high-band proposals are not replotted with
 the low-band 2 s window. The display is oversampled to at most 400 time columns
 with a 0.05 s minimum hop; this adds visual detail, not detector information.
+A dashed polynomial curve through the measured points is drawn as an
+**approximate display fit** where at least six points are available. It bridges
+gaps visually, is never used for matching/scoring and is not a measured sample.
+Exact duplicate ridges emitted by overlapping discovery windows are removed
+before search; the dropped IDs are recorded in `provenance.duplicate_event_ids`.
 The saved plot geometry, window, hop, gap threshold and column count are stored
 in `event-media.json`, and the card caption reports them. Click a crop to open
 the full-resolution image in the browser rather than judging the card thumbnail.
@@ -186,52 +250,177 @@ uses a log frequency axis when the group spans more than about 8× in frequency,
 and it breaks each ridge at its measured gaps. Individual cards follow with
 their own spectrogram crops.
 
+The group header exposes the recorded group evidence when present: shared
+observation fraction, rational harmonic support, time overlap, frequency span,
+flagged-ridge count, plausibility score, grouping basis and source-multiplicity
+state. These are report-only heuristics, not probabilities or acceptance gates.
+Groups can be sorted by time, most flagged, plausibility or ridge count; the
+choice is stored in the browser. A warning appears for very wide or weakly
+shared groups, but it never hides the group automatically.
+
 Cards also flag measured-ridge discontinuities (gaps greater than the detector
 hop, capped to 0.5–1.5 s) and non-monotonic direction. The line is broken at
-those gaps, and a **Hide flagged shapes** filter is available. These are review
-flags, not automatic rejection: a maneuvering aircraft or a changing source
-frequency can produce a non-monotonic tone, and the flag does not prove the
-proposal is a false positive. A simple straight-pass Doppler curve is
-monotonic, so a reversal is useful evidence for manual review.
+those gaps, and a **Hide flagged shapes** filter is available. Gap and direction
+flags remain review aids; a changing source frequency can produce a
+non-monotonic tone. A single straight, constant-speed pass, however, has a
+monotonic received-frequency curve, so a sustained U-turn or a clearly increasing
+ridge is marked as an invalid shape. The search still uses marked ridges. Mark
+them **False positive** and analyze again to leave them out.
 
-The browser groups ridges by harmonic group and lets a local reviewer label each
-ridge, or all ridges in a group, as `confirmed` or `false_positive`, with an
-optional note. Labels are stored in `event-reviews.json` in the job directory.
-They are annotations: they never change that job's scores, candidates, status,
-coverage or displayed location. The labels are downloadable with the other job
-artifacts.
+The browser's primary review unit is the harmonic group. Each group has two
+independent labels: `real_curve` (`good`, `bad`, or unreviewed) and `target`
+(boolean, valid only for a good curve). Labels are stored in
+`group-reviews.json` in the job directory. They are annotations and never change
+the source job's scores, candidates, status, coverage or displayed location.
+When a job has no group-review file, the UI seeds the group state from the older
+per-ridge `event-reviews.json` labels: all ridges confirmed → good, all false
+positive → bad, mixed/unreviewed → unreviewed. The old per-ridge labels remain
+readable and exportable.
 
-**Re-analyze without N false positives** starts a new job from the preserved
-original upload. The new request records `excluded_event_ids` and
-`review_source_job_id`; after discovery, only the explicitly marked event IDs are
-removed before search. The new job reports `review.user_assisted: true` and its
-provenance records the exclusion. The original job and its result remain
-unchanged. A reviewed exclusion is a user-assisted analysis, not an automatic
-result, and must not be presented as independent automatic validation.
+The full-recording spectrogram is the review background.
+`discovery/overview.png` is a display-only full-recording spectrogram generated
+from the preserved 24 kHz intake, with a 40–8000 Hz log frequency axis and a
+0.5 s display hop. `discovery/overview.json` records the image dimensions,
+time/frequency axes and scale. The browser draws every measured group curve over
+the image as a high-contrast SVG polyline: group colors are stable, bad groups
+are dimmed, the selected group is white, and target groups carry a star. The
+viewer scrolls horizontally and keeps the frequency axis visible. The overview
+is display evidence, not a measurement surface; the per-event crops remain the
+detailed spectrograms.
+
+**Analyze good groups** creates a new job from the preserved original upload.
+The new request records `reviewed_groups` (the good group IDs, source event IDs,
+measurement window/band and target flags) and `review_source_job_id`. For each
+good group the program measures the group's dominant high-quality fundamental
+cluster. A raw group gets the documented 30 s time and 10% band measurement
+margins; an already-reviewed event keeps its existing window and band so
+chained reanalyses do not compound them. Bad groups are excluded. The re-measured events are searched together, so real
+non-target groups also constrain the shared recording clock and receiver
+location, while `target` groups identify the moments the reviewer cares about.
+The search still excludes jets and unknown aircraft; a good group whose best
+track is a jet remains a coverage limit. The new job reports `group_review` with
+the measured event IDs and target IDs. The source job and its result remain
+unchanged. This is a user-assisted analysis, not an automatic result and not
+independent validation.
+
+The group list shows the group label, time, band, ridge count, quality warnings
+and the two controls. Group-level review is the primary path; individual cards
+retain the measured ridge, quality, gap and shape evidence but no longer carry
+the primary review controls. Clicking a group row opens a zoomed focus dialog
+with the frequency and time labels kept, high-contrast measured curves, a target
+star, previous/next navigation and the group controls. The service renders a
+local high-resolution crop from the preserved decoded samples on first use
+(linear frequency axis over the group band, 1200×600, cached under
+`review-crops/`). A reanalysis job resolves the samples through its
+`review_source_job_id`, so it does not duplicate the recording. If decoded
+samples are unavailable, the dialog falls back to a crop of
+`discovery/overview.png`. The main full-width overview remains unchanged.
+
+The table supports selecting two or more groups and **Merge selected**. A merged
+group is one persistent review/search unit with a deterministic
+`merged-<hash>` ID; its row shows member count, union time/band and ridge count,
+one color and one review/target state. Member rows are hidden while merged and
+**Unmerge** restores them. Merges live in `group-merges.json`. Reanalysis expands
+a good merged group to all member events and still measures the dominant
+fundamental cluster, while reporting the union time and band as
+`merged_band_hz`. A merged group whose members are unrelated therefore remains
+measurable without hiding the combined extent.
+
+The focus dialog also carries a **Manual Doppler line** panel with sliders for
+`f0_hz`, `speed_mps`, `slant_range_m` and `cpa_receive_s`, bounded to the group
+time and band. It draws the monotonic `geometry.straight_doppler` curve over the
+zoom and reports its median residual against measured ridge samples. **Auto from
+measurement** fits the straight-pass model to the longest ridge in the group's
+lowest-frequency cluster (bounded, multiple-start Levenberg-Marquardt) and shows
+the fit RMSE; a poor fit warns that the group may contain a turn or unrelated
+ridges. **Use this line** persists the parameters in `manual-lines.json` and
+marks the group good; reanalysis uses the line instead of `audio.measure` and
+labels the event `manual_line: true`. This is explicitly user-assisted; the fit
+is a review starting point, not a new measurement or independent evidence.
+
+The **Download review summary** link exports JSON
+or CSV with event/group metadata, quality fields, shape flags, both label sets,
+merged group IDs, manual-line parameters and media paths.
+
+When a job is a user-assisted re-analysis, the UI shows an **Excluded by review**
+panel built from the source job for the older per-ridge flow: excluded event IDs,
+times, bands, group IDs, labels and notes, plus a link back to the source job.
+The newer group flow shows a **Reviewed curve groups** notice with the source
+job, good-group count and target count. The panels are unavailable if the source
+job cannot be read, and the current job’s result is unchanged.
+
+The older per-ridge **Re-analyze without N false positives** endpoint remains
+available for saved jobs and API clients: it starts a new job with
+`excluded_event_ids` and `review_source_job_id`. The browser's primary flow uses
+`POST /api/jobs/{id}/reanalyze-groups` instead.
 
 ## HTTP surface
 
 - `GET /api/capabilities`: declared coverage, upload/work limits, and whether a flight provider and online acquisition are configured.
+- `GET /api/jobs?limit=20`: the newest saved jobs (1 to 200) as
+  `{"jobs": [...]}`, each with its file name, submission time, status, duration,
+  recording time and area. Events and candidates are left out.
 - `POST /api/jobs`: raw audio bytes with `Content-Type: application/octet-stream`,
-  `Content-Length`, optional `X-Filename`, and `X-Dopplergeist-Request` containing
+  `Content-Length`, optional `X-Filename` (percent-encoded; saved as the job's display name), and `X-Dopplergeist-Request` containing
   the shared request JSON **without** `audio_path`. The server saves the upload
   and sets that path. Returns HTTP 202 and a shared queued `JobResult`.
-- `GET /api/jobs/{id}`: the current shared `JobResult`.
+- `GET /api/jobs/{id}`: the current shared `JobResult`, with the saved `filename`,
+  `submitted_at`, `places`, `aircraft` and `events_version` added for display. Send that version back as
+  `?known_events=VERSION` to leave out `events` while they are unchanged.
 - `POST /api/jobs/{id}/cancel`: cancel a queued/running job; terminal jobs remain.
+- `DELETE /api/jobs/{id}`: delete a stopped job with its recording, results and reviews.
+- `POST /api/jobs/{id}/search`: search a stopped job's recording again in a new job.
+  JSON body with optional `time_window` and `search`, in the same form as the
+  upload request; omitted fields keep the saved values, and `"time_window": null`
+  removes the saved time. Returns HTTP 202 and the
+  new queued job. The source job does not change.
 - `POST /api/jobs/{id}/resume`: explicitly continue a stopped job with a valid completed audio checkpoint.
-- `GET /api/jobs/{id}/artifacts`: relative file paths and byte counts.
+- `GET /api/jobs/{id}/artifacts`: relative file paths, byte counts and
+  `mtime_ns` values used for cache-busted media URLs.
 - `GET /api/jobs/{id}/artifacts/{path}`: download one artifact. Private operator
   configuration is excluded. Paths cannot escape the job directory. PNG, SVG,
   WAV, MP3, FLAC, M4A and OGG artifacts are served inline; other files download.
+  Single byte ranges are supported, so audio players can seek.
+- `POST /api/jobs/{id}/events/{event_id}/audio`: generate that event’s raw and
+  band-limited WAVs from `discovery/intake_high`. Optional JSON body
+  `{"overwrite": false}`. Returns `{"audio": {...}}`; updates the media index.
+  Returns an explicit error if the preserved high-rate recording is unavailable.
 - `GET /api/jobs/{id}/reviews`: saved `confirmed` / `false_positive` labels and
   optional notes for this job.
 - `POST /api/jobs/{id}/reviews`: JSON body
   `{"label":"confirmed|false_positive|unreviewed","event_ids":["..."],"note":"optional"}`.
   The label applies to every listed event. Unknown event IDs or labels are
   rejected. This changes annotations only, never the result file.
+- `GET /api/jobs/{id}/review-export?format=json|csv`: read-only review summary
+  with event/group metadata, labels, quality, flags and media paths.
+  An image path is empty until that curve's image has been drawn.
 - `POST /api/jobs/{id}/reanalyze`: start a new user-assisted job that excludes
   every curve currently marked `false_positive`. Returns the new queued job.
   Requires at least one false-positive label.
+- `GET /api/jobs/{id}/group-reviews`: group-level `real_curve` and `target`
+  labels, seeded from per-event labels when no group-review file exists.
+- `POST /api/jobs/{id}/group-reviews`: JSON body
+  `{"group_id":"...","real_curve":"good|bad|unreviewed","target":true|false,"note":"optional"}`.
+  Merged group IDs are accepted.
+- `GET /api/jobs/{id}/group-merges`: merged group records, if any.
+- `POST /api/jobs/{id}/group-merges`: JSON body `{"member_ids":["...","..."]}`;
+  returns the updated `schema_version: 1` document with deterministic merged IDs.
+- `POST /api/jobs/{id}/group-merges/unmerge`: JSON body `{"merged_id":"..."}`;
+  removes the merge and restores the member groups without changing their labels.
+- `GET /api/jobs/{id}/manual-lines`: persisted user-assisted straight-pass lines.
+- `POST /api/jobs/{id}/manual-lines`: JSON body
+  `{"group_id":"...","line":{"f0_hz":...,"speed_mps":...,"slant_range_m":...,"cpa_receive_s":...}}`
+  to save, or `{"group_id":"...","line":null}` to clear. The line is validated
+  against the group time/band and must be a monotonic subsonic straight pass.
+- `GET /api/jobs/{id}/group-spectrogram?group_id=...`: render (or reuse) a
+  high-resolution linear-frequency crop for a raw or merged review group.
+  Returns the image path under `review-crops/`, dimensions, exact start/end,
+  frequency range, scale, window/hop and source (`intake_high` or `intake`).
+  Uses the source job's decoded samples for a user-assisted reanalysis. The
+  browser falls back to the overview crop if this endpoint is unavailable.
+- `POST /api/jobs/{id}/reanalyze-groups`: create a new job that re-measures the
+  good groups and searches them. Requires at least one good group; merged groups
+  produce one reviewed entry and manual lines replace audio measurement.
 
 Upload example (header metadata uses actual JSON, not a string-encoded file):
 
@@ -347,7 +536,8 @@ counterfactual controls before it can claim measured guidance benefit.
 `--online` requires no JSON configuration: it uses the per-user cache and public
 providers automatically. For a different cache location, existing indexes, or
 custom budgets, provide an operator config with `--config`; `--online` enables
-network acquisition while retaining the configured cache path. Users upload
+network acquisition while retaining the configured cache path. An unknown setting is
+an error. Relative paths start at the folder in which you run the command. Users upload
 audio without choosing trajectory files. The acquisition path delegates to
 `data_access.acquire_inputs`:
 
@@ -358,7 +548,7 @@ audio without choosing trajectory files. The acquisition path delegates to
   "terrain": {},
   "search_workers": 12,
   "search_budget": {
-    "spacing_m": 2000,
+    "spacing_m": 1000,
     "tile_cells": 32,
     "top_k": 100,
     "refine_spacing_m": 100
@@ -385,6 +575,15 @@ does not establish real terrain or altitude-datum accuracy. Its result retains
 that limitation for real recordings.
 Local overrides require prebuilt indexes and retain their actual coverage.
 
+Without `search_budget.spacing_m`, the first search grid has a point every
+1 km in areas up to 250,000 km² and every 2 km in larger ones, which would
+otherwise take up to four times as long. A 2 km grid can miss a place where the
+flyover fits only over a small area.
+
+`search_budget.top_k` limits the list of candidates. Up to half of its places
+hold the best place found for each aircraft, so one aircraft that fits over a
+wide area cannot push all others out.
+
 `search_budget.max_tiles` limits the initial root-tile prefix. Recursive
 subdivision can create more work than that root limit, so use
 `search_budget.max_tile_evaluations` to cap newly scored coarse tiles in one
@@ -397,6 +596,12 @@ every real aircraft. Grid finalists undergo jointly constrained position/clock
 refinement; `refine_finalists` (default 5) limits physical sensitivity
 refinement. Unassessed retained approaches prevent an affirmative confidence
 decision.
+
+Both refinement steps choose their starting rows from different places and
+aircraft. A row is left out if a better row of the same aircraft is within one
+coarse grid step (fine grid) or `refine_radius_m` (final refinement). Half of the
+choices go to aircraft that have none yet, so a wrong aircraft that fits a wide
+area cannot take all of them.
 
 Discovery uses fixed detector settings. The settings and measured proposals are
 saved in `discovery/discovery.json`; custom discovery settings are rejected.
@@ -458,7 +663,7 @@ The automatic path always uses one shared clock inside the supplied start window
 and robust ridge loss. Its default association path considers every proposed
 independent group; harmonics count once and unsupported acoustic proposals remain
 explicitly unmatched. A smaller operator event cap is incomplete work and is shown
-in coverage limitations, rather than silently keeping an initial subset. Every discovered event remains in the diagnostics. A
+in the coverage report, rather than silently keeping an initial subset. Every discovered event remains in the diagnostics. A
 location requires the confidence producer's evidence checks, including independent
 events, alternative hypotheses, complete coverage, residuals and measurement/model
 sensitivity. A small altitude-only profile is insufficient. The final decision
@@ -468,7 +673,7 @@ and full candidate/refinement diagnostics are saved as downloadable JSON.
 
 The application is available on `main` and remains experimental. Automatic
 synthetic runs have produced accurate hypotheses and inconclusive decisions;
-those are different outcomes. See the [README](../README.md#experimental-results)
+those are different outcomes. See the [README](../README.md#validation-and-results)
 for the reported results.
 
 Curve review labels are local human annotations, not calibrated probabilities or
@@ -503,7 +708,7 @@ The accepted leading estimate still needs successful full sensitivity, datum,
 optimizer, clock, actual-radius and competing-mode checks.
 
 Unperformed refinements and continuous locations are outside that conditional
-finite claim. Their limitations are displayed in coverage and saved in the
+finite claim. They are listed in `coverage.technical_details` and saved in the
 artifacts. The old `alternatives_evaluated` flag keeps its older meaning and is
 not flipped to force success. An absent finite object preserves old outcomes;
 missing mappings, incomplete work or an unaccounted near-tied discard remain

@@ -1,4 +1,3 @@
-
 <h1 align="center">DOPPLERGEIST</h1>
 <p align="center">Aircraft Doppler Audio Geolocation</p>
 <p align="center">
@@ -14,202 +13,142 @@
   <a href="https://github.com/1337isnot1337/DOPPLERGEIST/tree/main/docs"><img src="https://img.shields.io/badge/docs-read-0088CC?style=flat-square" alt="Documentation"></a>
 </p>
 
-**DOPPLERGEIST** uses aircraft Doppler signatures in audio recordings and ADS-B flight data to geolocate recordings. It includes a Python CLI and a local browser interface.
+<p align="center">
+  <a href="https://bestgithubrepositories.com/1337isnot1337/DOPPLERGEIST" target="_blank"><img src="https://bestgithubrepositories.com/badge/1337isnot1337/DOPPLERGEIST.svg" alt="1337isnot1337/DOPPLERGEIST | Best GitHub Repos: Featured Repository" width="250" height="55"/></a>
+</p>
 
-[Website](https://1337isnot1337.github.io/DOPPLERGEIST/) · [Examples](https://1337isnot1337.github.io/DOPPLERGEIST/examples.html) · [Install](#quickstart) · [How it works](#how-it-works) · [Results](#validation-and-results) · [Documentation](#documentation-and-references)
+When a plane flies past, its sound drops in pitch. How fast it drops depends on where you are standing. **DOPPLERGEIST** measures that drop in a recording, compares it with public flight tracks and ranks the places where the microphone could have been.
 
-<h3 align="center">Example: automatic MP3 analysis</h3>
+<p align="center">
+  <a href="https://itsdavis.com/DOPPLERGEIST/#livermore">Listen to a flyover</a> &middot;
+  <a href="#quickstart">Install</a> &middot;
+  <a href="#how-it-works">How it works</a> &middot;
+  <a href="#results">Results</a> &middot;
+  <a href="docs/PRODUCT.md">User guide</a>
+</p>
 
-![Automatic MP3 flyover and ranked aircraft search](docs/assets/livermore-automatic-mp3.png)
+## Two planes, one pier
 
-<sub>Historical example before the current aircraft-type policy: automatic MP3 analysis selected 466 aircraft and ranked 105 candidate locations. The first candidate was **476 m from reference** in a constrained geographic search and clock window. [Experiment and ranking](docs/LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking).</sub>
+[This hour of audio](https://www.youtube.com/watch?v=4CxVxuMVkMc) was posted as "Unknown location - raw audio". Two propeller planes pass during it, about 15 minutes apart. DOPPLERGEIST compared both passes with a full day of flights around Long Island: 952 aircraft, after known jets were removed. It was not told what time the recording was made.
 
-## Capabilities
+Only one pair of planes fit: a Pilatus PC-12 and a Beechcraft King Air 350. The best point was at the end of a pier in Oyster Bay, New York, **44 m from the listed position of an [osprey-nest camera](https://app.osprey-watch.org/nest/3916)**. The match also gave the time: the recording started at 20:17:29 UTC on September 8, 2026.
 
-| Capability | What DOPPLERGEIST provides |
-| --- | --- |
-| **Automatic acoustic discovery** | Scans an entire recording for moving frequency tracks and groups related harmonics, without manually selecting event windows or frequency bands. |
-| **Historical aircraft data** | Acquires and indexes ADSB.lol flight archives; caches reusable trajectory, terrain, and geoid inputs. |
-| **Location search** | Compares predicted Doppler and sound-arrival patterns across candidate receiver locations, including evidence from multiple independent flyovers. |
-| **Geographic profiles** | Search profiles for the contiguous United States, Germany, Spain, metropolitan France (including Corsica), and Italy (including Sicily and Sardinia), plus generated bounding envelopes for every other country and territory, grouped by continent ([COUNTRIES.md](docs/COUNTRIES.md)), with optional user-provided regional bounds. |
-| **Local browser application** | Recording uploads, persistent analysis jobs, per-curve spectrogram/audio evidence, false-positive review with user-assisted re-analysis, progress monitoring, and supported resume/cancellation workflows. |
-| **Research and reproducibility** | Configured measurement/replay commands, documented experiments, diagnostic artifacts, and decision rules for unresolved searches. |
+![Two spectrograms with the recorded pitch curves and the curves predicted from the flight tracks of a Pilatus PC-12 and a King Air 350, beside an aerial map of Oyster Bay with both flight paths and the best point 44 m from the listed camera position](docs/assets/two-flyovers-oyster-bay.webp)
 
-The integrated application and command-line workflow are available on `main`. See [how it works](#how-it-works) and [validation and results](#validation-and-results) for the distinction between a ranked hypothesis and an accepted location.
+This was a guided search. We marked the two passes by hand, took rough speed and distance limits from [Colsto's video about the same recording](https://www.youtube.com/watch?v=UytYrhYLOKI), and searched a 10 by 10 km box around the bay. The camera position is rounded and nobody has surveyed it. The figure shows the November 2026 run. The current version picks the same two planes and a start time within a second of that one, and puts the point 64 m from the camera. [Settings and both runs](docs/verification/CLEAN_REPLAY.md).
 
 ## Quickstart
 
-Install the [published PyPI package](https://pypi.org/project/dopplergeist/) with `pipx`. It requires Python 3.11+; Intel Macs require Python 3.11–3.13. Install **FFmpeg** separately and make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
-
-The full CLI and browser workflow require Linux or macOS. On native Windows,
-the published wheels support `discover` only; `analyze`, `serve`, and `job`
-depend on POSIX facilities and fail to start. Windows users can run the full
-workflow inside WSL with Linux, Python, and FFmpeg installed there.
+On [Linux, macOS or Windows with WSL](docs/SETUP.md), you'll need Python 3.11+ (3.11–3.13 on Intel Macs), Git, `pipx` and FFmpeg (`ffmpeg` and `ffprobe`).
 
 ```bash
-pipx install dopplergeist
-dopplergeist --help
+pipx install git+https://github.com/1337isnot1337/DOPPLERGEIST.git
+dopplergeist serve --online --port 0 --max-runtime 14400
 ```
 
-To install in an existing Python environment instead, use `python -m pip install dopplergeist`. The commands below work with either installation. See the [PyPI and packaging guide](docs/PYPI.md).
+Open the URL printed in your terminal. Choose a recording and a country, then enter the earliest and latest possible start times in UTC. Draw a box on the map to narrow the search. Your recording stays on your computer.
 
-### Option A: use the browser interface
+Flight archives start in March 2023 and take several GB per day, so the first search can take hours. Leave both times blank to look at the pitch curves without downloading flight data.
+
+<details>
+<summary>Use the command line</summary>
+
+Scan the audio offline and open `scan/discovery/discovery.png` to see the pitch curves. A usable recording has long lines that fall smoothly from left to right.
 
 ```bash
-dopplergeist serve --jobs jobs --online --max-runtime 14400 --port 8765
+dopplergeist discover recording.mp3 --output scan --plot-summary
 ```
 
-Open **http://127.0.0.1:8765** and upload a recording. For historical flight matching, supply a supported UTC time window for the **first audio sample**. The interface runs locally; `--online` permits downloading public aircraft and terrain data.
-
- 
-![DOPPLERGEIST local browser application with the upload form and analysis panel](docs/assets/browser-ui.jpg)
-
-<sub>Actual local browser interface before an upload. The analysis panel fills after a job runs; see the real MP3 demonstration above for ranked locations.</sub>
-
-### Option B: analyze a recording from the CLI
+To search for a location, replace the example start times and Berlin bounds (west, south, east, north) with your own.
 
 ```bash
-dopplergeist analyze path/to/recording.mp3 --jobs jobs
+dopplergeist analyze recording.mp3 --jobs cli-jobs --online --max-runtime 14400 \
+  --start-utc 2026-05-17T18:00:00Z --end-utc 2026-05-17T18:10:00Z \
+  --country DE --bounds 13.0 52.0 14.0 53.0
 ```
 
-This command creates a job and analyzes the audio. Historical flight matching requires `--start-utc`, `--end-utc`, and an evidence-based `--time-source`. Add `--online` to acquire missing public data. Without a reliable recording time, the job returns `needs_input`.
+If you leave out the time, the curves are saved. Search them later with `dopplergeist search JOB_ID`, without repeating the audio analysis.
 
-A full online regional analysis includes data acquisition and geographic search. The job limit defaults to **one hour**. Initial data acquisition can take longer. The example below uses sample times and Berlin bounds. Replace them with evidence for your recording and adjust `--max-runtime` for the expected workload:
+[Country profiles](docs/COUNTRIES.md) · [Saved jobs and search options](docs/PRODUCT.md)
 
-```bash
-dopplergeist analyze path/to/recording.mp3 \
-  --start-utc "2026-01-01T00:00:00Z" \
-  --end-utc "2026-01-01T00:10:00Z" \
-  --time-source "replace with the source establishing the first-sample clock" \
-  --country DE --bounds 13.0 52.0 14.0 53.0 \
-  --online --max-runtime 21600
-```
-
-To check progress after the job ID is printed:
-
-```bash
-dopplergeist job JOB_ID --jobs jobs --watch
-```
-
-The progress percentage is stage-based and can remain unchanged during long tile subdivisions. Recent search-file activity is a liveness clue, not proof that the queue is shrinking or that a location was found.
-
-The default country profile is `US` (contiguous United States). Other profiles include Germany (`DE`), Spain (`ES`), metropolitan France including Corsica (`FR`), and Italy including Sicily and Sardinia (`IT`). Spain, France, and Italy use broad geographic envelopes without country polygons. For regional searches, set independently justified `--bounds WEST SOUTH EAST NORTH`. The France profile excludes overseas territories. See [country profiles](docs/COUNTRIES.md) and the [browser workflow](docs/PRODUCT.md) for configuration and job management.
-
-**Data requirements:** Initial online acquisition may take hours and tens of gigabytes of disk space, depending on the recording time and search region. Downloads and caches are reusable; the application does not enforce an automatic disk-space cap.
-
-### Option C: discover acoustic events without flight data
-
-```bash
-dopplergeist discover \
-  path/to/recording.mp3 \
-  --output results/my-discovery
-```
-
-Discovery uses the same detector as automatic analysis. It decodes the recording at two sample rates, groups related measured tracks into acoustic proposals, and retains the individual tracks for subsequent analysis. A proposal alone does not establish aircraft identity.
-
-This scans the full recording locally without downloading ADS-B archives. Inspect `results/my-discovery/summary.json` and the saved `discovery/` diagnostics. See [Automatic audio discovery](docs/AUDIO_DISCOVERY.md) for detector details and options.
-
-For configured research workflows, `dopplergeist run` and `dopplergeist measure` remain available; see [Methodology](docs/METHODOLOGY.md).
-
-### Install from source (developers)
-
-To work on the repository, clone the source and install it in a virtual environment. These commands use Linux or macOS paths:
-
-```bash
-git clone https://github.com/1337isnot1337/DOPPLERGEIST.git
-cd DOPPLERGEIST
-python -m venv .venv
-.venv/bin/python -m pip install .
-.venv/bin/dopplergeist --version
-```
-
-A compatible C compiler enables optional native acceleration. Python fallbacks are available. See [Setup](docs/SETUP.md), [Performance](docs/PERFORMANCE.md), and [Docker](docs/DOCKER.md) for more options.
+</details>
 
 ## How it works
 
-1. **Detect the signal.** Decode the recording, identify moving spectral tracks, and group harmonics that may belong to one flyover.
-2. **Prepare flight history.** Retrieve or load aircraft trajectories for the recording's supported time window, tracking gaps in available data.
-3. **Predict the audio.** Model Doppler shifts and sound-arrival delays from flight paths, receiver geometry, and acoustic propagation.
-4. **Rank locations.** Compare modeled and observed signals across geographic candidates and multiple flyovers; preserve alternative explanations when evidence is insufficient.
+1. **Find the curves.** The detector scans the whole recording for tones that slide down in pitch. A propeller makes several harmonics that bend together, so it groups them and counts each flyover once.
+2. **Load the sky.** It takes the day's aircraft positions from the public [ADSB.lol](https://github.com/adsblol) archive and keeps the propeller planes.
+3. **Predict the sound.** For each plane and each possible microphone position, it works out the pitch curve you would have heard: `f = f₀ · c / (c + vᵣ)`, where `vᵣ` is how fast the plane is moving away. It uses the plane's position at the moment the sound left it. The PC-12 above was 6.2 km away at its closest, so its sound arrived 18 seconds late.
+4. **Make every pass agree.** All flyovers in a recording must fit one microphone position and one clock. Each extra plane rules out more places, and two can be enough to recover the time.
 
-The software records diagnostic evidence and can return an inconclusive result rather than selecting an unsupported coordinate. The underlying models are described in [Methodology](docs/METHODOLOGY.md) and [Confidence and decision rules](docs/CONFIDENCE.md).
+The [interactive demo](https://itsdavis.com/DOPPLERGEIST/how-it-works.html) lets you move the microphone and watch the curve change. The full model is in [Methodology](docs/METHODOLOGY.md).
 
-## Frequently asked questions
+## What you can do with it
 
-### Is Colsto's airplane Doppler geolocation code available?
+- Drop in an MP3, a WAV or a phone video and get every pitch curve with its own spectrogram and audio clip. Mark false curves or draw a line by hand, then search again.
+- See the ranked places on a map, along with the other aircraft that could explain the sound.
+- Search [any country or territory](docs/COUNTRIES.md) except Antarctica, or any box inside one.
+- Run it on your laptop, in [Docker](docs/DOCKER.md) or on a [password-protected server](docs/HOSTING.md).
+- Work on long recordings. The slowest parts run in C. In December 2026, a small search went from [699 to 211 CPU seconds](https://github.com/1337isnot1337/DOPPLERGEIST/pull/493) and the audio analysis of a 10-minute MP3 went from [101 to 22](https://github.com/1337isnot1337/DOPPLERGEIST/pull/488).
 
-Colsto did not release the original tools or source code from his [aircraft Doppler geolocation demonstration](https://www.youtube.com/watch?v=UytYrhYLOKI).
+## Results
 
-**DOPPLERGEIST is an independent implementation**, inspired by the approach in that video. It contains independently written code and is not affiliated with Colsto. If you want to experiment with aircraft Doppler signatures and historical flight-track matching, you can install and run DOPPLERGEIST locally.
+| Test on real recordings | What happened |
+| --- | --- |
+| [Two flyovers, Oyster Bay](docs/verification/CLEAN_REPLAY.md) | Best point 44 m from the listed camera position (64 m with the current version). Guided search, no recording time given. |
+| [The same hour as a plain MP3](docs/REAL_METAMORPHIC.md#distance-from-the-listed-camera) | No passes marked. Nine versions with different bitrates, volume and settings: the first place was 101 to 239 m from the camera in eight, and 2 km away in one. It searched a 3.4 by 3.3 km box and a 20-second start window, both chosen from the result above. |
+| [17 phone recordings, Livermore](benchmarks/LIVERMORE.md) | Right aircraft first in 14, with 45 to 80 others close enough to confuse. First place within 1 km of the phone in 12, and 53 m at best. The box was 35 by 33 km and the start time was known to 5 seconds. You can rerun it with one command. |
+| [5 ten-minute field recordings](docs/PUBLIC_RECORDING_EXPERIMENT_2026-11-03.md) | All missed. Three gave places more than 12 km from the reported site, and two gave none. |
 
-### Can I geolocate an MP3 recording?
+We used all of these recordings during development, so expect worse on a new one. The program also has its own [test for a confirmed location](docs/CONFIDENCE.md), and no real recording has passed it yet. Until one does, every answer is a ranked list marked "inconclusive".
 
-DOPPLERGEIST accepts MP3 recordings and can automatically detect candidate aircraft Doppler events. With a justified recording-time window and appropriate flight data, it can search and rank possible recording locations. A successful location determination is not guaranteed.
+It works best with two or more propeller planes, a start time you know to within seconds and a search area the size of a city. On the 17 Livermore recordings, 12 first places were within 1 km when the start time was known to 5 seconds, and [5 when it was known to 1 minute](benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be). Jets and aircraft of unknown type are left out.
 
-### Do I need to know when the recording was made?
+## Questions
 
-**Yes, for historical flight matching.** The software needs a defensible UTC time or bounded time window for the first audio sample. Without that information, it can still analyze the sound, but geographic matching returns `needs_input`.
+**Is this Colsto's code?** No, that code was never released. DOPPLERGEIST is an independent implementation inspired by [the video](https://www.youtube.com/watch?v=UytYrhYLOKI).
 
-### Can DOPPLERGEIST run offline?
+**Do I need to know when the recording was made?** For a normal search, yes: an earliest and a latest start time in UTC. The date stored in a file is often wrong.
 
-**Yes, for acoustic discovery.** Location search also works with appropriately configured historical flight and terrain data already available locally. The `--online` flag allows the program to acquire missing public data.
+**Is it open source?** The source is public under [PolyForm Noncommercial 1.0.0](LICENSE), which is not an OSI open-source license. For commercial use, see [commercial licensing](docs/COMMERCIAL-LICENSING.md).
 
-### How accurate is DOPPLERGEIST?
+## More
 
-In a constrained real-MP3 demonstration, the highest-ranked location was **476 m from an inferred reference**, not a surveyed microphone position. Independent blind accuracy on real recordings has not yet been established. See [validation and results](#validation-and-results) for both successful fits and unsuccessful evaluations.
+[Field notes](https://itsdavis.com/DOPPLERGEIST/examples.html) · [Audio detection](docs/AUDIO_DISCOVERY.md) · [Flight data and search](docs/DATA_AND_SCALE.md) · [Performance](docs/PERFORMANCE.md) · [Data sources](docs/DATA_SOURCES.md) · [Contributing](.github/CONTRIBUTING.md) · [Discussion](https://github.com/1337isnot1337/DOPPLERGEIST/discussions/39)
 
-### Can I upload an audio file in a browser?
+Recordings you are allowed to share, with a known time and place, are the most useful thing you can contribute.
 
-**Yes.** Run `dopplergeist serve` after installation and open the local interface. Password-protected self-hosting through an HTTPS reverse proxy or Fly.io is also supported; see [hosted setup](docs/HOSTING.md).
+<details>
+<summary>Credits and citation</summary>
 
-### Is DOPPLERGEIST free and open source?
+OpenAI Codex and Claude helped Cinna Davis write DOPPLERGEIST, inspired by [Colsto's demonstration](https://www.youtube.com/watch?v=UytYrhYLOKI). Thanks to @henriklied, @EirikAskheim, @kleindotc and the other contributors.
 
-DOPPLERGEIST is **source-available, not OSI-approved open source**. It is licensed under [PolyForm Noncommercial 1.0.0](LICENSE), which permits use, modification, and distribution for permitted noncommercial purposes, subject to its terms. Commercial use outside those permissions requires separate authorization; see [Commercial licensing](docs/COMMERCIAL-LICENSING.md).
+If you use DOPPLERGEIST, please credit OpenAI Codex, Cinna Davis and Claude and cite [itsdavis.com](https://itsdavis.com/) and [the project](https://itsdavis.com/DOPPLERGEIST/). For a specific result, link the [experiment](https://itsdavis.com/DOPPLERGEIST/examples.html) and version you used. [Citation file](CITATION.cff) · Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X](https://x.com/1337isnot1337)
 
-## Validation and results
+</details>
 
-DOPPLERGEIST has been exercised on synthetic fixtures, real aircraft recordings, historical flight tracks, and browser/API workflows. These experiments demonstrate components of the pipeline; **no independently accepted blind real-recording localization has yet been established**.
+## GitHub Sponsors
 
-| Experiment | Observed result | How to interpret it |
-| --- | --- | --- |
-| **Historical Livermore MP3, prior all-aircraft policy** | Selected and searched 466 nearby aircraft and returned 105 ranked locations; the first was **476 m from an inferred reference**. | Fully automatic event selection, but a constrained region and approximate 10-second clock window; the reference is not surveyed truth and the result was inconclusive. [Details](docs/LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking). |
-| **Configured two-flyover real-audio replay** | Leading location **43.86 m from a public reference**. | Used source-informed events and geographic bounds; the reference is not surveyed, and the model did not accept a location. [Clean replay](docs/verification/CLEAN_REPLAY.md). |
-| **40 real smartphone aircraft recordings** | Automatic discovery produced candidate acoustic groups in **36 of 40** files. | These are acoustic proposals, not verified aircraft detections or geolocation successes. [Discovery results](docs/AUDIO_DISCOVERY.md). |
-| **Five public field recordings** | Three returned rankings, with no retained candidate within 1 km of the publisher-reported sites; two returned no candidate. | Recorder clocks and exact microphone positions were not confirmed, so these are development outcomes rather than a calibrated accuracy benchmark. [Experiment](docs/PUBLIC_RECORDING_EXPERIMENT_2026-11-03.md). |
-| **NASA and WSU measured-trajectory recordings** | Produced mixed detection results and no validated automatic location. | Original real-data tests, including unsuccessful cases. [Verification](docs/verification/WORKER_E2E_2026-11-03.md) and [NASA benchmark](benchmarks/README.md#real-nasa-supplied-trajectory-session-benchmark). |
+<!-- SPONSORS:START -->
+<p align="center">
+  <a href="https://variadic.sh">
+    <img src="https://avatars.githubusercontent.com/u/348547174?v=4&amp;s=128" width="64" alt="Variadic" /><br />
+    <strong>Variadic</strong>
+  </a>
+</p>
 
-Searches depend on acoustic evidence, reliable recording-time information, sufficient historical flight coverage, and physical-model support. A ranked score is not a calibrated location probability, and incomplete or competing hypotheses may lead to an **inconclusive** decision. Full experimental conditions, negative findings, and reproducibility records remain available in the linked reports.
+### Supporters
 
-### Performance engineering
+- [@YouKnowChatta](https://github.com/YouKnowChatta)
+<!-- SPONSORS:END -->
 
-Optional native backends, reuse of acoustic calculations, and checkpointed search are implemented and measured. In one pinned bounded regional HTTP replay, optimizations reduced elapsed time from **62.03 seconds to 37.19 seconds (1.67×)** without changing the compared scientific outputs. This is a workload-specific result, not a general national-search runtime claim. See [measured performance and reproduction](docs/PERFORMANCE.md#measured-native-computation-and-bounded-reuse) and [data/search architecture](docs/DATA_AND_SCALE.md).
+<p align="center">
+  <a href="https://github.com/sponsors/1337isnot1337">
+    <img src="https://img.shields.io/badge/Sponsor_on_GitHub-compute_%26_research-805e74?style=flat-square&logo=githubsponsors&logoColor=white&labelColor=514150" alt="Sponsor @1337isnot1337 on GitHub" />
+  </a>
+</p>
 
-## Documentation and references
-
-- [Local upload workflow](docs/PRODUCT.md) — browser UI, API, job monitoring, limits, cancellation, and resume.
-- [Methodology](docs/METHODOLOGY.md) — Doppler geometry, trajectory fitting, and acoustic propagation.
-- [Automatic audio discovery](docs/AUDIO_DISCOVERY.md) — acoustic detector design and evaluation.
-- [Data acquisition and geographic search](docs/DATA_AND_SCALE.md) — ADS-B archives, indexing, terrain, coverage, and search.
-- [Country profiles](docs/COUNTRIES.md) — supported search domains and regional configuration.
-- [Confidence and decision rules](docs/CONFIDENCE.md) — candidate interpretation and inconclusive outcomes.
-- [Performance](docs/PERFORMANCE.md) and [pipeline measurements](docs/PIPELINE_PERFORMANCE_2026-11-03.md) — measured optimizations and comparisons.
-- [Livermore demonstration](docs/LIVERMORE_DEMO.md), [real-data verification](docs/verification/WORKER_E2E_2026-11-03.md), and [benchmark instructions](benchmarks/README.md) — recorded experiments and reproduction.
-- [Finite-search evidence](docs/FINITE_SEARCH_PRODUCER.md) and [scoring assessment](docs/SCORING_ASSESSMENT.md) — candidate accounting and coverage of evaluated hypotheses.
-- [Setup](docs/SETUP.md), [Docker](docs/DOCKER.md), and [data provenance](docs/DATA_SOURCES.md) — installation, deployment, and third-party data terms.
-
-## License
-
-DOPPLERGEIST is distributed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`). It is **source-available, not OSI-approved open-source software**. Noncommercial uses, modification, and distribution are permitted subject to the license. Commercial use not otherwise permitted requires authorization from the relevant rights holders. See [Commercial licensing](docs/COMMERCIAL-LICENSING.md).
-
-Recordings, aircraft archives, terrain datasets, and other third-party materials retain their own licenses, rights, and attribution requirements.
-
-## Contributing and development
-
-Contributions, reproducible test recordings with appropriate permissions, documentation improvements, and independently verifiable evaluations are welcome. See [CONTRIBUTING.md](.github/CONTRIBUTING.md), the [issue tracker](https://github.com/1337isnot1337/DOPPLERGEIST/issues), and the [development discussion](https://github.com/1337isnot1337/DOPPLERGEIST/discussions/39).
-
-Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @henriklied, @EirikAskheim, @kleindotc, and other contributors. Follow updates on [X](https://x.com/1337isnot1337) or [LinkedIn](https://www.linkedin.com/in/cinna-davis/).
-
-## Star history
+<details>
+<summary>Star history</summary>
 
 <p align="center">
   <a href="https://www.star-history.com/#1337isnot1337/DOPPLERGEIST&Date">
@@ -219,3 +158,5 @@ Created by **Cinna Davis** with extensive AI-assisted development. Thanks to @he
     </picture>
   </a>
 </p>
+
+</details>

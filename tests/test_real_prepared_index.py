@@ -4,10 +4,12 @@ import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import sqlite3
 
 import pandas as pd
 import pytest
+import requests
 
 from dopplergeist import data_access
 from dopplergeist.data_access import DataUnavailable, FlightCache, FlightIndex
@@ -28,6 +30,31 @@ def test_real_unsplit_release_reaches_offline_archive_lookup(tmp_path):
     # lacking a split archive. No audio, tracks or archive bytes are generated.
     with pytest.raises(DataUnavailable, match=r"Offline cache miss: .*\.tar$"):
         FlightCache(tmp_path, offline=True).acquire_day("2024-03-29")
+
+
+@pytest.mark.parametrize(("day", "found", "year"), [
+    ("2025-12-31", "staging-0", 2026), ("2026-01-15", "prod-0", 2026), ("2026-05-14", "staging-0", 2026)])
+def test_archive_lookup_follows_the_published_releases(tmp_path, day, found, year):
+    # Which releases existed on 2026-12-22. No track data are downloaded.
+    published = {(2026, "v2025.12.31-planes-readsb-staging-0"), (2026, "v2026.01.15-planes-readsb-prod-0"),
+                 (2026, "v2026.05.14-planes-readsb-staging-0"), (2026, "v2026.05.14-planes-readsb-prod-0")}
+
+    class Session:
+        def get(self, url, **kwargs):
+            match = re.fullmatch(r"https://api\.github\.com/repos/adsblol/globe_history_(\d+)/releases/tags/(.+)", url)
+            response = requests.Response()
+            response.url, response.status_code = url, 404
+            if (int(match[1]), match[2]) in published:
+                response.status_code = 200
+                response._content = json.dumps({"tag_name": match[2], "assets": [], "repository_year": int(match[1])}).encode()
+            return response
+
+    with pytest.raises(DataUnavailable, match="no trace archive"):
+        FlightCache(tmp_path, session=Session()).acquire_day(day)
+    release = json.loads((tmp_path / day / found / "release.json").read_text())
+    assert (release["tag_name"], release["repository_year"]) == (f"v{day.replace('-', '.')}-planes-readsb-{found}", year)
+    with pytest.raises(DataUnavailable, match="No public flight archive was found for 2026-02-03"):
+        FlightCache(tmp_path, session=Session()).acquire_day("2026-02-03")
 
 
 def confirmed_observations(source):

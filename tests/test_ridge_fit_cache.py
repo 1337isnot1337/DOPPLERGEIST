@@ -2,53 +2,62 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from dopplergeist import matching
 from dopplergeist.finite_search import RetentionLedger
 from dopplergeist.geometry import Track, ecef
-from dopplergeist.terrain import Terrain
-from dopplergeist.tiled_search import SearchBudget, _score, tile_points
-from test_tiled_search import scenario
+from dopplergeist.tiled_search import SearchBudget, _score
+from test_tiled_search import real_scenario, scenario
 
 
-def test_six_event_batch_reuses_fits_without_changing_modes_or_assessments(tmp_path, monkeypatch):
-    _, tracks, events, measurements, bounds, _, origin = scenario(
-        tmp_path, count=6, receiver_offset=(250, 250))
-    points = tile_points((1, 7601, 2, 7602), 250, bounds, Terrain(constant_m=0), "EPSG:5070")
+def test_recorded_batch_reuses_fits_without_changing_modes_or_assessments(tmp_path, monkeypatch):
+    groups = [f"{number:04d}" for number in range(1, 17)]
+    _, tracks, events, measurements, _, _, origin = real_scenario(tmp_path, groups=groups)
+    points = pd.DataFrame([{"point_id": 0, "x": 588000., "y": 2140000., "lat": 42.06190497408985,
+                            "lon": -88.83936552785391, "elev_m": 228.}])
     budget = SearchBudget(top_k=5)
-    settings = {"mode": "robust_ridge", "time_origin": origin, "time_sweep_s": 0}
-    compute_name = "_fit_ridge_uncached" if hasattr(matching, "_fit_ridge_uncached") else "fit_ridge"
-    compute = getattr(matching, compute_name)
-    calls = 0
+    settings = {"mode": "robust_ridge", "time_sweep_s": 5.}
+    compute = matching._fit_ridge_uncached
+    inputs = []
 
-    def counted(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return compute(*args, **kwargs)
+    def counted(track, observer, measurement, start_time, f0_bounds, *args, acoustic_result=None, **kwargs):
+        spec, ridge, weight, _ = measurement
+        arrays = [observer, f0_bounds, spec.time, ridge, weight, *(acoustic_result or ())]
+        inputs.append((track.id, float(start_time), *(np.asarray(values).tobytes() for values in arrays)))
+        return compute(track, observer, measurement, start_time, f0_bounds, *args,
+                       acoustic_result=acoustic_result, **kwargs)
 
-    monkeypatch.setattr(matching, compute_name, counted)
+    def fit_every_time(cache, *args, **kwargs):
+        return matching._fit_ridge_uncached(*args, **kwargs)
+
+    monkeypatch.setattr(matching, "_fit_ridge_uncached", counted)
     results, evidence, computations = [], [], []
-    for name, score in [("reference", getattr(_score, "__wrapped__", _score)), ("cached", _score)]:
+    for name in ("reference", "cached"):
         directory = tmp_path / name
         directory.mkdir()
         ledger = RetentionLedger(directory / "retention.sqlite", "cache-control",
                                  "matched_group_support_minus_normalized_residual")
-        calls = 0
-        rows, counts = score(points, tracks, events, measurements, budget, settings, {},
-                             ledger=ledger, stage="coarse:point")
+        inputs.clear()
+        with monkeypatch.context() as patch:
+            if name == "reference":
+                patch.setattr(matching._RidgeFitCache, "fit", fit_every_time)
+            rows, counts = _score(points, tracks, events, measurements, budget, settings, {},
+                                  start_window=(origin - 30, origin + 30), ledger=ledger, stage="coarse:point")
         results.append((rows, counts))
         evidence.append(ledger.evidence(rows, complete=True, spacing_m=250, refine_spacing_m=250,
-                                        max_event_groups=6, expected_stages={"coarse": 1}))
-        computations.append(calls)
+                                        max_event_groups=len(events), expected_stages={"coarse": 1}))
+        computations.append(list(inputs))
     assert results[0] == results[1]
     assert evidence[0] == evidence[1]
     rows, counts = results[1]
-    assert counts["candidates"] == 63 and counts["unclassified_score_candidates"] == 0
-    assert len(rows) == 5 and len(rows[0]["event_indices"]) == 6
-    assert evidence[1]["complete"] and evidence[1]["evaluated_modes"] == 63
-    assert evidence[1]["discarded_count"] == 58
-    assert computations == [384, 6]
+    assert counts["candidates"] == 11 and len(rows) == 5 and len(rows[0]["event_indices"]) == 3
+    assert evidence[1]["complete"] and evidence[1]["discarded_count"] > 0
+    uncached, cached = computations
+    assert len(uncached) > len(set(uncached))
+    # Every distinct fit is computed exactly once.
+    assert sorted(cached) == sorted(set(uncached))
 
 
 def fit_inputs(tmp_path):

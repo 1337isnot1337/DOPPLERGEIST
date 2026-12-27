@@ -13,6 +13,7 @@ from dopplergeist.geometry import ecef
 from dopplergeist.matching import (_fit_ridge_uncached, _frequency_scale,
                                    batch_acoustic_trials, prepare_events)
 from dopplergeist.search import filter_association_event
+from test_real_batch_ridge import clock_options
 
 
 def test_real_ridge_rejections_have_supported_failing_witnesses():
@@ -34,11 +35,14 @@ def test_real_ridge_rejections_have_supported_failing_witnesses():
         for row in rows.itertuples():
             track = tracks.get(row.flight_id)
             if track is None:
-                unsupported += 3
+                unsupported += 4
                 continue
             # These are candidate shared clocks for the same recorded event;
             # this diagnostic does not supply a location to the automatic run.
-            starts = row.receive_time-event["cpa_receive_s"] + np.array([-2.5, 0., 2.5])
+            # At the last one the aircraft's record ends while the event is heard.
+            record_end = track.time[-1] + np.linalg.norm(track.xyz[-1]-observer)/343.
+            starts = np.append(row.receive_time-event["cpa_receive_s"] + np.array([-2.5, 0., 2.5]),
+                               record_end - (event["start_s"]+event["end_s"])/2)
             batch = batch_acoustic_trials([track], [measurement], observer, starts)[0]
             if batch is None:
                 unsupported += len(starts)
@@ -92,21 +96,22 @@ def test_real_candidate_scores_match_full_fits_with_screening(monkeypatch):
     fixture = json.loads(Path(source).read_text())
     events, measurements = prepare_events(fixture["events"])
     candidates, _ = matching.association_candidates(pd.DataFrame(fixture["cpa_rows"]), events,
-                                                     max_candidates=20000)
-    chosen = sorted(random.Random(20261103).sample(range(len(candidates)), 20))
+                                                     max_candidates=20000, **clock_options(fixture))
+    chosen = sorted(random.Random(20261103).sample(range(len(candidates)), 100))
     tracks = {track.id: track for track in FlightIndex(fixture["real_index"]).query(
         fixture["query_bounds"], fixture["query_time_s"])}
-    point = SimpleNamespace(**fixture["point"], x=0., y=0.)
+    point = SimpleNamespace(**{"x": 0., "y": 0., **fixture["point"]})
 
     current_first_measurement = None
 
     @matching._cache_ridge_fits
-    def run():
+    def run(prepare=False):
         nonlocal current_first_measurement
+        inputs = matching._prepare_score_inputs(events, measurements) if prepare else (events, measurements)
         rows = []
         for i in chosen:
             current_first_measurement = measurements[candidates[i]["event_indices"][0]]
-            rows.append(score_candidate(candidates[i], point, tracks, events, measurements,
+            rows.append(score_candidate(candidates[i], point, tracks, *inputs,
                                         mode="robust_ridge", score_floor=0.0))
         return rows
 
@@ -138,8 +143,11 @@ def test_real_candidate_scores_match_full_fits_with_screening(monkeypatch):
         patch.setattr(screen, "ridge_trial_rejections", checked)
         screened = run()
     assert witnessed > 0 and later_witnessed > 0
-    for before, after in zip(baseline, screened):
-        before, after = dict(before), dict(after)
-        before.pop("scoring_assessment", None)
-        after.pop("scoring_assessment", None)
-        assert json.dumps(before, sort_keys=True, allow_nan=True) == json.dumps(after, sort_keys=True, allow_nan=True)
+
+    def results(rows):
+        return [json.dumps({key: value for key, value in row.items() if key != "scoring_assessment"},
+                           sort_keys=True, allow_nan=True) for row in rows]
+
+    assert results(screened) == results(baseline)
+    # The search prepares its inputs, which screens all clock trials in native code.
+    assert results(run(prepare=True)) == results(baseline)

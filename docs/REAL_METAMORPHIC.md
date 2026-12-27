@@ -220,6 +220,25 @@ were evaluated; accepted-location invariance did not pass or fail. Independent
 truth errors remain unevaluated. The regional, source-informed inputs and
 incomplete historical coverage leave issue #61's national gate open.
 
+### Distance from the listed camera
+
+Measured on 22 December 2026 from the saved coordinates of each leading candidate to the
+[listed platform](https://app.osprey-watch.org/nest/3916) at 40.8766, -73.5247. The listing
+is rounded and not surveyed. The search box (3.4 by 3.3 km) and the 20-second start window came
+from the earlier result on this recording, so this is not an independent accuracy test.
+
+| Arm | Distance (m) |
+| --- | ---: |
+| Baseline | 147 |
+| 64 kb/s | 101 |
+| 192 kb/s | 147 |
+| 44.1 kHz | 2,043 |
+| −6 dB | 147 |
+| Identical stereo | 149 |
+| 17.25-second leading silence | 239 |
+| 60/30-second discovery chunks | 173 |
+| 180/60-second discovery chunks | 175 |
+
 ### Memory instrumentation correction
 
 The original descendant-RSS sampler could not traverse this environment's

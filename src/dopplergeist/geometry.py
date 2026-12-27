@@ -449,9 +449,37 @@ class Track:
             raise AcousticSupportError(self.id, "non_monotone_arrival")
         remaining_correction = (tau-t+distance/c)/arrival_derivative
         tolerance = np.maximum(1e-7, 4*np.abs(np.spacing(t)))
-        if np.any(supported & (~np.isfinite(remaining_correction) | (np.abs(remaining_correction) > tolerance))):
-            raise AcousticSupportError(self.id, "emission_solver_not_converged")
+        failed = supported & (~np.isfinite(remaining_correction) | (np.abs(remaining_correction) > tolerance))
+        if np.any(failed):
+            tau = np.array(tau)
+            tau[failed] = self._bracketed_emission(t[failed], observer, c)
+            position, velocity = self._position_velocity(tau)
+            delta = position - observer
+            distance = np.linalg.norm(delta, axis=-1)
+            radial = np.sum(delta * velocity, axis=-1) / distance
+            arrival_derivative = 1+radial/c
+            remaining_correction = (tau-t+distance/c)/arrival_derivative
+            if not np.all((arrival_derivative > 0) & (np.abs(remaining_correction) <= tolerance) | ~failed):
+                raise AcousticSupportError(self.id, "emission_solver_not_converged")
+            factor = c / (c + radial)
         return tuple(np.where(supported, a, np.nan) for a in (factor, tau, distance))
+
+    def _bracketed_emission(self, receive_time, observer, c):
+        """Bisect for emission times at which Newton's method did not settle.
+
+        On a strongly curved track Newton's steps can alternate between two
+        points for ever, although the aircraft stays subsonic and the arrival
+        time therefore has exactly one emission time. The track's ends bracket it.
+        """
+        lower = np.full(receive_time.shape, self.time[0])
+        upper = np.full(receive_time.shape, self.time[-1])
+        for _ in range(64):
+            middle = lower+(upper-lower)/2
+            if np.all((middle == lower) | (middle == upper)):
+                break
+            late = middle+np.linalg.norm(self.position(middle)-observer, axis=-1)/c > receive_time
+            lower, upper = np.where(late, lower, middle), np.where(late, middle, upper)
+        return lower+(upper-lower)/2
 
     def closest_approaches(self, observer, max_distance=np.inf, c=343.0, step=2.0):
         """All interior local 3-D minima, including repeated passes by one flight."""

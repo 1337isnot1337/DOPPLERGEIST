@@ -13,7 +13,7 @@ import pytest
 from numpy.testing import assert_allclose
 from pyproj import Transformer
 
-from dopplergeist.tracks import adsblol_frame, load_tracks
+from dopplergeist.tracks import _segment_velocity, adsblol_frame, load_tracks
 
 
 EPOCH = 1_790_000_000.0
@@ -73,14 +73,22 @@ def _write_trace(tmp_path, trace, compressed=False):
     return path
 
 
+@pytest.fixture
+def types(tmp_path):
+    """Aircraft of unknown type are left out, so the loader needs a type table."""
+    path = tmp_path / "types.csv"
+    path.write_text("designator,engine_type\nC172,Piston\n")
+    return path
+
+
 def _assert_linear_track(track, origin, velocity):
     sample_times = np.unique(np.r_[track.time, (track.time[:-1] + track.time[1:]) / 2])
     expected_positions = origin + (sample_times - track.time[0])[:, None] * velocity
-    # The importer currently rounds knots->m/s to six decimals. Permit that
-    # harmless sub-mm/s difference without permitting zero or invented motion.
+    # The motion estimate treats samples as measurements. Permit its harmless
+    # millimetre differences without permitting zero or invented motion.
     assert_allclose(track.speed_vector(sample_times),
-                    np.broadcast_to(velocity, (len(sample_times), 3)), atol=2e-4, rtol=0)
-    assert_allclose(track.position(sample_times), expected_positions, atol=0.003, rtol=0)
+                    np.broadcast_to(velocity, (len(sample_times), 3)), atol=0.01, rtol=0)
+    assert_allclose(track.position(sample_times), expected_positions, atol=0.03, rtol=0)
 
 
 @pytest.mark.parametrize("fields", NULL_FIELDS)
@@ -100,16 +108,16 @@ def test_adsblol_importer_preserves_unknown_velocity_components(fields):
 
 
 @pytest.mark.parametrize("fields", NULL_FIELDS)
-def test_load_tracks_infers_nullable_trace_velocity_from_positions(tmp_path, fields):
+def test_load_tracks_infers_nullable_trace_velocity_from_positions(tmp_path, fields, types):
     trace = _trace()
     _remove_fields(trace, fields)
-    tracks, report = load_tracks(_write_trace(tmp_path, trace))
+    tracks, report = load_tracks(_write_trace(tmp_path, trace), type_database=types)
     assert report["segments"] == len(tracks) == 1
     _assert_linear_track(tracks[0], ORIGIN, VELOCITY)
 
 
 @pytest.mark.parametrize("suffix", ["csv", "parquet"])
-def test_load_tracks_infers_partial_null_canonical_velocity(tmp_path, suffix):
+def test_load_tracks_infers_partial_null_canonical_velocity(tmp_path, suffix, types):
     frame = adsblol_frame(_trace())
     # Canonical formats must work too; nulls can affect independent components
     # in different rows even when the velocity columns exist for the whole table.
@@ -120,19 +128,20 @@ def test_load_tracks_infers_partial_null_canonical_velocity(tmp_path, suffix):
         frame.to_csv(path, index=False)
     else:
         frame.to_parquet(path, index=False)
-    tracks, _ = load_tracks(path)
+    tracks, _ = load_tracks(path, type_database=types)
     assert len(tracks) == 1
     _assert_linear_track(tracks[0], ORIGIN, VELOCITY)
 
 
-def test_velocity_inference_uses_each_gap_split_segment(tmp_path):
+def test_velocity_inference_uses_each_gap_split_segment(tmp_path, types):
     second_offsets = np.array([130.0, 132.0, 137.0, 143.0, 153.0])
     second_origin = ORIGIN + np.array([5000.0, -4000.0, 3000.0])
     second_velocity = np.array([-40.0, 15.0, -3.0])
     trace = _trace()
     trace["trace"].extend(_trace(second_offsets, second_velocity, second_origin)["trace"])
     _remove_fields(trace, "all")
-    tracks, report = load_tracks(_write_trace(tmp_path, trace, compressed=True), max_gap_s=30.0)
+    tracks, report = load_tracks(_write_trace(tmp_path, trace, compressed=True), max_gap_s=30.0,
+                                 type_database=types)
     assert report["segments"] == len(tracks) == 2
     _assert_linear_track(tracks[0], ORIGIN, VELOCITY)
     _assert_linear_track(tracks[1], second_origin, second_velocity)
@@ -145,19 +154,22 @@ def test_velocity_inference_uses_each_gap_split_segment(tmp_path):
         assert np.isnan(track.speed_vector(middle_of_gap)).all()
 
 
-def test_measured_zero_velocity_is_preserved(tmp_path):
+def _segment_velocity_of(trace):
+    velocity, _ = _segment_velocity(adsblol_frame(trace))
+    return velocity
+
+
+def test_measured_zero_velocity_is_preserved():
     trace = _trace()
-    # A reported stop is a real derivative constraint even when the positions
-    # before/after that knot would give a nonzero finite-difference slope.
+    # A reported stop is a measurement, not a missing value to be inferred.
     row = trace["trace"][2]
     row[4], row[5], row[7], row[11] = 0.0, None, 0.0, None
     frame = adsblol_frame(trace)
     assert_allclose(frame.loc[2, ["east_mps", "north_mps", "up_mps"]].to_numpy(dtype=float), 0.0)
-    tracks, _ = load_tracks(_write_trace(tmp_path, trace))
-    assert_allclose(tracks[0].speed_vector(EPOCH + row[0]), 0.0, atol=1e-12)
+    assert_allclose(_segment_velocity_of(trace)[2], 0.0, atol=1e-12)
 
 
-def test_missing_horizontal_velocity_keeps_measured_zero_climb(tmp_path):
+def test_missing_horizontal_velocity_keeps_measured_zero_climb():
     trace = _trace()
     row = trace["trace"][2]
     row[4] = row[5] = None
@@ -165,16 +177,23 @@ def test_missing_horizontal_velocity_keeps_measured_zero_climb(tmp_path):
     basis = _enu_basis(row[1], row[2])
     expected_enu = basis @ VELOCITY
     expected_enu[2] = 0.0
-    tracks, _ = load_tracks(_write_trace(tmp_path, trace))
-    assert_allclose(tracks[0].speed_vector(EPOCH + row[0]), basis.T @ expected_enu, atol=2e-4, rtol=0)
+    assert_allclose(_segment_velocity_of(trace)[2], basis.T @ expected_enu, atol=2e-4, rtol=0)
 
 
-def test_missing_climb_keeps_measured_zero_horizontal_velocity(tmp_path):
+def test_missing_climb_keeps_measured_zero_horizontal_velocity():
     trace = _trace()
     row = trace["trace"][2]
     row[4], row[5], row[7], row[11] = 0.0, None, None, None
     basis = _enu_basis(row[1], row[2])
     expected_enu = basis @ VELOCITY
     expected_enu[:2] = 0.0
-    tracks, _ = load_tracks(_write_trace(tmp_path, trace))
-    assert_allclose(tracks[0].speed_vector(EPOCH + row[0]), basis.T @ expected_enu, atol=2e-4, rtol=0)
+    assert_allclose(_segment_velocity_of(trace)[2], basis.T @ expected_enu, atol=2e-4, rtol=0)
+
+
+def test_one_false_stop_does_not_stop_a_moving_aircraft(tmp_path, types):
+    trace = _trace()
+    row = trace["trace"][2]
+    row[4], row[5], row[7], row[11] = 0.0, None, 0.0, None
+    tracks, _ = load_tracks(_write_trace(tmp_path, trace), type_database=types)
+    # All positions and the other five reports agree on 85 m/s.
+    assert_allclose(tracks[0].speed_vector(tracks[0].time), np.broadcast_to(VELOCITY, (6, 3)), atol=1.0, rtol=0)

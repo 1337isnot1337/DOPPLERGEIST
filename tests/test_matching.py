@@ -11,6 +11,10 @@ from dopplergeist.search import event_score, filter_event, pair_candidates, scor
 
 
 class Flyover:
+    # Times before 1970 make the scorer solve each trial on its own, as this
+    # stand-in for a track has no positions to batch.
+    time = np.array([-1.0])
+
     def __init__(self, center=30, support=None):
         self.center, self.support = center, support
 

@@ -18,7 +18,7 @@ With project dependencies, pytest, ffmpeg, ffprobe and GitHub CLI installed:
 python -m pytest -q
 python scripts/ci_checkpoint_replay.py --output results/new-synthetic-replay
 python scripts/restore_ci_checkpoint.py --destination . --receipt results/new-restoration.json
-python scripts/ci_checkpoint_replay.py --output results/new-regional-replay --real-config data/source/reproduce-local.json
+python scripts/ci_checkpoint_replay.py --output results/new-regional-replay --real-config data/source/reproduce-local.json --types data/source/icao_aircraft_types.json
 ```
 
 Each replay output directory must be new. Restoration refuses to overwrite any

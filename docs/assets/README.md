@@ -45,3 +45,9 @@ explain the inferred reference and the incomplete model assessment.
 its retained aircraft-search scores, using the same USGS / USDA NAIP imagery.
 The [all-aircraft case study](../LIVERMORE_DEMO.md#all-aircraft-archive-mp3-ranking)
 describes the selected map points, inferred reference, and run limitations.
+
+## Two-flyover figure
+
+`two-flyovers-oyster-bay.webp` shows the [two-flyover case](../verification/CLEAN_REPLAY.md): real audio,
+ADSB.lol flight tracks and USGS / USDA NAIP imagery. `scripts/render_two_flyovers.py` lists the
+two image extents. Request each at the same proportions as its extent, or the server widens it.

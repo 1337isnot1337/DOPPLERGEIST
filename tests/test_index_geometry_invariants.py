@@ -8,6 +8,7 @@ import pytest
 
 
 data_access = pytest.importorskip("dopplergeist.data_access")
+from dopplergeist.tracks import _segment_velocity  # noqa: E402
 FlightIndex = data_access.FlightIndex
 
 EPOCH = 1_790_000_000.0
@@ -58,7 +59,7 @@ def _build(path, frame):
     )
 
 
-def test_partial_null_preserves_other_measured_velocity_components(tmp_path):
+def test_partial_null_preserves_other_measured_velocity_components():
     anchor = np.array(TO_ECEF.transform(-100.0, 40.0, 1000.0))
     east, _, _ = _basis(40.0, -100.0)
     relative_time = np.array([0.0, 5.0, 10.0])
@@ -68,15 +69,10 @@ def test_partial_null_preserves_other_measured_velocity_components(tmp_path):
     velocity = (20.0 * relative_time)[:, None] * east
     frame = _frame(xyz, velocity, EPOCH + relative_time, "accelerating")
     frame.loc[1, "up_mps"] = np.nan
-    index = _build(tmp_path / "partial-null.sqlite", frame)
+    inferred, counts = _segment_velocity(frame)
 
-    tracks = list(index.query([-101.0, 39.0, -99.0, 41.0], [EPOCH, EPOCH + 10.0]))
-
-    assert len(tracks) == 1
-    assert_allclose(tracks[0].time, EPOCH + relative_time, rtol=0, atol=0)
-    assert_allclose(
-        tracks[0].speed_vector(EPOCH + relative_time), velocity, rtol=0, atol=1e-6,
-    )
+    assert counts == {"east_mps": 0, "north_mps": 0, "up_mps": 1}
+    assert_allclose(inferred, velocity, rtol=0, atol=1e-6)
 
 
 def test_query_contains_continuous_curve_outside_sampled_coordinate_box(tmp_path):

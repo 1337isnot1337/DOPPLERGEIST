@@ -1,30 +1,72 @@
-"""Retention-cutoff checks replaying actual fitted modes, not generated flyovers."""
+"""The kept list and its cut-off, replayed on rows of real searches."""
 import json
 from pathlib import Path
 
-from dopplergeist.tiled_search import _RetainedScoreFloor, _retained_score_floor
+from dopplergeist.tiled_search import _keep_best, _RetainedScoreFloor, _retained_score_floor, merge_candidates
+
+HERE = Path(__file__).parent / "data"
+KIND = "matched_group_support_minus_normalized_residual"
+FITS = json.loads((HERE / "reference-retention-real.json").read_text())["rows"]
+SEARCH = [{"flight_ids": [flight] * curves, "event_indices": list(range(curves)), "lat": lat, "lon": lon,
+           "score": score, "score_kind": KIND, "core_assessment_complete": True, "recording_start_time_s": 0.0}
+          for flight, curves, lat, lon, score in
+          json.loads((HERE / "real-coarse-rows-n2933a.json").read_text())["rows"]]
 
 
-def test_real_modes_keep_the_kth_distinct_score_under_reordering_and_repetition():
-    rows = json.loads((Path(__file__).parent / 'data/reference-retention-real.json').read_text())['rows']
-    for k in (1, 5, 100):
-        for sequence in (rows, list(reversed(rows)), rows * 3):
-            floor = _RetainedScoreFloor(k)
-            seen = {}
-            for row in sequence:
+def order(row):
+    return -row["score"], row["mode_id"]
+
+
+def test_one_aircraft_cannot_fill_the_list():
+    ranked = merge_candidates(SEARCH, len(SEARCH))
+    best = [max(row["score"] for row in SEARCH if row["flight_ids"] == flight)
+            for flight in {tuple(row["flight_ids"]): row["flight_ids"] for row in SEARCH}.values()]
+    assert len(best) > 1
+    kept = merge_candidates(SEARCH, 2 * len(best))
+    assert len(kept) == 2 * len(best) and kept == [row for row in ranked if row in kept]
+    assert {tuple(row["flight_ids"]) for row in kept} == {tuple(row["flight_ids"]) for row in SEARCH}
+    assert set(best) <= {row["score"] for row in kept}
+    assert kept[0] == ranked[0] == merge_candidates(SEARCH, 1)[0]
+
+
+def test_merging_in_pieces_keeps_the_same_rows():
+    for rows in (SEARCH, FITS):
+        for top_k in (1, 2, 3, 5, 8, 20):
+            whole = merge_candidates(rows, top_k)
+            for size in (1, 4, 7):
+                for sequence in (rows, rows[::-1]):
+                    kept = []
+                    for start in range(0, len(sequence), size):
+                        kept = merge_candidates(kept + sequence[start:start + size], top_k)
+                    assert kept == whole
+
+
+def test_a_row_below_the_cut_off_never_enters_the_list():
+    for rows in (SEARCH, FITS):
+        for top_k in (1, 2, 3, 5, 8, 20):
+            floor, seen = _RetainedScoreFloor(top_k), []
+            for row in rows[::-1] + rows:
+                limit = floor.value(row)
+                kept = merge_candidates(seen + [row], top_k)
+                if row["score"] < limit:
+                    assert not any(other is row for other in kept)
+                # The cut-off is exact: any better row does enter.
+                better = sorted([dict(row, mode_id="better", score=limit + 1e-9), *merge_candidates(seen, top_k)], key=order)
+                assert any(other["mode_id"] == "better" for other in _keep_best(better, top_k))
+                seen.append(row)
                 floor.observe(dict(row))
-                seen[row['mode_id']] = max(row['score'], seen.get(row['mode_id'], -float('inf')))
-                expected = sorted(seen.values(), reverse=True)[k-1] if len(seen) >= k else None
-                assert floor.value == expected
-                assert len(floor.scores) <= k
+                assert floor.floors == _retained_score_floor(kept, top_k)
+                assert len(floor.kept) == len(kept)
 
 
-def test_global_floor_requires_the_retained_mode_count():
-    rows = json.loads((Path(__file__).parent / 'data/reference-retention-real.json').read_text())['rows']
-    assert _retained_score_floor(rows, len(rows)) == min(row['score'] for row in rows)
-    assert _retained_score_floor(rows, 100) is None
-    global_floor = _retained_score_floor(rows, len(rows))
-    local = _RetainedScoreFloor(len(rows), global_floor)
-    for row in rows:
-        local.observe(dict(row))
-        assert local.value >= global_floor
+def test_the_list_so_far_sets_the_first_cut_off():
+    kept = merge_candidates(SEARCH, 8)
+    assert _retained_score_floor(kept, 9) is None
+    initial = _retained_score_floor(kept, 8)
+    assert initial == json.loads(json.dumps(initial))
+    floor = _RetainedScoreFloor(8, initial)
+    for row in SEARCH:
+        assert floor.value(row) >= initial.get(row["flight_ids"][0], initial[""])
+        floor.observe(dict(row))
+    unfinished = [dict(kept[0], core_assessment_complete=False), *kept[1:]]
+    assert _retained_score_floor(unfinished, 8) is None

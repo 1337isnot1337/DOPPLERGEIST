@@ -13,7 +13,7 @@ validated. To build from a repository checkout instead:
 docker build --tag dopplergeist:local .
 ```
 
-The multi-stage image builds the four native extensions with GCC. The runtime
+The multi-stage image builds the seven native extensions with GCC. The runtime
 contains Python 3.12, FFmpeg, the installed Python dependencies and browser assets.
 It runs as UID/GID `10001`, with the repository license and bundled notices
 preserved in the installed package. Recordings, jobs, caches and historical
@@ -60,7 +60,7 @@ after the image name in the `docker run` command above:
 serve --host 0.0.0.0 --port 8765 --jobs /data/jobs --online --max-runtime 14400
 ```
 
-Downloads can require hours and tens of gigabytes. The default upload limit is
+Each day of flights takes about 5 GB, and its first search can take an hour. The default upload limit is
 100 MiB; add `--max-upload-mb 250`, for example, when a larger recording is needed.
 The [local workflow](PRODUCT.md) explains timing evidence and search limits.
 
@@ -98,9 +98,9 @@ name. A mapping such as `8876:8765` will not pass the existing Host check.
 
 The Docker workflow publishes `ghcr.io/1337isnot1337/dopplergeist` after the image
 passes its runtime, HTTP, license and volume checks. A separate publishing job
-loads that validated image and checks its image ID before pushing it to GHCR.
-The image is transferred within the same workflow run; publication uses that
-image without rebuilding it.
+checks that image's ID, manifest digest and layers, then uploads the same files to
+GHCR and confirms that each tag has the tested digest. The image is transferred
+within the same workflow run; publication uses that image without rebuilding it.
 
 | Tag | Source |
 | --- | --- |
@@ -142,5 +142,9 @@ libraries, packaged browser assets and licenses. It checks actual HTTP access
 through a bridge-published loopback port, the existing Host/Origin checks, clean
 shutdown, and non-root writes that persist across containers in both volumes.
 These checks generate no audio, flight tracks or scientific job results.
+Pull requests start from image layers saved by an earlier push to `main`, at most
+once a week and only for the same Dockerfile, dependency list and Docker version.
+Every push to `main`, tag or manual run builds all layers again, so published images
+never contain saved ones.
 Publication eligibility and tag rules are also checked with
 `python -m unittest discover -s tests -p test_container_publish_metadata.py`.
