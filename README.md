@@ -101,7 +101,7 @@ The [interactive demo](https://itsdavis.com/DOPPLERGEIST/how-it-works.html) lets
 
 We used all of these recordings during development, so expect worse on a new one. The program also has its own [test for a confirmed location](docs/CONFIDENCE.md), and no real recording has passed it yet. Until one does, every answer is a ranked list marked "inconclusive".
 
-It works best with two or more propeller planes, a start time you know to within minutes and a search area the size of a city. Jets and aircraft of unknown type are left out.
+It works best with two or more propeller planes, a start time you know to within seconds and a search area the size of a city. On the 17 Livermore recordings, 12 first places were within 1 km when the start time was known to 5 seconds, and [5 when it was known to 1 minute](benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be). Jets and aircraft of unknown type are left out.
 
 ## Questions
 

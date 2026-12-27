@@ -177,6 +177,7 @@ Monitor it with `job --watch` and the service's `--jobs` directory. Without
 that no service currently owns its lock.
 
 The UTC window bounds the recording start, not the event occurrence or upload.
+Keep it as short as you can defend: with one flyover, a minute already lets [wrong places fit](../benchmarks/LIVERMORE.md#how-exact-the-start-time-has-to-be).
 Missing time is a required-input result. Scores are ranking statistics, not
 probabilities. Sensitivity radii must not be described as calibrated confidence.
 An inconclusive result may retain candidate hypotheses for inspection. The first
