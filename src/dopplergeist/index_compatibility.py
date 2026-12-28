@@ -3,6 +3,11 @@
 # Listed source revisions have been checked against recorded observations;
 # unlisted edits disable the prepared-track fast path.
 PREPARED_DATA_ACCESS_EQUIVALENCE = {
+    # Archive grouping, ordered preparation and file identity checks change
+    # neither the decoder nor the numeric track format.
+    "ce99b6aa61f2b9d69655b3ff2258cbee62837c7847c60567affa5a582ea1f398": (
+        "f7f3dce87a141eb12f6469ba7976f23339a74cce8309d4f8c05ce5ac4b9d9e66",
+    ),
     # Overview selection changes which traces reach the decoder. Daily indices
     # from this revision contain the same normalized segments and prepared bytes.
     "fa9928c44bd54dc6c3608d5ecfd90364a777bc95dbb9dc0b0cb58164ebce8a01": (
