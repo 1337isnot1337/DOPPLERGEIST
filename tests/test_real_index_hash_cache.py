@@ -106,28 +106,50 @@ def test_real_index_replacement_during_hash_is_rejected(observed_index, monkeypa
 
     def replace_during_hash(stream, algorithm):
         digest = original(stream, algorithm)
-        replacement.replace(observed_index)
+        try:
+            replacement.replace(observed_index)
+        except PermissionError as error:
+            # An open reader can deny the rename itself on Windows.
+            if os.name == "nt" and error.winerror in (5, 32, 33):
+                blocked.append(error)
+            raise
         return digest
 
+    blocked = []
     monkeypatch.setattr(data_access.hashlib, "file_digest", replace_during_hash)
-    with pytest.raises(OSError, match="File changed while hashing"):
+    with pytest.raises(OSError) as failure:
         cached_sha256(observed_index)
+    if blocked:
+        assert failure.value is blocked[0] and replacement.exists()
+    else:
+        assert "File changed while hashing" in str(failure.value)
+    assert not observed_index.with_name(observed_index.name + ".sha256.json").exists()
 
 
-def test_change_during_receipt_hit_rehashes_current_bytes(observed_index, monkeypatch):
-    old_digest = cached_sha256(observed_index)
-    original, calls = Path.stat, 0
+@pytest.mark.parametrize("replace", [False, True])
+def test_change_during_receipt_hit_rehashes_current_bytes(observed_index, monkeypatch, replace):
+    # A separate copy has no SQLite reader left open by the fixture.
+    target = observed_index.with_name("input.sqlite")
+    shutil.copyfile(observed_index, target)
+    old_digest = cached_sha256(target)
+    original, calls = data_access._path_stat_identity, 0
 
-    def stat(path, *args, **kwargs):
+    def identity(path):
         nonlocal calls
-        if path == observed_index:
+        if path == target:
             calls += 1
             if calls == 2:
-                with observed_index.open("ab") as changed:
-                    changed.write(b"\0")
-        return original(path, *args, **kwargs)
+                changed = target
+                if replace:
+                    changed = target.with_name("replacement.sqlite")
+                    shutil.copyfile(target, changed)
+                with changed.open("ab") as stream:
+                    stream.write(b"\0")
+                if replace:
+                    changed.replace(target)
+        return original(path)
 
-    monkeypatch.setattr(Path, "stat", stat)
-    current = cached_sha256(observed_index)
+    monkeypatch.setattr(data_access, "_path_stat_identity", identity)
+    current = cached_sha256(target)
     assert current != old_digest
-    assert current == sha256(observed_index)
+    assert current == sha256(target)

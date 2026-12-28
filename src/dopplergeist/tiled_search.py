@@ -40,8 +40,9 @@ def _verified_terrain_hash(path, cache):
     path = Path(path)
 
     def identity():
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        # Use the same stat fields as the index digest cache on Windows.
+        from .data_access import _path_stat_identity
+        return tuple(_path_stat_identity(path))
 
     before = identity()
     entry = cache.get(path)
