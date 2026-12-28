@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "_native_simd.h"
+
 #define SCREEN_SAMPLES 48
 
 /* NumPy reduces the contiguous weight vector and singleton trial rows with
@@ -153,6 +155,10 @@ bound_row(const double *factor, const double *emission, Py_ssize_t full_count,
     return isfinite(*lower);
 }
 
+#if DG_HAVE_AVX2_TARGET
+#include "_screen_avx.h"
+#endif
+
 static PyObject *
 loss_lower_bounds(PyObject *self, PyObject *args)
 {
@@ -182,13 +188,13 @@ loss_lower_bounds(PyObject *self, PyObject *args)
     const double *factors = views[3].buf, *emissions = views[4].buf;
     Py_ssize_t distinct_count = 0;
     for (Py_ssize_t j = 0; j < full_count; ++j) {
-        if (!isfinite(times[j]) || !isfinite(ridge[j]) || !isfinite(weight[j]) ||
+        if (!dg_finite(times[j]) || !dg_finite(ridge[j]) || !dg_finite(weight[j]) ||
             weight[j] <= 0.0 || (j > 0 && times[j] < times[j - 1])) goto unsupported;
         if (j == 0 || times[j] != times[j - 1]) ++distinct_count;
     }
     if (distinct_count < 3) goto unsupported;
     double weight_sum = 0.0 + pairwise_sum(weight, full_count);
-    if (!isfinite(weight_sum) || weight_sum <= 0.0) goto unsupported;
+    if (!dg_finite(weight_sum) || weight_sum <= 0.0) goto unsupported;
     Py_ssize_t count = distinct_count < SCREEN_SAMPLES ? distinct_count : SCREEN_SAMPLES;
     Py_ssize_t selected[SCREEN_SAMPLES];
     double step = (double)(distinct_count - 1) / (double)(count - 1);
@@ -226,16 +232,32 @@ loss_lower_bounds(PyObject *self, PyObject *args)
     for (Py_ssize_t row = 0; row < rows; ++row) {
         const double *factor = factors + row * full_count;
         const double *emission = emissions + row * full_count;
+        /* Last sample frequently lacks support. Still check every sample
+         * before admitting any complete row to the original bound. */
+        if (!dg_finite(factor[full_count - 1]) || factor[full_count - 1] <= 0.0 ||
+            !dg_finite(emission[full_count - 1])) continue;
         int complete = 1;
-        for (Py_ssize_t j = 0; j < full_count; ++j) {
-            if (!isfinite(factor[j]) || factor[j] <= 0.0 || !isfinite(emission[j])) {
+        for (Py_ssize_t j = 0; j < full_count - 1; ++j) {
+            if (!dg_finite(factor[j]) || factor[j] <= 0.0 || !dg_finite(emission[j])) {
                 complete = 0;
                 break;
             }
         }
         if (complete) active[active_count++] = row;
     }
-    for (Py_ssize_t k = 0; k < active_count; ++k) {
+    Py_ssize_t first_scalar = 0;
+#if DG_HAVE_AVX2_TARGET
+    if (active_count >= 4 && FLT_EVAL_METHOD == 0 && fegetround() == FE_TONEAREST &&
+        DG_AVX2_AVAILABLE()) {
+        for (; first_scalar + 4 <= active_count; first_scalar += 4) {
+            if (!dg_bound4(factors, emissions, full_count, active + first_scalar,
+                          ridge, weight, selected, count, sigma, fraction, high,
+                          weight_sum, lower + first_scalar)) break;
+            memset(valid + first_scalar, 1, 4);
+        }
+    }
+#endif
+    for (Py_ssize_t k = first_scalar; k < active_count; ++k) {
         Py_ssize_t row = active[k];
         if (!bound_row(factors + row * full_count, emissions + row * full_count,
                        full_count, ridge, weight, selected, count, active_count == 1,
@@ -306,7 +328,7 @@ apply_trial_decisions(PyObject *self, PyObject *args)
         double bound;
         memcpy(&row, active + i * sizeof(Py_ssize_t), sizeof(row));
         memcpy(&bound, lower + i * sizeof(double), sizeof(bound));
-        if (row <= previous || row >= rows || valid[i] > 1 || !isfinite(bound) || bound < 0.0)
+        if (row <= previous || row >= rows || valid[i] > 1 || !dg_finite(bound) || bound < 0.0)
             goto unsupported;
         previous = row;
     }

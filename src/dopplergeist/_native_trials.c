@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "_native_simd.h"
+
 /* Private packed core evidence. Keep in step with native_ridge_batch.py. */
 #define WIDTH 14
 #define STATUS 0
@@ -224,7 +226,7 @@ screen(PyObject *self, PyObject *args)
             state->state[i] = PRUNED;
             state->upper[i] = -INFINITY;
             ++state->rejected_count;
-        } else if (isfinite(ceilings[i])) {
+        } else if (dg_finite(ceilings[i])) {
             state->state[i] = PRUNED;
             state->upper[i] = ceilings[i];
             ++state->floor_count;
@@ -247,9 +249,9 @@ done:
 static int
 event_reason(const double *fit, const double *settings)
 {
-    if (!isfinite(fit[SUPPORT]) || fit[SUPPORT] != 1.0) return REASON_INCOMPLETE;
+    if (!dg_finite(fit[SUPPORT]) || fit[SUPPORT] != 1.0) return REASON_INCOMPLETE;
     for (int j = SCORE; j <= OUTLIER; ++j)
-        if (!isfinite(fit[j])) return REASON_NONFINITE;
+        if (!dg_finite(fit[j])) return REASON_NONFINITE;
     if (fit[INDEPENDENT_COUNT] < 1 || fit[INDEPENDENT_COUNT] > fit[SAMPLE_COUNT] ||
         fit[SAMPLE_COUNT] < 10 || fit[SPAN] <= 0.0 || fit[CAP] < 0.0 || fit[RMSE] < 0.0 ||
         !(0.0 <= fit[OUTLIER] && fit[OUTLIER] <= 1.0) || fit[F0] <= 0.0 || fit[SCORE] > 0.0)
@@ -279,7 +281,7 @@ packed_row_supported(const double *fit)
         return fit[SCORE] == -INFINITY && isnan(fit[F0]) && fit[SUPPORT] == 0.0;
     if (fit[STATUS] != 1.0 || !(fit[DRIFT_AT_BOUND] == 0.0 || fit[DRIFT_AT_BOUND] == 1.0)) return 0;
     for (int j = SAMPLE_COUNT; j <= INDEPENDENT_COUNT; ++j) {
-        if (!isfinite(fit[j]) || fabs(fit[j]) > 9007199254740991.0 || trunc(fit[j]) != fit[j])
+        if (!dg_finite(fit[j]) || fabs(fit[j]) > 9007199254740991.0 || trunc(fit[j]) != fit[j])
             return 0;
     }
     return 1;
@@ -394,14 +396,14 @@ summarize(PyObject *self, PyObject *capsule)
                 const double *fit = state->fits + (i * state->trials + row) * WIDTH;
                 double score = fit[SCORE], loss = -score, limit = state->settings[i * 4 + 3];
                 ordered_sum_add(&residual_sum, score);
-                if (!isfinite(loss) || loss > limit) supported = 0;
-                if (isfinite(loss) && loss <= limit)
+                if (!dg_finite(loss) || loss > limit) supported = 0;
+                if (dg_finite(loss) && loss <= limit)
                     ordered_sum_add(&score_sum, 1.0 - loss / limit);
             }
             double residual = ordered_sum_finish(residual_sum);
             double score = state->association ? (supported ? ordered_sum_finish(score_sum) : -INFINITY) : residual;
             int reason = state->reason[row];
-            if (!reason && !isfinite(residual)) reason = REASON_RESIDUAL;
+            if (!reason && !dg_finite(residual)) reason = REASON_RESIDUAL;
             if (reason) {
                 ++unknown;
                 reasons |= 1ULL << reason;
@@ -421,7 +423,7 @@ summarize(PyObject *self, PyObject *capsule)
         if (!isnan(upper)) {
             ++bounded;
             if (upper == -INFINITY) ++bounded_rejections;
-            else if (isfinite(upper) && upper > maximum) maximum = upper;
+            else if (dg_finite(upper) && upper > maximum) maximum = upper;
         }
     }
     PyObject *best_rows = NULL, *pruned_bounds = NULL, *upper_object = NULL, *result = NULL;

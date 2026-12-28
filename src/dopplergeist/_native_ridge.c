@@ -7,19 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define DG_HAVE_SSE2 1
-#else
-#define DG_HAVE_SSE2 0
-#endif
-
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
-#include <immintrin.h>
-#define DG_HAVE_AVX2_TARGET 1
-#else
-#define DG_HAVE_AVX2_TARGET 0
-#endif
+#include "_native_simd.h"
 
 typedef struct {
     PyObject *validation_keys[17];
@@ -84,6 +72,23 @@ pairwise_sum(const double *values, Py_ssize_t count)
         return result;
     }
     if (count <= 128) {
+#if DG_HAVE_SSE2 && FLT_EVAL_METHOD == 0
+        /* Exact NumPy reduction tree. Each lane keeps its own column sum.
+         * Form adjacent pairs after the eighth-column accumulation. */
+        __m128d a = _mm_loadu_pd(values), b = _mm_loadu_pd(values + 2);
+        __m128d c = _mm_loadu_pd(values + 4), d = _mm_loadu_pd(values + 6);
+        Py_ssize_t i = 8;
+        for (; i + 8 <= count; i += 8) {
+            a = _mm_add_pd(a, _mm_loadu_pd(values + i));
+            b = _mm_add_pd(b, _mm_loadu_pd(values + i + 2));
+            c = _mm_add_pd(c, _mm_loadu_pd(values + i + 4));
+            d = _mm_add_pd(d, _mm_loadu_pd(values + i + 6));
+        }
+        __m128d ab = _mm_add_pd(_mm_unpacklo_pd(a, b), _mm_unpackhi_pd(a, b));
+        __m128d cd = _mm_add_pd(_mm_unpacklo_pd(c, d), _mm_unpackhi_pd(c, d));
+        __m128d halves = _mm_add_pd(_mm_unpacklo_pd(ab, cd), _mm_unpackhi_pd(ab, cd));
+        double result = _mm_cvtsd_f64(_mm_add_sd(halves, _mm_unpackhi_pd(halves, halves)));
+#else
         double r0 = values[0], r1 = values[1], r2 = values[2], r3 = values[3];
         double r4 = values[4], r5 = values[5], r6 = values[6], r7 = values[7];
         Py_ssize_t i = 8;
@@ -94,6 +99,7 @@ pairwise_sum(const double *values, Py_ssize_t count)
             r6 += values[i + 6]; r7 += values[i + 7];
         }
         double result = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+#endif
         for (; i < count; ++i) result += values[i];
         return result;
     }
@@ -168,11 +174,16 @@ scalar_square(double value)
 #undef DG_GT
 
 #if DG_HAVE_AVX2_TARGET
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable:4752)  /* AVX2 guarded by the runtime check in fit_row. */
+#endif
+#include "_ridge_sums.h"
 #define DG_SOURCE_FIT source_fit_avx2
 #define DG_FIT_ROW fit_row_avx2
 #define DG_VALUE(view, index) (((const double *)(view)->buf)[index])
 #define DG_SIMD 1
-#define DG_TARGET __attribute__((target("avx2")))
+#define DG_TARGET DG_AVX2_DISPATCH
 #define DG_VECTOR __m256d
 #define DG_LANES 4
 #define DG_LOAD _mm256_loadu_pd
@@ -209,7 +220,9 @@ scalar_square(double value)
 #undef DG_MASK
 #undef DG_LE
 #undef DG_GT
-
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #endif
 
 static int
@@ -222,7 +235,7 @@ fit_row(const Py_buffer *views, Py_ssize_t count, double lower, double upper,
         contiguous = views[i].strides[0] == (Py_ssize_t)sizeof(double) &&
                      (uintptr_t)views[i].buf % sizeof(double) == 0;
 #if DG_HAVE_AVX2_TARGET
-    if (contiguous && __builtin_cpu_supports("avx2"))
+    if (contiguous && DG_AVX2_AVAILABLE())
         return fit_row_avx2(views, count, lower, upper, cap, sigma,
                             independent_samples, effective, output, work);
 #endif
@@ -578,17 +591,17 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
     Py_BEGIN_ALLOW_THREADS
     for (Py_ssize_t j = 0; j < count; ++j) {
         weight[j] = at(&views[3], j);
-        if (!isfinite(weight[j]) || weight[j] <= 0.0 || !isfinite(at(&views[2], j))) {
+        if (!dg_finite(weight[j]) || weight[j] <= 0.0 || !dg_finite(at(&views[2], j))) {
             valid = 0;
             break;
         }
     }
     double weight_sum = valid ? 0.0 + pairwise_sum(weight, count) : NAN;
-    if (!isfinite(weight_sum) || weight_sum <= 0.0) valid = 0;
+    if (!dg_finite(weight_sum) || weight_sum <= 0.0) valid = 0;
     if (valid) {
         for (Py_ssize_t j = 0; j < count; ++j) {
             weight[j] = (weight[j] * (double)independent_samples) / weight_sum;
-            if (!isfinite(weight[j]) || weight[j] <= 0.0) {
+            if (!dg_finite(weight[j]) || weight[j] <= 0.0) {
                 valid = 0;
                 break;
             }
@@ -600,13 +613,19 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
         double packed[ACOUSTIC_FIT_COLUMNS];
         for (int k = 0; k < ACOUSTIC_FIT_COLUMNS; ++k) packed[k] = NAN;
         packed[0] = -1.0;
-        int incomplete = 0, positive = 1;
+        /* A nonfinite value at either endpoint is conclusive. The full
+         * scan still checks the interior, all extrema and factor signs. */
+        double last_factor, last_emission;
+        memcpy(&last_factor, factor_row + (count - 1) * sizeof(double), sizeof(double));
+        memcpy(&last_emission, emission_row + (count - 1) * sizeof(double), sizeof(double));
+        int incomplete = !dg_finite(last_factor) || !dg_finite(last_emission);
+        int positive = 1;
         double minimum = INFINITY, maximum = -INFINITY;
-        for (Py_ssize_t j = 0; j < count; ++j) {
+        for (Py_ssize_t j = 0; !incomplete && j < count; ++j) {
             double factor, emitted;
             memcpy(&factor, factor_row + j * sizeof(double), sizeof(double));
             memcpy(&emitted, emission_row + j * sizeof(double), sizeof(double));
-            if (!isfinite(factor) || !isfinite(emitted)) {
+            if (!dg_finite(factor) || !dg_finite(emitted)) {
                 incomplete = 1;
                 break;
             }
@@ -629,7 +648,7 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
             double span = maximum - minimum;
             if (span < 1e-9) span = 1e-9;
             double reference = (minimum + maximum) / 2.0;
-            if (!isfinite(span) || !isfinite(reference)) {
+            if (!dg_finite(span) || !dg_finite(reference)) {
                 valid = 0;
                 break;
             }
@@ -641,7 +660,7 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
                 u[j] = (emitted - reference) / span;
                 median_values[j] = at(&views[2], j) / factor;
                 zero_ratio |= median_values[j] == 0.0;
-                if (!isfinite(u[j]) || !isfinite(median_values[j])) {
+                if (!dg_finite(u[j]) || !dg_finite(median_values[j])) {
                     valid = 0;
                     break;
                 }
@@ -649,7 +668,7 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
             if (!valid) break;
             double median = finite_row_median(median_values, count, zero_ratio);
             double cap = clip(median, lower, upper) * fraction;
-            if (!isfinite(median) || !isfinite(cap)) {
+            if (!dg_finite(median) || !dg_finite(cap)) {
                 valid = 0;
                 break;
             }
@@ -674,7 +693,7 @@ fit_acoustic_batch(PyObject *self, PyObject *args)
             packed[11] = (double)independent_samples;
             packed[12] = cap && fabs(numeric[2]) > 0.99 * cap ? 1.0 : 0.0;
             packed[13] = 1.0;
-            if (!isfinite(packed[4])) {
+            if (!dg_finite(packed[4])) {
                 valid = 0;
                 break;
             }

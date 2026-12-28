@@ -826,6 +826,9 @@ def _batched_ridge_trials(tracks, events, measurements, observer, starts, c,
     return outcomes, rejected_count, floor_count
 
 
+_CANONICAL_BATCHED_RIDGE_TRIALS = _batched_ridge_trials
+
+
 def _candidate_observer(lat, lon, height):
     """Reuse the scalar ECEF operation for private, ordinary receiver inputs."""
     from .matching import _NATIVE_RIDGE_ERROR_POLICY, _ridge_fit_cache
@@ -969,13 +972,21 @@ def score_candidate(candidate, point, tracks, events, measurements, mode="bright
     # traversal rather than allocating an unbounded event-by-clock table.
     if (mode == "robust_ridge" and not skip_fits and batches is not None
             and len(shifts) >= 4 and len(shifts) * len(events) <= 4096):
-        batched_trials, dual_pruned, floor_dual_pruned = _batched_ridge_trials(
-            selected_tracks, events, measurements, observer, anchor + shifts, c,
-            lazy_batches if lazy_batches is not None else batches,
-            score_floor if association else None,
-            association and score_floor is not None and time_origin is None,
-            legacy_first_batch and association and score_floor is not None and time_origin is None,
-            packed=True)
+        batch_starts = anchor + shifts
+        if (association and score_floor is None and legacy_first_batch is False
+                and _batched_ridge_trials is _CANONICAL_BATCHED_RIDGE_TRIALS):
+            from . import native_trials
+            if native_trials._try_unpruned_association is native_trials._CANONICAL_UNPRUNED:
+                batched_trials = native_trials._try_unpruned_association(
+                    selected_tracks, events, measurements, observer, batch_starts, c, batches)
+        if batched_trials is None:
+            batched_trials, dual_pruned, floor_dual_pruned = _batched_ridge_trials(
+                selected_tracks, events, measurements, observer, batch_starts, c,
+                lazy_batches if lazy_batches is not None else batches,
+                score_floor if association else None,
+                association and score_floor is not None and time_origin is None,
+                legacy_first_batch and association and score_floor is not None and time_origin is None,
+                packed=True)
         from .native_trials import PackedTrialSummary
 
         if isinstance(batched_trials, PackedTrialSummary):
@@ -1159,4 +1170,3 @@ def rank_candidates(candidates, points, tracks, events, measurements, **kwargs):
         if i and i%100==0:
             print(f"Scored {i}/{len(candidates)} candidates",flush=True)
     return sorted(result,key=lambda r:r["score"],reverse=True)
-

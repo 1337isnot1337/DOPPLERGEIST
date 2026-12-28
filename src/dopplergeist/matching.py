@@ -175,10 +175,20 @@ class _RidgeFitCache:
             self.acoustic_entries.move_to_end(key)
             _, factors, emissions, _ = self.acoustic_entries[key]
             return factors.copy(), emissions.copy()
-        unique, inverse, shape = _receive_grid(starts, times)
-        factors, emissions, _ = track.acoustic(unique, observer, c)
-        factors = factors[inverse].reshape(shape)
-        emissions = emissions[inverse].reshape(shape)
+        # The bounded, immutable tile cache still owns all reuse. The
+        # private backend computes only the two arrays consumed below.
+        direct = None
+        if (self.score_inputs and type(starts) is np.ndarray and type(times) is np.ndarray
+                and type(observer) is np.ndarray and observer.shape == (3,) and type(c) is float):
+            from .native_acoustic import try_clock_grid
+            direct = try_clock_grid(track, observer, starts, times, c)
+        if direct is not None:
+            factors, emissions = direct
+        else:
+            unique, inverse, shape = _receive_grid(starts, times)
+            factors, emissions, _ = track.acoustic(unique, observer, c)
+            factors = factors[inverse].reshape(shape)
+            emissions = emissions[inverse].reshape(shape)
         size = factors.nbytes + emissions.nbytes + starts.nbytes + times.nbytes + 512
         if key is not None and size <= self.acoustic_limit:
             while self.acoustic_bytes + size > self.acoustic_limit:
@@ -1000,19 +1010,35 @@ def _iter_acoustic_trials(tracks, measurements, observer, starts, c=343.0, max_s
         if times.shape != ridge.shape or times.shape != weight.shape or times.ndim != 1:
             yield None
             continue
-        measured = np.isfinite(times) & np.isfinite(ridge) & (weight > 0)
-        size = len(starts) * int(measured.sum())
-        if measured.sum() < 10 or not np.all(np.isfinite(weight)) or np.any(weight < 0) or size > remaining:
+        private = _prepared_score_input(measurement)
+        if private is not None:
+            # The immutable prepared token already validated the weights.
+            sample_times = private.selected[0]
+        else:
+            if not np.all(np.isfinite(weight)) or np.any(weight < 0):
+                yield None
+                continue
+            measured = np.isfinite(times) & np.isfinite(ridge) & (weight > 0)
+            sample_times = times[measured]
+        size = len(starts) * len(sample_times)
+        if len(sample_times) < 10 or size > remaining:
             yield None
             continue
         try:
             cache = _ridge_fit_cache.get()
             if cache is None or cache.acoustic_limit <= 0:
-                unique, inverse, shape = _receive_grid(starts, times[measured])
-                factor, emission, _ = track.acoustic(unique, observer, c)
-                batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
+                direct = None
+                if private is not None:
+                    from .native_acoustic import try_clock_grid
+                    direct = try_clock_grid(track, observer, starts, sample_times, c)
+                if direct is not None:
+                    batch = direct
+                else:
+                    unique, inverse, shape = _receive_grid(starts, sample_times)
+                    factor, emission, _ = track.acoustic(unique, observer, c)
+                    batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
             else:
-                batch = cache.acoustic_batch(track, observer, starts, times[measured], c)
+                batch = cache.acoustic_batch(track, observer, starts, sample_times, c)
         except AcousticSupportError:
             yield None
             continue
@@ -1082,6 +1108,8 @@ def _refine_candidate(candidate, tracks, events, measurements, terrain, radius_m
     if lower > upper:
         raise ValueError("Refinement clock bounds do not intersect the recording-start window")
     fixed_clock = lower == upper
+    from .scalar_terrain import point_sampler
+    sample_point = point_sampler(terrain)
     bounds = [(-radius_m, radius_m), (-radius_m, radius_m)]
     if bounds_wsen is not None:
         west, south, east, north = bounds_wsen
@@ -1122,7 +1150,7 @@ def _refine_candidate(candidate, tracks, events, measurements, terrain, radius_m
             # sensitivity scenario. Never sample or score a foreign receiver.
             if receiver_mask is not None and not receiver_mask.contains(lon, lat):
                 return {"score": -np.inf}, lat, lon, np.nan
-            elevation = float(np.asarray(terrain.sample(lat, lon)))
+            elevation = float(np.asarray(sample_point(lat, lon)))
             score = score_ridges(selected, events, measurements, ecef(lat, lon, elevation + offset),
                                   start + dt, c)
             if "event_indices" in candidate:
@@ -1357,6 +1385,7 @@ _CANONICAL_FIT_RIDGE = fit_ridge
 _CANONICAL_ASSOCIATION_SCORE = association_score
 _CANONICAL_SCALAR_FITTER = _fit_ridge_uncached
 _CANONICAL_ACOUSTIC_TRIALS = _iter_acoustic_trials
+_CANONICAL_BATCH_ACOUSTIC_TRIALS = batch_acoustic_trials
 _CANONICAL_NATIVE_IRLS = _native_fit_irls
 _CANONICAL_NATIVE_IRLS_BATCH = _native_fit_irls_batch
 _CANONICAL_PREFIX_FUNCTIONS = (

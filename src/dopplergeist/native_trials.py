@@ -314,8 +314,13 @@ def _consume_validated_trials(events, measurements, starts, acoustic_batches,
         if eligible is None:
             return fallback()
         if len(eligible):
-            fits = native_ridge_batch._fit_prepared_acoustic_batch(
-                tokens[index], batch[0][eligible], batch[1][eligible])
+            # The native accumulator emits strictly increasing active rows.
+            # A complete selection is the original batch in its original order.
+            if len(eligible) == len(starts) == len(batch[0]) == len(batch[1]):
+                factors, emissions = batch
+            else:
+                factors, emissions = batch[0][eligible], batch[1][eligible]
+            fits = native_ridge_batch._fit_prepared_acoustic_batch(tokens[index], factors, emissions)
             if fits is None:
                 return fallback()
         else:
@@ -334,3 +339,73 @@ _CANONICAL_FUNCTIONS = (canonical_backend, runtime_supported, try_batched_trial_
                         TrialAccumulator.create.__func__, TrialAccumulator.screen,
                         TrialAccumulator.advance, TrialAccumulator.finish)
 _CANONICAL_PACKED_GATE = _packed_functions
+
+
+def _try_unpruned_association(tracks, events, measurements, observer, starts, c, batches):
+    """Fully score already propagated clocks, with no floor and no pruning.
+
+    This is only used for the private eager association path. Caller-owned
+    batches are never consumed or mutated. If any guard or packed fit fails,
+    the original code still receives the entire unmodified batch list.
+    """
+    if (_packed_functions is not _CANONICAL_PACKED_GATE or not _packed_functions()
+            or type(tracks) is not list or type(events) is not list
+            or type(measurements) is not list or type(batches) is not list
+            or not len(tracks) == len(events) == len(measurements) == len(batches)
+            or not len(events) or not _ordinary_array(starts, 1)
+            or len(starts) < 4 or len(events) * len(starts) > 4096
+            or type(c) is not float or not math.isfinite(c) or c <= 0
+            or not _ordinary_array(observer, 1) or observer.shape != (3,)
+            or not np.isfinite(observer).all() or not np.isfinite(starts).all()):
+        return None
+    from . import geometry, matching, native_ridge_batch, trial_prefix
+
+    owner = matching._ridge_fit_cache.get()
+    if (matching.batch_acoustic_trials is not matching._CANONICAL_BATCH_ACOUSTIC_TRIALS
+            or matching._native_fit_diagnostics is not matching._CANONICAL_NATIVE_DIAGNOSTICS
+            or getattr(matching._native_ridge_module, "fit_diagnostics", None)
+               is not matching._CANONICAL_NATIVE_DIAGNOSTICS
+            or trial_prefix._fresh_request_functions is not trial_prefix._CANONICAL_REQUEST_FUNCTIONS[-1]
+            or trial_prefix._canonical is not trial_prefix._CANONICAL_REQUEST_FUNCTIONS[1]
+            or not trial_prefix._fresh_request_functions(measurements)
+            or not trial_prefix._canonical() or owner.max_entries < 1
+            or any(name in owner.__dict__ for name in ("fit", "acoustic_batch"))
+            or any(type(track) is not geometry.Track
+                   or any(name in track.__dict__ for name in trial_prefix._TRACK_METHODS)
+                   for track in tracks)):
+        return None
+    tokens = matching._prepared_score_tokens(measurements, events)
+    if tokens is None or len(tokens) != len(events):
+        return None
+    trials = len(starts)
+    # Preserve support and custom hooks on the scalar fallback. In particular,
+    # a None group can report a distinct acoustic error for each clock.
+    total = 0
+    for token, batch in zip(tokens, batches):
+        if (type(batch) is not tuple or len(batch) != 2 or token.sample_count < 10
+                or not all(_ordinary_array(a, 2) and a.shape == (trials, token.sample_count)
+                           for a in batch)):
+            return None
+        total += trials * token.sample_count
+        if total > native_ridge_batch.MAX_ACOUSTIC_VALUES:
+            return None
+    settings = np.asarray([(token.bounds[0], token.bounds[1], token.fraction, 3 * token.sigma)
+                           for token in tokens], dtype=np.float64)
+    accumulator = TrialAccumulator.create(settings, trials, None, association=True)
+    if accumulator is None:
+        return None
+    for index, (token, batch) in enumerate(zip(tokens, batches)):
+        indices = accumulator.screen()
+        if indices is None or len(indices) != trials:
+            return None
+        fits = native_ridge_batch._fit_prepared_acoustic_batch(token, *batch)
+        if fits is None or accumulator.advance(index, indices, fits) is None:
+            return None
+    summary = accumulator.finish()
+    if (summary is None or summary.processed_events != len(events)
+            or summary.partial_prunes or summary.rejected_count or summary.floor_count):
+        return None
+    return summary
+
+
+_CANONICAL_UNPRUNED = _try_unpruned_association

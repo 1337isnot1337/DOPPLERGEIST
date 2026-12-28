@@ -14,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from dopplergeist import acoustic_screen as screen, matching, native_screen, search
+from dopplergeist import acoustic_screen as screen, geometry, matching, native_acoustic, native_screen, search
 from dopplergeist.geometry import Track, ecef
 
 
@@ -33,6 +33,7 @@ class RecordedDuplicateTimeScreenTests(unittest.TestCase):
         track.altitude_basis = deepcopy(data["altitude_basis"])
         point = workload["cases"]["previous-fit"]["point"]
         observer = ecef(point["lat"], point["lon"], point["elev_m"])
+        cls.track, cls.observer = track, observer
         events, measurements = matching.prepare_events(workload["events"])
         events, measurements = matching._prepare_score_inputs(events, measurements)
         cls.event, cls.measurement = events[10], measurements[10]
@@ -64,6 +65,31 @@ class RecordedDuplicateTimeScreenTests(unittest.TestCase):
         cls.settings = (matching._frequency_scale(cls.event),
                         cls.event["quality"].get("source_drift_fraction", .02),
                         cls.event["f0_range_hz"][1])
+
+    @unittest.skipIf(native_acoustic._native is None, "optional acoustic extension is not built")
+    def test_grid_matches_python_solver_including_partial_vector_blocks(self):
+        native, track, observer = native_acoustic._native, self.track, self.observer
+        times = np.ascontiguousarray(self.arrays[0])
+        start, end = track.time[0], track.time[-1]
+        first = start + np.linalg.norm(track.xyz[0] - observer) / 343.
+        last = end + np.linalg.norm(track.xyz[-1] - observer) / 343.
+        packed = geometry._packed_kinematics(track.spline, track.derivative)
+        before = native.successful_grid_calls()
+        for rows in (2, 3, 4, 5, len(self.starts) - 1, len(self.starts)):
+            with self.subTest(rows=rows):
+                starts = self.starts[:rows]
+                receive = starts[:, None] + times[None, :]
+                with patch.object(native_acoustic, "_native", None):
+                    expected = track.acoustic(receive, observer, 343.)
+                args = (starts, times, observer, track.spline.c, packed.c, packed.x,
+                        track.origin, start, end, 343., first, last)
+                factors, emissions = np.empty_like(receive), np.empty_like(receive)
+                self.assertTrue(native.solve_grid(*args, factors, emissions))
+                self.assertEqual(factors.tobytes(), expected[0].tobytes())
+                self.assertEqual(emissions.tobytes(), expected[1].tobytes())
+                self.assertFalse(native.solve_grid(*args, factors, factors))
+                self.assertFalse(native.solve_grid(*args, factors, emissions.ravel()))
+        self.assertEqual(native.successful_grid_calls() - before, 6)
 
     def assert_evidence_exact(self, actual, expected):
         self.assertEqual(actual is None, expected is None)
