@@ -175,10 +175,20 @@ class _RidgeFitCache:
             self.acoustic_entries.move_to_end(key)
             _, factors, emissions, _ = self.acoustic_entries[key]
             return factors.copy(), emissions.copy()
-        unique, inverse, shape = _receive_grid(starts, times)
-        factors, emissions, _ = track.acoustic(unique, observer, c)
-        factors = factors[inverse].reshape(shape)
-        emissions = emissions[inverse].reshape(shape)
+        # The bounded, immutable tile cache still owns all reuse. The
+        # private backend computes only the two arrays consumed below.
+        direct = None
+        if (self.score_inputs and type(starts) is np.ndarray and type(times) is np.ndarray
+                and type(observer) is np.ndarray and observer.shape == (3,) and type(c) is float):
+            from .native_acoustic import try_clock_grid
+            direct = try_clock_grid(track, observer, starts, times, c)
+        if direct is not None:
+            factors, emissions = direct
+        else:
+            unique, inverse, shape = _receive_grid(starts, times)
+            factors, emissions, _ = track.acoustic(unique, observer, c)
+            factors = factors[inverse].reshape(shape)
+            emissions = emissions[inverse].reshape(shape)
         size = factors.nbytes + emissions.nbytes + starts.nbytes + times.nbytes + 512
         if key is not None and size <= self.acoustic_limit:
             while self.acoustic_bytes + size > self.acoustic_limit:
@@ -316,6 +326,114 @@ def predict_fitted_ridge(track, observer, receive_times_s, diagnostics, c=343.0)
     return factor*(diagnostics["f0_hz"]+slope*(emitted-reference))
 
 
+def _pair_assignments(table, events, offset, origin, width, cap, filter_frame):
+    """Exact two-event specialization for the canonical tile CPA table.
+
+    The public association model permits many more configurations. Keep its
+    original traversal for unusual input types, screens, clocks and budgets.
+    The native pass only builds an ordered list of row numbers. Normal model
+    scoring, supported motion checks and retained evidence use the same records.
+    """
+    from . import native_cpa
+    native = native_cpa._native
+    if (native is None or not hasattr(native, "assign")
+            or type(cap) is not int or not 1 <= cap <= 200000
+            or not 32 <= len(table) <= 100000
+            or np.geterr() != native_cpa._ERROR_POLICY):
+        return None
+    from .search import _CPA_COLUMNS
+    import pandas as pd
+    if type(table) is not pd.DataFrame or list(table.columns) != _CPA_COLUMNS:
+        return None
+    def scalar(x):
+        return type(x) in (float, int) and -1.e12 <= x <= 1.e12
+    if (not scalar(offset) or offset < 0 or not scalar(width) or width < 0
+            or origin is None or not scalar(origin)):
+        return None
+    # Only use finite well-formed event filters and IEEE binary64 input.
+    tols = []
+    for event in events:
+        if type(event) is not dict or not scalar(event.get("cpa_receive_s")):
+            return None
+        q = event.get("quality", {})
+        if (type(q) is not dict or any(not scalar(q.get(name, 0)) or q.get(name, 0) < 0
+                for name in ("cpa_tolerance_s", "slant_tolerance_m", "speed_tolerance_mps"))):
+            return None
+        for name in ("slant_range_m", "speed_range_mps"):
+            span = event.get(name)
+            if type(span) not in (tuple, list) or len(span)!=2 or not all(map(scalar, span)):
+                return None
+        tols.append(q.get("cpa_tolerance_s", 0) + offset/2)
+    point = table.point_id.to_numpy()
+    if (point.dtype != np.dtype(np.intp) or any(table[name].dtype != np.dtype("float64")
+            for name in _CPA_COLUMNS[2:])):
+        return None
+    times = table.receive_time.to_numpy()
+    emitted = table.emission_time.to_numpy()
+    if (not np.isfinite(emitted).all() or not np.isfinite(times).all()
+            or not (np.abs(times) <= 1.e12).all() or not np.isfinite(table.distance_m.to_numpy()).all()
+            or not np.isfinite(table.speed_mps.to_numpy()).all()):
+        return None
+    flights = table.flight_id.to_numpy()
+    if any(type(label) is not str for label in flights):
+        return None
+    labels, _ = pd.factorize(flights, sort=False)
+    frames = []
+    for event in events:
+        frame = filter_frame(table, event, offset, origin, width)
+        rows = frame.index.to_numpy(dtype=np.intp)
+        # The original enumerator visits sorted receiver IDs, then CPA rows
+        # in table order at each receiver, even after an interval lookup.
+        frames.append(rows[np.argsort(point[rows], kind="stable")])
+    lower, upper = origin - width, origin + width
+    a, b = map(len, frames)
+    ids = np.empty((a+b,3), np.intp)
+    clock = np.empty((a+b,3), np.float64)
+    for event, tolerance, rows, target in zip(events, tols, frames, (slice(0,a),slice(a,None))):
+        start = times[rows] - event["cpa_receive_s"]
+        ids[target, 0] = point[rows]
+        ids[target, 1] = labels[rows]
+        ids[target, 2] = rows
+        clock[target, 0] = emitted[rows]
+        clock[target, 1] = start - tolerance
+        clock[target, 2] = start + tolerance
+    pairs = np.empty((cap,2), np.intp)
+    result = native.assign(ids, clock, pairs, a, len(table), lower, upper)
+    if result is None:
+        return None
+    count, work = result
+    if count == -1:
+        raise ValueError("Association work/storage budget exceeded; search is incomplete")
+    if count == -2:
+        raise ValueError("Association candidate budget exceeded; search is incomplete")
+    candidates = []
+    if count:
+        # The columns above are exactly int, str, double, double, double, double.
+        # Convert after the bounded count pass so a split creates no row dicts.
+        records = [dict(zip(_CPA_COLUMNS, row)) for row in table.itertuples(index=False, name=None)]
+        order = ids[:,2].tolist()
+        limits = clock[:,1:].tolist()
+        for i,j in pairs[:count].tolist():
+            if i >= 0 and j >= 0:
+                passes = records[order[i]], records[order[j]]
+                indices = [0, 1]
+                lo = max(lower, limits[i][0], limits[j][0])
+                hi = min(upper, limits[i][1], limits[j][1])
+            else:
+                k = i if i >= 0 else j
+                passes = (records[order[k]],)
+                indices = [0] if i >= 0 else [1]
+                lo = max(lower, limits[k][0])
+                hi = min(upper, limits[k][1])
+            candidates.append({"point_id": passes[0]["point_id"], "passes": passes,
+                               "event_indices": indices,
+                               "recording_start_bounds_s": [float(lo), float(hi)]})
+    return candidates, {"per_event_survivors": [a,b], "survivors": count,
+                        "hypotheses_examined": count, "work_units": work, "max_matched_events": 2,
+                        "event_cap_limited": False, "unmatched_proposals_allowed": True,
+                        "event_pair_screen": []}
+
+
 def association_candidates(table, events, offset_tolerance_s=5.0, time_origin=None,
                            time_tolerance_s=5.0, silence=None, min_events=1,
                            max_events=None, max_candidates=20000, anchor_window=None,
@@ -349,6 +467,13 @@ def association_candidates(table, events, offset_tolerance_s=5.0, time_origin=No
             raise ValueError("Association work/storage budget exceeded; search is incomplete")
     reserve(len(table))
     table = table.reset_index(drop=True)
+    if (pair_screen is None and anchor_window is None and not silence
+            and type(min_events) is int and type(max_events) is int
+            and min_events == 1 and max_events == 2 and len(events) == 2):
+        result = _pair_assignments(table, events, offset_tolerance_s, time_origin,
+                                   time_tolerance_s, max_candidates, filter_association_event)
+        if result is not None:
+            return result
     records = table.to_dict("records")
     grouped, survivors = [], []
     for event_index, event in enumerate(events):
@@ -885,19 +1010,35 @@ def _iter_acoustic_trials(tracks, measurements, observer, starts, c=343.0, max_s
         if times.shape != ridge.shape or times.shape != weight.shape or times.ndim != 1:
             yield None
             continue
-        measured = np.isfinite(times) & np.isfinite(ridge) & (weight > 0)
-        size = len(starts) * int(measured.sum())
-        if measured.sum() < 10 or not np.all(np.isfinite(weight)) or np.any(weight < 0) or size > remaining:
+        private = _prepared_score_input(measurement)
+        if private is not None:
+            # The immutable prepared token already validated the weights.
+            sample_times = private.selected[0]
+        else:
+            if not np.all(np.isfinite(weight)) or np.any(weight < 0):
+                yield None
+                continue
+            measured = np.isfinite(times) & np.isfinite(ridge) & (weight > 0)
+            sample_times = times[measured]
+        size = len(starts) * len(sample_times)
+        if len(sample_times) < 10 or size > remaining:
             yield None
             continue
         try:
             cache = _ridge_fit_cache.get()
             if cache is None or cache.acoustic_limit <= 0:
-                unique, inverse, shape = _receive_grid(starts, times[measured])
-                factor, emission, _ = track.acoustic(unique, observer, c)
-                batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
+                direct = None
+                if private is not None:
+                    from .native_acoustic import try_clock_grid
+                    direct = try_clock_grid(track, observer, starts, sample_times, c)
+                if direct is not None:
+                    batch = direct
+                else:
+                    unique, inverse, shape = _receive_grid(starts, sample_times)
+                    factor, emission, _ = track.acoustic(unique, observer, c)
+                    batch = factor[inverse].reshape(shape), emission[inverse].reshape(shape)
             else:
-                batch = cache.acoustic_batch(track, observer, starts, times[measured], c)
+                batch = cache.acoustic_batch(track, observer, starts, sample_times, c)
         except AcousticSupportError:
             yield None
             continue
@@ -967,6 +1108,8 @@ def _refine_candidate(candidate, tracks, events, measurements, terrain, radius_m
     if lower > upper:
         raise ValueError("Refinement clock bounds do not intersect the recording-start window")
     fixed_clock = lower == upper
+    from .scalar_terrain import point_sampler
+    sample_point = point_sampler(terrain)
     bounds = [(-radius_m, radius_m), (-radius_m, radius_m)]
     if bounds_wsen is not None:
         west, south, east, north = bounds_wsen
@@ -1007,7 +1150,7 @@ def _refine_candidate(candidate, tracks, events, measurements, terrain, radius_m
             # sensitivity scenario. Never sample or score a foreign receiver.
             if receiver_mask is not None and not receiver_mask.contains(lon, lat):
                 return {"score": -np.inf}, lat, lon, np.nan
-            elevation = float(np.asarray(terrain.sample(lat, lon)))
+            elevation = float(np.asarray(sample_point(lat, lon)))
             score = score_ridges(selected, events, measurements, ecef(lat, lon, elevation + offset),
                                   start + dt, c)
             if "event_indices" in candidate:
@@ -1242,6 +1385,7 @@ _CANONICAL_FIT_RIDGE = fit_ridge
 _CANONICAL_ASSOCIATION_SCORE = association_score
 _CANONICAL_SCALAR_FITTER = _fit_ridge_uncached
 _CANONICAL_ACOUSTIC_TRIALS = _iter_acoustic_trials
+_CANONICAL_BATCH_ACOUSTIC_TRIALS = batch_acoustic_trials
 _CANONICAL_NATIVE_IRLS = _native_fit_irls
 _CANONICAL_NATIVE_IRLS_BATCH = _native_fit_irls_batch
 _CANONICAL_PREFIX_FUNCTIONS = (

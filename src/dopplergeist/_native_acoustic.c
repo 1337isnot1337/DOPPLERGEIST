@@ -161,7 +161,7 @@ static int dg_acoustic(const double *t, size_t n, const double *observer,
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-typedef struct { unsigned long long successful_calls; } module_state;
+typedef struct { unsigned long long successful_calls, successful_grid_calls; } module_state;
 
 static int view_double(PyObject *object, Py_buffer *view, int writable) {
     int flags = PyBUF_FORMAT | PyBUF_ND | PyBUF_STRIDES;
@@ -194,6 +194,23 @@ static int increasing_knots(const Py_buffer *view) {
     return isfinite(x[view->shape[0]-1]);
 }
 
+#include "_cpu_solver.h"
+
+/* The public caller creates independent output arrays. If a direct user
+ * aliases an input or another output, preserve the original write order. */
+static int cpu_disjoint(const Py_buffer *views, int count) {
+    for (int i = 6; i < count; ++i) {
+        for (int j = 0; j < i; ++j) {
+            uintptr_t a = (uintptr_t)views[i].buf;
+            uintptr_t b = (uintptr_t)views[j].buf;
+            if ((a <= b && b - a < (uintptr_t)views[i].len) ||
+                (b < a && a - b < (uintptr_t)views[j].len))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static PyObject *solve(PyObject *self, PyObject *args) {
     PyObject *objects[9];
     Py_buffer views[9] = {{0}};
@@ -219,7 +236,8 @@ static PyObject *solve(PyObject *self, PyObject *args) {
     const double *observer = views[1].buf;
     for (int j = 0; j < 3; ++j) if (!isfinite(observer[j])) goto done;
     size_t samples = (size_t)(views[0].len/sizeof(double));
-    if (samples > sizeof(small_state)/sizeof(small_state[0])) {
+    int use_fast = DG_ACOUSTIC_X64 && start >= 1073741824.0 && cpu_disjoint(views,9);
+    if (!use_fast && samples > sizeof(small_state)/sizeof(small_state[0])) {
         state = samples <= DG_MAX_STATE_BYTES/sizeof(*state)
             ? PyMem_Malloc(samples*sizeof(*state)) : NULL;
     }
@@ -227,7 +245,7 @@ static PyObject *solve(PyObject *self, PyObject *args) {
     fenv_t previous_environment;
     if (fegetenv(&previous_environment) != 0) goto done;
     Py_BEGIN_ALLOW_THREADS
-    success = !dg_acoustic(views[0].buf,samples,
+    success = !(use_fast ? cpu_acoustic : dg_acoustic)(views[0].buf,samples,
         observer,views[2].buf,views[3].buf,(size_t)views[2].shape[1],
         views[4].buf,views[5].buf,(size_t)views[4].shape[1],origin,start,end,c,
         arrival_start,arrival_end,views[6].buf,views[7].buf,views[8].buf,state);
@@ -322,7 +340,102 @@ done:
     Py_RETURN_NONE;
 }
 
+/* Native continuation of the private validated association path. The caller
+ * owns motion-support checks, immutable inputs and any fallback to the public
+ * solver. Repeated grid values can be evaluated independently because the
+ * Newton fixed point is lane-local for the admitted epochs. */
+static PyObject *solve_grid(PyObject *self, PyObject *args) {
+    PyObject *objects[8];
+    Py_buffer views[8] = {{0}};
+    double origin, start, end, c, arrival_start, arrival_end;
+    double *scratch = NULL;
+    int success = 0;
+    if (!PyArg_ParseTuple(args, "OOOOOOddddddOO", &objects[0], &objects[1], &objects[2], &objects[3],
+                          &objects[4], &objects[5], &origin, &start, &end, &c, &arrival_start,
+                          &arrival_end, &objects[6], &objects[7]))
+        return NULL;
+    if (fegetround() != FE_TONEAREST || !isfinite(origin) ||
+        !(start >= 1073741824.0 && start <= end && end < 2147483648.0) || !isfinite(c) || c <= 0.0 ||
+        !isfinite(arrival_start) || !isfinite(arrival_end))
+        Py_RETURN_FALSE;
+    for (int i = 0; i < 8; ++i) {
+        if (!view_double(objects[i], views + i, i >= 6)) goto done;
+    }
+    if (views[0].ndim != 1 || views[1].ndim != 1 || views[2].ndim != 1 || views[2].shape[0] != 3 ||
+        !spline_shape(views + 3, views + 5, 3) || !spline_shape(views + 4, views + 5, 6) ||
+        !increasing_knots(views + 5) || !cpu_disjoint(views, 8))
+        goto done;
+    const size_t rows = (size_t)views[0].shape[0], cols = (size_t)views[1].shape[0];
+    if (rows < 2 || cols < 10 || cols > 4096 || rows > DG_MAX_CLOCK_GRID / cols) goto done;
+    for (int i = 6; i < 8; ++i) {
+        if (views[i].ndim != 2 || views[i].shape[0] != views[0].shape[0] ||
+            views[i].shape[1] != views[1].shape[0])
+            goto done;
+    }
+    const size_t n = rows * cols, m = (size_t)views[3].shape[1];
+    const double *starts = views[0].buf, *times = views[1].buf, *observer = views[2].buf;
+    for (int j = 0; j < 3; ++j)
+        if (!isfinite(observer[j])) goto done;
+    const int vector = rows >= 4 && n >= 1024 && cpu_has_avx2();
+    if (!vector) {
+        scratch = PyMem_Malloc(n * 2 * sizeof(double));
+        if (!scratch) goto done;
+    }
+    fenv_t saved;
+    if (fegetenv(&saved) != 0) goto done;
+    Py_BEGIN_ALLOW_THREADS
+#if DG_ACOUSTIC_X64 && DG_HAVE_AVX2_TARGET
+    if (vector) {
+        success = !cpu_vector(times, starts, n, cols, observer, views[3].buf, views[5].buf, m,
+                              views[4].buf, origin, start, end, c, arrival_start, arrival_end,
+                              views[6].buf, views[7].buf, NULL);
+    } else
+#endif
+    {
+        int valid = 1;
+        for (size_t i = 0; i < rows; ++i) {
+            for (size_t j = 0; j < cols; ++j) {
+                double t = starts[i] + times[j];
+                valid &= t >= 1073741824.0 && t < 2147483648.0;
+                scratch[i * cols + j] = t;
+            }
+        }
+        if (valid)
+            success = !cpu_scalar(scratch, n, observer, views[3].buf, views[5].buf, m, views[4].buf,
+                                  views[5].buf, m, origin, start, end, c, arrival_start, arrival_end,
+                                  views[6].buf, views[7].buf, scratch + n, NULL);
+    }
+    if (fesetenv(&saved) != 0) success = 0;
+    Py_END_ALLOW_THREADS
+done:
+    PyMem_Free(scratch);
+    for (int i = 0; i < 8; ++i)
+        if (views[i].obj) PyBuffer_Release(views + i);
+    if (PyErr_Occurred()) PyErr_Clear();
+    if (success) {
+        module_state *state = (module_state *)PyModule_GetState(self);
+        state->successful_calls++;
+        state->successful_grid_calls++;
+    }
+    return PyBool_FromLong(success);
+}
+
+static PyObject *successful_grid_calls(PyObject *self, PyObject *unused) {
+    (void)unused;
+    return PyLong_FromUnsignedLongLong(
+            ((module_state *)PyModule_GetState(self))->successful_grid_calls);
+}
+
+static PyObject *has_avx2(PyObject *self, PyObject *unused) {
+    (void)self;
+    (void)unused;
+    return PyBool_FromLong(cpu_has_avx2());
+}
+
 static PyMethodDef methods[] = {
+    {"solve_grid", solve_grid, METH_VARARGS, "Solve a validated outer-sum clock grid."},
+    {"successful_grid_calls", successful_grid_calls, METH_NOARGS, "Count successful direct grids."},
+    {"has_avx2", has_avx2, METH_NOARGS, "Whether the optional AVX2 solver can run."},
     {"solve", solve, METH_VARARGS, "Solve a canonical float64 acoustic batch."},
     {"successful_calls", successful_calls, METH_NOARGS, "Count successful native numerical solves."},
     {"receive_grid", receive_grid, METH_VARARGS,

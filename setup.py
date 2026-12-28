@@ -6,7 +6,8 @@ from setuptools import Extension, setup
 extension = Extension(
     "dopplergeist._native_ridge",
     ["src/dopplergeist/_native_ridge.c"],
-    depends=["src/dopplergeist/_ridge_fit_impl.h"],
+    depends=["src/dopplergeist/_ridge_fit_impl.h", "src/dopplergeist/_ridge_sums.h",
+             "src/dopplergeist/_native_simd.h"],
     optional=True,
     extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
         ["-O3", "-ffp-contract=off", "-fno-fast-math"],
@@ -16,6 +17,7 @@ extension = Extension(
 acoustic_extension = Extension(
     "dopplergeist._native_acoustic",
     ["src/dopplergeist/_native_acoustic.c"],
+    depends=["src/dopplergeist/_cpu_solver.h", "src/dopplergeist/_native_simd.h"],
     optional=True,
     extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
         ["-O3", "-ffp-contract=off", "-fno-fast-math"],
@@ -41,6 +43,7 @@ index_extension = Extension(
 screen_extension = Extension(
     "dopplergeist._native_screen",
     ["src/dopplergeist/_native_screen.c"],
+    depends=["src/dopplergeist/_screen_avx.h", "src/dopplergeist/_native_simd.h"],
     optional=True,
     extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
         ["-O3", "-ffp-contract=off", "-fno-fast-math"],
@@ -50,6 +53,7 @@ screen_extension = Extension(
 trials_extension = Extension(
     "dopplergeist._native_trials",
     ["src/dopplergeist/_native_trials.c"],
+    depends=["src/dopplergeist/_native_simd.h"],
     optional=True,
     extra_compile_args=["/O2", "/fp:strict"] if os.name == "nt" else
         ["-O3", "-ffp-contract=off", "-fno-fast-math"],

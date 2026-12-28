@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import sqlite3
 
@@ -179,4 +180,42 @@ def test_recorded_empty_workers_preserve_payloads_and_order_across_processes(
             assert parent.stage_valid(stage, result[0]["retention_checksum"])
             parallel.append(result)
     assert parallel == serial
+    assert not list(directory.iterdir())
+
+
+def test_recorded_lanes_resume_in_order_without_cache_hints(observed_index, tmp_path):
+    """Run real empty queries through the production spawn and dispatch path."""
+    fixture = saved_empty_tiles()
+    tasks = [("coarse:" + tile["tile_id"], tuple(tile["checkpoint"]["payload"]["cells"]))
+             for tile in fixture["tiles"]]
+    directory = tmp_path / "workers"
+    variables = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    before = {name: os.environ.get(name) for name in variables}
+    ledger = RetentionLedger(tmp_path / "parent.sqlite", fixture["tiles"][0]["checkpoint"]["run_hash"],
+                             fixture["score_kind"])
+
+    def no_hint(cells):
+        raise LookupError("No terrain hint available")
+
+    def finish(stage, cells, future):
+        payload, descriptor, *_ = future.result()
+        import_retention_stage(ledger, descriptor, stage, payload["retention_checksum"])
+        return payload, descriptor
+
+    with parallel_tiles.tile_worker_lanes(2, initialize_recorded_empty_worker,
+                                          (observed_index.path, directory), no_hint) as pool:
+        stage, cells = tasks[1]
+        # A direct submission has no third (resident terrain) field.
+        saved = finish(stage, cells, pool.submit(parallel_tiles.score_tile, stage, cells))
+        jobs = [(stage, cells, saved if number == 1 else None, None)
+                for number, (stage, cells) in enumerate(tasks)]
+        results = list(parallel_tiles.ordered_tile_results(pool, jobs, 2, finish))
+        assert [(stage, cells) for stage, cells, _, _ in results] == tasks
+        for number, (stage, _, (payload, descriptor), cached) in enumerate(results):
+            assert cached == (number == 1)
+            assert descriptor == recorded_descriptor(fixture["tiles"][number], fixture["score_kind"])
+            assert ledger.stage_valid(stage, payload["retention_checksum"])
+            assert payload["cells"] == list(tasks[number][1])
+            assert not payload["ranked"] and payload["tracks"] == 0
+    assert {name: os.environ.get(name) for name in variables} == before
     assert not list(directory.iterdir())

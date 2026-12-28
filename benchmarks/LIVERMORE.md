@@ -6,6 +6,9 @@ listed place is from the place where the phone was.
 Praveen Pathak published 40 smartphone recordings from Livermore, California, in the May 2026 dataset
 ([Zenodo, version 2](https://doi.org/10.5281/zenodo.24075029), CC BY 4.0).
 
+To time two builds on the same WAVs and check the saved results, see
+[Tiled search performance and output checks](SEARCH_PERFORMANCE.md).
+
 ## Run it
 
 Install FFmpeg and activate a Python environment as in the [packaging guide](../docs/PYPI.md). From the repository root, run

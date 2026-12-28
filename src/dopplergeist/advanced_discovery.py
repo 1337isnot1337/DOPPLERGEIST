@@ -10,19 +10,26 @@ from dopplergeist import discovery as baseline
 from dopplergeist.audio import band_power
 
 
+def _cpu_median(image):
+    # SciPy's one-dimensional filter is about ten times faster than its
+    # two-dimensional one. Join the columns, each with its own edge padding;
+    # an odd-window median is always one of the samples, so nothing changes.
+    half = 15
+    columns = np.pad(image.T, ((0, 0), (half, half)), mode='edge')
+    filtered = median_filter(columns.ravel(), size=2 * half + 1, mode='nearest')
+    return np.ascontiguousarray(filtered.reshape(columns.shape)[:, half:-half].T)
+
+
 def local_median(image):
     """Frequency-axis background filter, with an explicitly selected CUDA backend."""
     backend = os.environ.get('DOPPLERGEIST_MEDIAN_BACKEND', 'cpu')
+    if backend == 'ptx':
+        from . import gpu_median
+        return gpu_median.local_median(image)
     if backend == 'cpu':
-        # SciPy's one-dimensional filter is about ten times faster than its
-        # two-dimensional one. Join the columns, each with its own edge padding;
-        # an odd-window median is always one of the samples, so nothing changes.
-        half = 15
-        columns = np.pad(image.T, ((0, 0), (half, half)), mode='edge')
-        filtered = median_filter(columns.ravel(), size=2 * half + 1, mode='nearest')
-        return np.ascontiguousarray(filtered.reshape(columns.shape)[:, half:-half].T)
+        return _cpu_median(image)
     if backend != 'cuda':
-        raise ValueError('DOPPLERGEIST_MEDIAN_BACKEND must be cpu or cuda')
+        raise ValueError('DOPPLERGEIST_MEDIAN_BACKEND must be cpu, cuda or ptx')
     try:
         import cupy as cp
         from cupyx.scipy.ndimage import median_filter as cuda_median_filter

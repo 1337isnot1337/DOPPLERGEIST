@@ -5,7 +5,7 @@ Coverage describes the *source query*, never receiver/network completeness.
 """
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -285,6 +285,17 @@ def _file_stat_identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def _path_stat_identity(path):
+    """Use the same clock for receipt checks and for the stream being hashed."""
+    if os.name != "nt":
+        return _file_stat_identity(path.stat())
+    # Windows CPython can report birth time for stat().st_ctime_ns and
+    # change time for fstat().st_ctime_ns (CPython issue 157671).
+    # Re-open the name for each check so path replacement is still detected.
+    with path.open("rb") as snapshot:
+        return _file_stat_identity(os.fstat(snapshot.fileno()))
+
+
 def _checked_sha256(path, identity=None):
     """Hash the opened file, rejecting source mutation or path replacement."""
     with path.open("rb") as stream:
@@ -293,7 +304,7 @@ def _checked_sha256(path, identity=None):
             raise OSError(f"File changed while hashing: {path}")
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         after = _file_stat_identity(os.fstat(stream.fileno()))
-        if before != after or before != _file_stat_identity(path.stat()):
+        if before != after or before != _path_stat_identity(path):
             raise OSError(f"File changed while hashing: {path}")
     return digest
 
@@ -312,14 +323,14 @@ def cached_sha256(path):
             stack.enter_context(cache_lock(lock))
         except OSError:
             return _checked_sha256(path)
-        identity = _file_stat_identity(path.stat())
+        identity = _path_stat_identity(path)
         try:
             saved = json.loads(receipt.read_text())
             digest = saved.get("sha256")
             if (saved.get("version") == 1 and saved.get("identity") == identity and
                     isinstance(digest, str) and len(digest) == 64 and
                     all(char in "0123456789abcdef" for char in digest)):
-                current_identity = _file_stat_identity(path.stat())
+                current_identity = _path_stat_identity(path)
                 if identity == current_identity:
                     return digest
                 identity = current_identity
@@ -577,6 +588,78 @@ class _RepeatedAircraft(Exception):
     """An archive delivered one aircraft in several members."""
 
 
+def _canonical_archive_rows(icao, frame, class_map):
+    """Skip repeated joins and validation for a single, wholly valid non-jet type."""
+    # The normalizer repeats the member's ICAO on every row. Non-string IDs
+    # (including unhashable ones) retain the ordinary staging behavior.
+    if (type(icao) is not str or type(class_map) is not dict
+            or type(frame) is not pd.DataFrame or not _canonical_track_decoder()):
+        return None
+    names = ("flight_id", "time_s", "lat", "lon", "alt_m", "speed_mps", "heading_deg",
+             "east_mps", "north_mps", "up_mps", "typecode", "altitude_basis")
+    if tuple(frame.columns) != names:
+        return None
+    codes = frame.typecode.unique()
+    if len(codes) != 1 or type(codes[0]) is not str:
+        return None
+    label = class_map.get(codes[0])
+    if type(label) is not str or label not in ("piston", "turbine"):
+        return None
+    times, lat, lon, altitude = (frame[key].to_numpy() for key in names[1:5])
+    if (not all(a.dtype == np.float64 for a in (times, lat, lon, altitude))
+            or not np.all(np.isfinite(times)) or not np.all(np.isfinite(altitude))
+            or not np.all((lat >= -90) & (lat <= 90))
+            or not np.all((lon >= -180) & (lon <= 180))):
+        return None
+    frame["aircraft_class"] = label
+    return frame, 0, frame.altitude_basis.value_counts().to_dict()
+
+
+def _archive_segments(flight, rows, max_gap_s, namespace):
+    """Slice one sorted, normalized archive trace without a second groupby."""
+    frame = _payload_frame(rows)
+    if type(frame) is not _IndexColumns:
+        return None
+    # _payload_frame checks the motion columns and labels. The other two
+    # numeric columns must also have exactly the types pandas would infer.
+    if not all(type(r["speed_mps"]) is float or r["speed_mps"] is None for r in rows):
+        return None
+    if not (all(type(r["heading_deg"]) is float or r["heading_deg"] is None for r in rows)
+            or all(type(r["heading_deg"]) is int and 0 <= r["heading_deg"] <= 360 for r in rows)):
+        return None
+    columns = {key: frame[key].to_numpy() for key in _PAYLOAD_COLUMNS[:7]}
+    gaps = np.diff(columns["time_s"])
+    if not np.all(gaps > 0):
+        if not np.all(gaps >= 0):
+            return None
+        # Stable sort above, then keep the first report at each timestamp.
+        keep = np.r_[0, np.flatnonzero(gaps > 0) + 1]
+        columns = {key: values[keep] for key, values in columns.items()}
+        rows = [rows[i] for i in keep]
+        gaps = np.diff(columns["time_s"])
+    cuts = np.flatnonzero(gaps > max_gap_s) + 1
+    edges = [0, *cuts.tolist(), len(rows)]
+    segments = []
+    for index, (start, end) in enumerate(zip(edges, edges[1:])):
+        if end - start < 3:
+            continue
+        name = flight + (f"@{namespace}" if namespace else "") + (f":{index}" if len(cuts) else "")
+        chunk = _IndexColumns({key: _IndexColumn(values[start:end]) for key, values in columns.items()},
+                              end - start)
+        # Use the same public JSON writer on the already normalized records.
+        segments.append(_index_segment(name, chunk, pd.Series(rows[start:end], dtype=object)))
+    return segments
+
+
+def _index_segment(name, chunk, records):
+    lat, lon, altitude, velocity, _ = _segment_motion(chunk)
+    track = Track(name, chunk.time_s.to_numpy(), lat, lon, altitude, "", velocity)
+    payload = gzip.compress(records.to_json(orient="records", double_precision=15).encode(),
+                            compresslevel=6, mtime=0)
+    return (name, float(chunk.time_s.iloc[0]), float(chunk.time_s.iloc[-1]),
+            payload, hashlib.sha256(payload).hexdigest(), _continuous_bounds(track))
+
+
 def _archive_batch(raw, class_map, max_member_bytes, segments=None):
     """Normalize one archive member, optionally as finished index rows.
 
@@ -591,7 +674,8 @@ def _archive_batch(raw, class_map, max_member_bytes, segments=None):
         return None
     if segments is None:
         return _archive_nonjet_staging(frame, class_map)
-    clean, invalid, altitude = _archive_nonjet_rows(frame, class_map)
+    canonical = _canonical_archive_rows(trace.get("icao"), frame, class_map)
+    clean, invalid, altitude = canonical if canonical is not None else _archive_nonjet_rows(frame, class_map)
     if clean.empty:
         return _FinishedAircraft(None, 0, [], invalid, altitude)
     flight = str(clean.flight_id.iloc[0])
@@ -602,7 +686,10 @@ def _archive_batch(raw, class_map, max_member_bytes, segments=None):
     # the first observation at a repeated time first.
     rows = json.loads(clean.to_json(orient="records", double_precision=15))
     rows.sort(key=lambda row: row["time_s"])
-    return _FinishedAircraft(flight, len(rows), _flight_segments(flight, rows, max_gap_s, namespace), invalid, altitude)
+    segments = _archive_segments(flight, rows, max_gap_s, namespace) if canonical is not None else None
+    if segments is None:
+        segments = _flight_segments(flight, rows, max_gap_s, namespace)
+    return _FinishedAircraft(flight, len(rows), segments, invalid, altitude)
 
 
 def _archive_worker_batch(raw, segments):
@@ -705,11 +792,7 @@ def _flight_segments(flight, rows, max_gap_s, namespace):
         if len(chunk) < 3:
             continue
         name = flight + (f"@{namespace}" if namespace else "") + (f":{index}" if groups.max() else "")
-        lat, lon, altitude, velocity, _ = _segment_motion(chunk)
-        track = Track(name, chunk.time_s.to_numpy(), lat, lon, altitude, "", velocity)
-        payload = gzip.compress(chunk.to_json(orient="records", double_precision=15).encode(), compresslevel=6, mtime=0)
-        segments.append((name, float(chunk.time_s.iloc[0]), float(chunk.time_s.iloc[-1]),
-                         payload, hashlib.sha256(payload).hexdigest(), _continuous_bounds(track)))
+        segments.append(_index_segment(name, chunk, chunk))
     return segments
 
 
@@ -750,6 +833,87 @@ def _parallel_flight_segments(db, max_flight_samples, max_gap_s, namespace, work
         while pending:
             future, _ = pending.popleft()
             yield future.result()
+
+
+_PREPARE_PARALLEL_THRESHOLD = 8192
+
+
+def _canonical_track_decoder():
+    return (_frame_track is _CANONICAL_FRAME_TRACK and _segment_motion is _CANONICAL_SEGMENT_MOTION
+            and _payload_frame is _CANONICAL_PAYLOAD_FRAME and Track is _CANONICAL_TRACK
+            and np.geterr() == _PREPARED_ERROR_POLICY)
+
+
+def _prepared_row(row):
+    from .flight_payload import encode_track
+    identifier, name, payload, expected = row
+    if hashlib.sha256(payload).hexdigest() != expected:
+        raise DataUnavailable(f"Corrupt flight payload: {name}")
+    # Use the values after the stored JSON round trip and dtype inference.
+    track = _frame_track(name, _payload_frame(json.loads(gzip.decompress(payload))))
+    try:
+        packed = encode_track(track)
+    except (DataUnavailable, TypeError, ValueError):
+        return None
+    return identifier, expected, packed, hashlib.sha256(packed).hexdigest()
+
+
+def _prepared_batch(batch, builder):
+    # A spawned process can import a different environment. Never stamp its
+    # work with the owner's fingerprint unless both decoders agree.
+    if not _canonical_track_decoder() or _prepared_track_identity() != builder:
+        return None
+    return [_prepared_row(row) for row in batch]
+
+
+def _prepared_batches(rows):
+    batch, size = [], 0
+    for row in rows:
+        nbytes = len(row[2])
+        if batch and (len(batch) >= 32 or size + nbytes > 256 * 1024):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += nbytes
+    if batch:
+        yield batch
+
+
+def _prepared_in_order(rows, workers, builder):
+    """Keep SQLite in the owner and at most two input batches per worker."""
+    if workers <= 1:
+        yield from map(_prepared_row, rows)
+        return
+
+    from concurrent.futures.process import BrokenProcessPool
+    batches = _prepared_batches(rows)
+    pending = deque()
+    try:
+        with _index_pool(workers) as pool:
+            while True:
+                while len(pending) < 2 * workers:
+                    batch = next(batches, None)
+                    if batch is None:
+                        break
+                    # Keep even the batch whose submission might fail.
+                    item = [batch, None]
+                    pending.append(item)
+                    item[1] = pool.submit(_prepared_batch, batch, builder)
+                if not pending:
+                    return
+                result = pending[0][1].result()
+                if result is None:
+                    break
+                pending.popleft()
+                yield from result
+    except (BrokenProcessPool, OSError):
+        pass
+    # A failed or incompatible pool cannot lose or duplicate a row. Decode
+    # outstanding batches locally, preserving any actual payload errors.
+    for batch, _ in pending:
+        yield from map(_prepared_row, batch)
+    for batch in batches:
+        yield from map(_prepared_row, batch)
 
 
 class FlightIndex:
@@ -830,10 +994,7 @@ class FlightIndex:
         if entry is not None:
             return pickle.loads(cached)
         track = None
-        if (prepared is not None and _frame_track is _CANONICAL_FRAME_TRACK
-                and _segment_motion is _CANONICAL_SEGMENT_MOTION
-                and _payload_frame is _CANONICAL_PAYLOAD_FRAME
-                and Track is _CANONICAL_TRACK and np.geterr() == _PREPARED_ERROR_POLICY):
+        if prepared is not None and _canonical_track_decoder():
             source_hash, packed, packed_hash = prepared
             if source_hash == expected and type(packed) is bytes:
                 from .flight_payload import decode_track
@@ -884,17 +1045,13 @@ class FlightIndex:
         return track
 
     @staticmethod
-    def _prepare_tracks(db, scope=None, progress_callback=None):
+    def _prepare_tracks(db, scope=None, progress_callback=None, *, workers=1):
         """Warm optional constructor inputs without removing observations."""
-        from .flight_payload import encode_track
         db.execute("DROP TABLE IF EXISTS prepared_tracks")
         db.execute("CREATE TABLE prepared_tracks(id INTEGER PRIMARY KEY, source_hash TEXT, payload BLOB, payload_hash TEXT)")
         count = size = 0
         last_report = time.monotonic()
-        if (_frame_track is not _CANONICAL_FRAME_TRACK
-                or _segment_motion is not _CANONICAL_SEGMENT_MOTION
-                or _payload_frame is not _CANONICAL_PAYLOAD_FRAME
-                or Track is not _CANONICAL_TRACK or np.geterr() != _PREPARED_ERROR_POLICY):
+        if not _canonical_track_decoder():
             return {"version": 1, "builder": None, "tracks": count, "bytes": size}
         query = "SELECT s.id,s.name,s.payload,s.payload_hash FROM segments s"
         parameters = ()
@@ -905,25 +1062,29 @@ class FlightIndex:
             query += (" JOIN spatial r ON s.id=r.id WHERE r.west<=? AND r.east>=?"
                       " AND r.south<=? AND r.north>=? AND s.start<=? AND s.end>=?")
             parameters = (east, west, north, south, end, start)
-        for identifier, name, payload, expected in db.execute(query + " ORDER BY s.id", parameters):
-            if hashlib.sha256(payload).hexdigest() != expected:
-                raise DataUnavailable(f"Corrupt flight payload: {name}")
-            # Use the precise values the old reader gets AFTER the index's
-            # JSON serialization and dtype inference, not the staging frame.
-            track = _frame_track(name, _payload_frame(json.loads(gzip.decompress(payload))))
-            try:
-                packed = encode_track(track)
-            except (DataUnavailable, TypeError, ValueError):
-                continue
-            db.execute("INSERT INTO prepared_tracks VALUES(?,?,?,?)",
-                       (identifier, expected, packed, hashlib.sha256(packed).hexdigest()))
-            count += 1
-            size += len(packed)
-            now = time.monotonic()
-            if progress_callback and now - last_report >= 3.0:
-                progress_callback(phase="preparing_tracks", tracks=count, bytes=size)
-                last_report = now
-        report = {"version": 1, "builder": _prepared_track_identity(), "tracks": count, "bytes": size}
+        # Only builds already using the spawn pool opt in. Standalone prepare()
+        # and ordinary frame builds retain their single-process behavior.
+        workers = 1 if multiprocessing.current_process().daemon else min(4, workers)
+        if workers > 1:
+            with closing(db.execute(query + " LIMIT 1 OFFSET ?",
+                                    (*parameters, _PREPARE_PARALLEL_THRESHOLD - 1))) as probe:
+                if probe.fetchone() is None:
+                    workers = 1
+        builder = _prepared_track_identity()
+        # Finalize the read statement even when a worker exception retains its
+        # traceback, before the caller removes a failed build on Windows.
+        with closing(db.execute(query + " ORDER BY s.id", parameters)) as rows:
+            for prepared in _prepared_in_order(rows, workers, builder):
+                if prepared is None:
+                    continue
+                db.execute("INSERT INTO prepared_tracks VALUES(?,?,?,?)", prepared)
+                count += 1
+                size += len(prepared[2])
+                now = time.monotonic()
+                if progress_callback and now - last_report >= 3.0:
+                    progress_callback(phase="preparing_tracks", tracks=count, bytes=size)
+                    last_report = now
+        report = {"version": 1, "builder": builder, "tracks": count, "bytes": size}
         if scope is not None:
             report["scope"] = {"bounds": list(bounds), "time_range_s": list(times)}
         return report
@@ -1113,7 +1274,7 @@ class FlightIndex:
                     def track_progress(**fields):
                         emit_progress(force=True, **fields)
                 report["prepared_tracks"] = cls._prepare_tracks(
-                    db, prepare_scope, progress_callback=track_progress)
+                    db, prepare_scope, progress_callback=track_progress, workers=workers)
                 db.execute("INSERT INTO metadata VALUES(?)", (json.dumps(report),))
                 db.commit()
                 if not finished:  # Finished rows leave no staging pages to reclaim.
