@@ -1,3 +1,4 @@
 prune evidence
 include src/dopplergeist/*.h
+include scripts/build_cuda.py
 recursive-include src/dopplergeist/data *.json

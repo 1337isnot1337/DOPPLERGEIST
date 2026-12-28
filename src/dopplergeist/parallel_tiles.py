@@ -176,12 +176,23 @@ def _first_refinement(worker_start, args):
 
 
 @contextmanager
-def tile_worker_lanes(workers, initializer, initargs, tile_dem_keys, chunk_size=1):
+def tile_worker_lanes(workers, initializer, initargs, tile_dem_keys, chunk_size=1, *, broad_clock=False):
     """Create pinned worker processes so spatial cache affinity is real."""
     from .data_access import _index_pool
 
     with ExitStack() as stack:
-        pools = [stack.enter_context(_index_pool(1, initializer, initargs)) for _ in range(workers)]
+        slots = ()
+        if broad_clock:
+            from . import gpu_acoustic
+            slots = stack.enter_context(gpu_acoustic.accelerator(workers, enabled=True))
+        # Register the dispatcher last. It must finish its in-flight requests
+        # before the spawned processes and their optional accelerator exit.
+        pools = []
+        for i in range(workers):
+            init, args = initializer, initargs
+            if i < len(slots):
+                init, args = gpu_acoustic.initialize, (slots[i], initializer, initargs)
+            pools.append(stack.enter_context(_index_pool(1, init, args)))
         if chunk_size != 1:
             pool = WorkerAffinePool(pools, tile_dem_keys, lambda result: result[2], chunk_size=chunk_size)
         else:

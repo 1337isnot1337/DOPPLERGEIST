@@ -2,6 +2,7 @@
 import hashlib
 import math
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,18 @@ else:
     ACOUSTIC_BACKEND = f"native-c-acoustic-v1:{_binary_hash}"
 
 _ERROR_POLICY = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+# Only a worker assigned a shared slot installs a CUDA client.
+_gpu_client = None
+
+
+def _try_gpu(method, *args):
+    if _gpu_client is not None and not _gpu_client.disabled:
+        try:
+            return getattr(_gpu_client, method)(_native.solve, *args)
+        except Exception as exc:
+            _gpu_client.disabled = True
+            print(f"GPU search paused. Continuing on CPU. {exc}", file=sys.stderr, flush=True)
+    return None
 
 
 def try_acoustic(track, t, observer, c, start, end, arrival_start, arrival_end, packed_factory):
@@ -58,7 +71,7 @@ def try_acoustic(track, t, observer, c, start, end, arrival_start, arrival_end, 
         return None
     output = tuple(np.empty(t.shape) for _ in range(3))
     args = (t, observer, *arrays, track.origin, start, end, c, arrival_start, arrival_end)
-    success = _native.solve(*args, *output)
+    success = _try_gpu("solve", args, output) or _native.solve(*args, *output)
     if not success:
         return None
     track._check_motion_support(t, observer, c)
@@ -111,6 +124,9 @@ def try_clock_grid(track, observer, starts, sample_times, c):
         return None
     arguments = (starts, sample_times, observer, track.spline.c, packed.c, packed.x,
                  track.origin, start, end, c, a, b)
+    result = _try_gpu("grid", *arguments)
+    if result is not None:
+        return result
     # Avoid solving an expanded grid when adjacent rows are likely to
     # share samples. The ordinary receive_grid path deduplicates those.
     solve = getattr(_native, "solve_grid", None)

@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 *.so
 *.pyd
+/src/dopplergeist/*.ptx
 .pytest_cache/
 .artifacts/
 /build/

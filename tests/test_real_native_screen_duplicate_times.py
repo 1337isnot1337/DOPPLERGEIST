@@ -91,6 +91,29 @@ class RecordedDuplicateTimeScreenTests(unittest.TestCase):
                 self.assertFalse(native.solve_grid(*args, factors, emissions.ravel()))
         self.assertEqual(native.successful_grid_calls() - before, 6)
 
+    @unittest.skipIf(native_acoustic._native is None, "optional acoustic extension is not built")
+    def test_optional_cuda_worker_matches_recorded_propagation_after_startup_checks(self):
+        from dopplergeist import gpu_acoustic
+
+        times, _, _, factors, emissions = self.arrays
+        with gpu_acoustic.accelerator(1) as slots:
+            if not slots:
+                self.skipTest("requires compiled PTX and a CUDA device")
+            client = gpu_acoustic._Client(slots[0])
+            with patch.object(native_acoustic, "_gpu_client", client):
+                # This track needs interval-specific motion checks. The shortcut
+                # that requires a whole-track speed bound must defer to Track.
+                self.assertIsNone(native_acoustic.try_clock_grid(
+                    self.track, self.observer, self.starts[:64], times, 343.))
+                # Three startup comparisons followed by an unaided GPU result.
+                for rows in (64, 65, 66, 67):
+                    receive = self.starts[:rows, None] + times[None, :]
+                    result = self.track.acoustic(receive.ravel(), self.observer, 343.)
+                    self.assertEqual(result[0].tobytes(), factors[:rows].tobytes())
+                    self.assertEqual(result[1].tobytes(), emissions[:rows].tobytes())
+                self.assertEqual(client.grid_calls, 0)
+                self.assertEqual(client.calls, 4)
+
     def assert_evidence_exact(self, actual, expected):
         self.assertEqual(actual is None, expected is None)
         if expected is not None:

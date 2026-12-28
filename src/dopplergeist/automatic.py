@@ -22,13 +22,17 @@ def _digest(path):
 def _audio_identity(request, config):
     # Discovery's scale exporter also depends on the preparation contract.
     modules = ("intake.py", "discovery.py", "advanced_discovery.py", "audio.py", "matching.py")
+    backend = os.environ.get("DOPPLERGEIST_MEDIAN_BACKEND", "cpu")
+    if backend == "ptx":
+        modules += ("gpu_median.py", "median.cu")
+        if Path(__file__).with_name("gpu_median.ptx").is_file():
+            modules += ("gpu_median.ptx",)
     # The hash identifies the recording. Its path changes when the jobs folder is moved.
     identity = {"request": {key: value for key, value in request.items() if key != "audio_path"},
             "source_sha256": _digest(request["audio_path"]),
             "discovery_settings": config.get("discovery", {}),
             "modules": {name: _digest(Path(__file__).parent / name) for name in modules},
             "packages": {name: version(name) for name in ("numpy", "scipy", "numba")}}
-    backend = os.environ.get("DOPPLERGEIST_MEDIAN_BACKEND", "cpu")
     if backend != "cpu":
         identity["median_backend"] = backend
         if backend == "cuda":

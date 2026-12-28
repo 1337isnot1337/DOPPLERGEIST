@@ -1074,6 +1074,8 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         runtime_identity["ridge_fit_backend"] = RIDGE_FIT_BACKEND
     if ACOUSTIC_BACKEND != "python-acoustic-v1":
         runtime_identity["acoustic_backend"] = ACOUSTIC_BACKEND
+    if os.environ.get("DOPPLERGEIST_GPU_SEARCH") == "1":
+        runtime_identity["cuda_search_requested"] = True
     if CPA_BACKEND != "python-cpa-v1":
         runtime_identity["cpa_backend"] = CPA_BACKEND
     if SCREEN_BACKEND != "python-screen-v1":
@@ -1230,7 +1232,12 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         initargs = ([index.path for index in indexes], terrain_root, terrain_options, events, measurements,
                     bounds, time_range_s, budget, parameters, filters, start_window, crs,
                     output / ".tile-workers", run_hash, score_kind, terrain_kind, receiver_mask, True)
-        context = tile_worker_lanes(workers, initialize_tile_worker, initargs, dem_keys)
+        # Only the uncertain-clock search has sufficiently large receive grids.
+        broad = (runtime_identity.get("cuda_search_requested", False) and mode == "robust_ridge"
+                 and ACOUSTIC_BACKEND != "python-acoustic-v1"
+                 and parameters.get("time_origin") is None
+                 and start_window is not None and start_window[1] - start_window[0] >= 60)
+        context = tile_worker_lanes(workers, initialize_tile_worker, initargs, dem_keys, broad_clock=broad)
     else:
         context = nullcontext(None)
     def finish_tile(stage, cells, future):
