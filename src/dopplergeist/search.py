@@ -11,7 +11,9 @@ from scipy.spatial import cKDTree
 
 from .geometry import AcousticSupportError, Track, _CANONICAL_ECEF, ecef
 from .matching import _CANONICAL_NATIVE_EVENT_VALIDATOR, _native_validate_ridge_events
-from .native_cpa import try_cpa_edges
+from .native_cpa import try_cpa_edges, try_cpa_stream
+
+_CANONICAL_CPA_EDGES = try_cpa_edges
 
 _CPA_COLUMNS = ["point_id", "flight_id", "emission_time", "receive_time", "distance_m", "speed_mps"]
 _CPA_DTYPE = np.dtype([(name, "int64" if name == "point_id" else object if name == "flight_id" else "float64")
@@ -207,11 +209,15 @@ class _PreparedCPATrack:
         for base in range(0,len(near),chunk_size):
             chosen=near[base:base+chunk_size]
             obs=observers[chosen]
-            neighbours=tree.query_ball_point(obs,max_distance+2*self.max_step,return_sorted=True)
-            counts=np.fromiter((len(a) for a in neighbours),dtype=int,count=len(neighbours))
-            if not counts.sum():continue
-            sample=np.concatenate(neighbours).astype(int)
-            projected = try_cpa_edges(pos, obs, counts, sample)
+            query_radius = max_distance+2*self.max_step
+            projected = (try_cpa_stream(pos, obs, query_radius)
+                         if try_cpa_edges is _CANONICAL_CPA_EDGES else None)
+            if projected is None:
+                neighbours=tree.query_ball_point(obs,query_radius,return_sorted=True)
+                counts=np.fromiter((len(a) for a in neighbours),dtype=int,count=len(neighbours))
+                if not counts.sum():continue
+                sample=np.concatenate(neighbours).astype(int)
+                projected = try_cpa_edges(pos, obs, counts, sample)
             if projected is None:
                 observer_index=np.repeat(np.arange(len(obs)),counts)
                 distance2=np.sum((pos[sample]-obs[observer_index])**2,axis=1)

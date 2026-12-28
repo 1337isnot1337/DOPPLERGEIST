@@ -87,3 +87,56 @@ def test_real_clock_crop_keeps_interval_motion_proof_guards():
     with pytest.raises(AcousticSupportError):
         prepared.raw_rows(observer, np.array([0]), case["radius_m"] + 1,
                           receive_time_bounds=outside_clock)
+
+
+def test_stream_and_two_event_traversal_match_the_reference():
+    """Use complete P28A segments and two recorded groups to check enumeration."""
+    import pandas as pd
+    from dopplergeist import matching, native_cpa, search
+
+    if native_cpa._native is None:
+        pytest.skip("optional CPA extension is not built")
+    first, second, queries = [prepare(c)[0] for c in CASES if c["track"]["typecode"] == "P28A"]
+    # The third track supplies observed query positions for a geometry check.
+    # These points are unrelated to the actual position of the microphone.
+    observers = np.ascontiguousarray(queries.track.xyz)
+    ids = np.arange(len(observers))
+
+    def passages():
+        raw = [row for track in (first, second) for row in track.raw_rows(observers, ids, 20000.)]
+        return pd.DataFrame(_ordered_cpa_rows(raw, 2.), columns=search._CPA_COLUMNS)
+
+    with patch.object(native_cpa, "_native", None):
+        original = passages()
+    for track in (first, second):
+        radius = 20000. + 2 * track.max_step
+        assert native_cpa.try_cpa_stream(track.position, observers, radius) is not None
+        boundary = np.linalg.norm(track.position[0] - observers[0])
+        assert native_cpa.try_cpa_stream(track.position, observers, boundary) is None
+    table = passages()
+    pd.testing.assert_frame_equal(table, original, check_exact=True)
+    for field in search._CPA_COLUMNS[2:]:
+        assert table[field].to_numpy().tobytes() == original[field].to_numpy().tobytes()
+
+    workload = json.loads((Path(__file__).parent / "data/real-search-workloads.json").read_text())
+    groups, _ = matching.prepare_events(workload["events"])
+    events = [groups[3], groups[6]]
+    # Bound the clock by the observed passes and the recording duration.
+    origin = float(table.receive_time.median() - np.median([e["cpa_receive_s"] for e in groups]))
+    width = float(table.receive_time.max() - table.receive_time.min() + max(e["cpa_receive_s"] for e in groups))
+
+    def enumerate_with(cap):
+        return matching.association_candidates(table, events, time_origin=origin,
+                                               time_tolerance_s=width, max_candidates=cap)
+
+    with patch.object(native_cpa, "_native", None):
+        expected = enumerate_with(20000)
+    assert {len(c["passes"]) for c in expected[0]} == {1, 2}
+    direct = matching._pair_assignments(table, events, 5., origin, width, 20000, search.filter_association_event)
+    assert direct == enumerate_with(20000) == expected
+    for cap in (10, len(expected[0]) - 1):
+        with patch.object(native_cpa, "_native", None), pytest.raises(ValueError) as reference:
+            enumerate_with(cap)
+        with pytest.raises(ValueError) as actual:
+            enumerate_with(cap)
+        assert str(actual.value) == str(reference.value)

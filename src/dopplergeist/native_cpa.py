@@ -50,3 +50,34 @@ def try_cpa_edges(position, observers, counts, sample):
     return ((endpoints[0, :first_count], endpoints[1, :last_count]),
             indices[0, :minimum_count], indices[1, :minimum_count],
             values[0, :minimum_count], values[1, :minimum_count])
+
+
+def try_cpa_stream(position, observers, radius):
+    """Reduce contiguous samples without materializing tree neighbour lists.
+
+    When the direct radius test approaches its rounding boundary, return
+    None to use the original SciPy query for this whole observer chunk.
+    """
+    if (_native is None or not hasattr(_native, "stream")
+            or type(radius) not in (int, float, np.float64)
+            or np.geterr() != _ERROR_POLICY):
+        return None
+    for array in position, observers:
+        if (type(array) is not np.ndarray or array.dtype != np.float64
+                or not array.flags.c_contiguous or not array.flags.aligned
+                or array.ndim != 2 or array.shape[1] != 3):
+            return None
+    n, count = len(position), len(observers)
+    if n < 2 or n > 16384 or not count or n * count > 1048576 or not 1. <= radius <= 1.e6:
+        return None
+    capacity = (n // 2) * count
+    endpoints = np.empty((2, count), dtype=np.intp)
+    indices = np.empty((2, capacity), dtype=np.intp)
+    values = np.empty((2, capacity), dtype=np.float64)
+    sizes = _native.stream(position, observers, radius, endpoints, indices, values)
+    if sizes is None:
+        return None
+    first_count, last_count, minimum_count = sizes
+    return ((endpoints[0, :first_count], endpoints[1, :last_count]),
+            indices[0, :minimum_count], indices[1, :minimum_count],
+            values[0, :minimum_count], values[1, :minimum_count])
