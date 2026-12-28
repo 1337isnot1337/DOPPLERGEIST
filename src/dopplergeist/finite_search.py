@@ -127,6 +127,7 @@ class RetentionLedger:
             with self.connect() as db:
                 db.executescript("""
                     PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
+                    BEGIN;
                     CREATE TABLE IF NOT EXISTS run(identity TEXT, score_kind TEXT);
                     CREATE TABLE IF NOT EXISTS stages(name TEXT PRIMARY KEY, checksum TEXT,
                         occurrences INTEGER, duplicates INTEGER, kept TEXT);
@@ -202,13 +203,34 @@ class RetentionLedger:
     @staticmethod
     def _checksum(records, kept, occurrences, duplicates, bounds=()):
         digest = hashlib.sha256()
+        # Keep each line identical to json.dumps(..., allow_nan=False).
+        # These are immutable JSON strings inside fixed, flat SQLite rows.
+        # Strings still use CPython's own JSON quoting. Exotic Python values,
+        # nonfinite numbers and nonstandard rows retain the generic path.
+        encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+        quote = json.encoder.encode_basestring_ascii
         for record in records:
-            digest.update(json.dumps(record, separators=(",", ":"), allow_nan=False).encode())
+            if (type(record) is tuple and len(record) == 5 and type(record[0]) is str
+                    and type(record[1]) is float and math.isfinite(record[1])
+                    and type(record[2]) is int and type(record[3]) is str and type(record[4]) is str):
+                key, score, n, kind, seed = record
+                line = f'[{quote(key)},{score!r},{n},{quote(kind)},{quote(seed)}]'
+            else:
+                line = encode(record)
+            digest.update(line.encode())
             digest.update(b"\n")
         digest.update(json.dumps(sorted(kept), separators=(",", ":")).encode())
         digest.update(json.dumps([occurrences, duplicates]).encode())
         for bound in bounds:
-            digest.update(json.dumps(bound, separators=(",", ":"), allow_nan=False).encode())
+            if (type(bound) is tuple and len(bound) == 4 and type(bound[0]) is str
+                    and (bound[1] is None or type(bound[1]) is float and math.isfinite(bound[1]))
+                    and type(bound[2]) is int and type(bound[3]) is str):
+                key, upper, n, detail = bound
+                score = 'null' if upper is None else repr(upper)
+                line = f'[{quote(key)},{score},{n},{quote(detail)}]'
+            else:
+                line = encode(bound)
+            digest.update(line.encode())
             digest.update(b"\n")
         return digest.hexdigest()
 
@@ -250,15 +272,18 @@ class RetentionLedger:
             row = db.execute("SELECT checksum FROM stages WHERE name=?", (stage,)).fetchone()
             return row[0] if row else None
 
+    def _stage_valid(self, db, stage, expected):
+        record = db.execute("SELECT checksum,kept,occurrences,duplicates FROM stages WHERE name=?", (stage,)).fetchone()
+        if record is None or record[0] != expected:
+            return False
+        rows = db.execute("SELECT mode_id,score,groups_count,kind,seed FROM records WHERE stage=? ORDER BY mode_id", (stage,))
+        bounds = db.execute("SELECT bound_id,upper_score,groups_count,detail FROM bounds WHERE stage=? ORDER BY bound_id", (stage,))
+        return self._checksum(rows, json.loads(record[1]), record[2], record[3], bounds) == expected
+
     def stage_valid(self, stage, expected):
         try:
             with self.connect() as db:
-                record = db.execute("SELECT checksum,kept,occurrences,duplicates FROM stages WHERE name=?", (stage,)).fetchone()
-                if record is None or record[0] != expected:
-                    return False
-                rows = db.execute("SELECT mode_id,score,groups_count,kind,seed FROM records WHERE stage=? ORDER BY mode_id", (stage,))
-                bounds = db.execute("SELECT bound_id,upper_score,groups_count,detail FROM bounds WHERE stage=? ORDER BY bound_id", (stage,))
-                return self._checksum(rows, json.loads(record[1]), record[2], record[3], bounds) == expected
+                return self._stage_valid(db, stage, expected)
         except (sqlite3.DatabaseError, ValueError, TypeError) as error:
             raise DataUnavailable("Corrupt finite retention stage") from error
 
@@ -269,8 +294,13 @@ class RetentionLedger:
         with self.connect() as db:
             stages = db.execute("SELECT name,checksum,occurrences,duplicates,kept FROM stages ORDER BY name")
             for name, checksum, occurrences, duplicates, kept in stages:
-                if not self.stage_valid(name, checksum):
-                    accounted = False
+                # Validate every stage against the same read snapshot. A
+                # separate SQLite open per stage is expensive on Windows.
+                try:
+                    if not self._stage_valid(db, name, checksum):
+                        accounted = False
+                except (sqlite3.DatabaseError, ValueError, TypeError) as error:
+                    raise DataUnavailable("Corrupt finite retention stage") from error
                 phase = name.split(":", 1)[0]
                 total = totals.setdefault(phase, {"stages": 0, "input_occurrences": 0, "exact_duplicates": 0,
                                                   "retained": 0, "discarded": 0})

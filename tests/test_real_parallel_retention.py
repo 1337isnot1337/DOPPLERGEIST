@@ -311,10 +311,21 @@ def test_real_ocean_provenance_survives_parallel_resume(tmp_path):
     try:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and child.is_alive():
-            children_file = Path(f"/proc/{child.pid}/task/{child.pid}/children")
-            children = [int(pid) for pid in children_file.read_text().split()] if children_file.exists() else []
-            workers = [pid for pid in children if Path(f"/proc/{pid}/cmdline").exists()
-                       and b"spawn_main" in Path(f"/proc/{pid}/cmdline").read_bytes()]
+            # A pool starts each process on the thread that first submits
+            # work to it. Linux lists children under that thread's task ID.
+            children = set()
+            for children_file in Path(f"/proc/{child.pid}/task").glob("*/children"):
+                try:
+                    children.update(map(int, children_file.read_text().split()))
+                except FileNotFoundError:
+                    continue
+            workers = []
+            for pid in children:
+                try:
+                    if b"spawn_main" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                        workers.append(pid)
+                except FileNotFoundError:
+                    continue
             checkpoints = list(output.glob("tile-*.json")) if output.exists() else []
             if workers and checkpoints and os.getpgid(child.pid) == child.pid:
                 break

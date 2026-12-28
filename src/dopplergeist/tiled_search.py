@@ -24,6 +24,7 @@ from pyproj import Transformer
 from .data_access import CONUS, DataUnavailable, cached_sha256, content_hash, sha256, write_json
 from .finite_search import RetentionLedger, bounded_assessment, classified_assessment, identify_mode, mode_seed
 from .geography import audible_bounds
+from . import fast_checkpoint
 from .resource_usage import process_peak_rss_kib
 from .geometry import ACOUSTIC_BACKEND, AcousticSupportError, ecef
 from .matching import RIDGE_FIT_BACKEND, _cache_ridge_fits
@@ -935,7 +936,7 @@ def _record_support(output, stage, counts, summary):
     if (counts.get("unsupported_cpa_tracks") or counts.get("unclassified_candidate_assessments")
             or counts.get("clock_excluded_unsupported_tracks") or counts.get("interval_supported_cpa_tracks")):
         (output / "support").mkdir(exist_ok=True)
-        write_json(output / "support" / (stage.replace(":", "-") + ".json"),
+        fast_checkpoint.write_support(output / "support" / (stage.replace(":", "-") + ".json"),
                    {"stage": stage, "unsupported_cpa_tracks": counts.get("unsupported_cpa_tracks", []),
                     "clock_excluded_unsupported_tracks": counts.get("clock_excluded_unsupported_tracks", []),
                     "interval_supported_cpa_tracks": counts.get("interval_supported_cpa_tracks", []),
@@ -1167,7 +1168,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         cached = None
         try:
             if checkpoint.exists():
-                record = json.loads(checkpoint.read_text())
+                encoded, record = fast_checkpoint.read_checkpoint(checkpoint)
                 if record["run_hash"] not in compatible_runs or record["payload_hash"] != content_hash(record["payload"]):
                     raise DataUnavailable("Corrupt tile checkpoint")
                 prior = record["payload"]
@@ -1175,7 +1176,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                     if _verified_terrain_hash(source["path"], terrain_hash_cache) != source["sha256"]:
                         raise DataUnavailable("Terrain changed since tile checkpoint")
                 if ledger.stage_valid(stage, prior.get("retention_checksum")):
-                    cached = checkpoint
+                    cached = fast_checkpoint.reuse(checkpoint, encoded, record, stage)
         except (DataUnavailable, ValueError, OSError) as error:
             cached = error
         return stage, cells, cached, None
@@ -1228,20 +1229,17 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
             dem_keys = lambda cells: tuple(Path(path).stem for path in paths)
         initargs = ([index.path for index in indexes], terrain_root, terrain_options, events, measurements,
                     bounds, time_range_s, budget, parameters, filters, start_window, crs,
-                    output / ".tile-workers", run_hash, score_kind, terrain_kind)
-        if receiver_mask is not None:
-            initargs += (receiver_mask,)
+                    output / ".tile-workers", run_hash, score_kind, terrain_kind, receiver_mask, True)
         context = tile_worker_lanes(workers, initialize_tile_worker, initargs, dem_keys)
     else:
         context = nullcontext(None)
     def finish_tile(stage, cells, future):
         checkpoint = output / f"tile-{stage[len('coarse:'):]}.json"
-        payload = None
+        payload = worker_path = None
         try:
             payload, worker_path, *_ = future.result()
             import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
-            write_json(checkpoint, {"run_hash": run_hash, "payload_hash": content_hash(payload), "payload": payload},
-                       compact=True)
+            prepared = fast_checkpoint.publish(checkpoint, payload, run_hash, stage)
             discard_retention_stage(worker_path)
         except (DataUnavailable, ValueError, OSError) as error:
             if payload is not None and not isinstance(error, TileFailure):
@@ -1249,8 +1247,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                               ("terrain_files", "terrain_ocean_tiles", "terrain_failures")}
                 return TileFailure(str(error), provenance)
             return error
+        finally:
+            fast_checkpoint.discard(payload, worker_path)
         advance_progress(stage, cells)
-        return checkpoint
+        return prepared
 
     def advance_progress(stage, cells):
         nonlocal processed_cells
@@ -1259,7 +1259,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
         if coarse_cells:
             report_search_progress(0.8 * processed_cells / coarse_cells)
 
-    with context as pool, ExitStack() as empty_batches:
+    with context as pool, ExitStack() as empty_batches, ExitStack() as active_wave:
         empty_batch_tiles = 0
 
         def flush_empty_tiles():
@@ -1276,6 +1276,10 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
             requests = requests_for_wave(wave, next_wave)
             results = (ordered_tile_results(pool, requests, workers, finish_tile) if pool is not None else
                        ((stage, cells, cached, cached is not None) for stage, cells, cached, _ in requests))
+            # An interrupted merge may keep this frame and the suspended
+            # generator alive through a traceback. Cancel pending tasks before
+            # shutting down the dispatcher, even when the iterator is retained.
+            active_wave.callback(results.close)
             for stage, cells, prepared, was_cached in results:
                 tile_id = stage[len("coarse:"):]
                 checkpoint = output / f"tile-{tile_id}.json"
@@ -1286,7 +1290,7 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                     if isinstance(prepared, BaseException):
                         raise prepared
                     if prepared is not None:
-                        payload = json.loads(prepared.read_text())["payload"]
+                        payload = fast_checkpoint.load(prepared)
                         if was_cached:
                             resumed += 1
                         restore_terrain(payload)
@@ -1360,157 +1364,165 @@ def search_national(indexes, terrain, events, measurements, *, time_range_s, out
                     flush_empty_tiles()
                 if terminal and (pool is None or was_cached or isinstance(prepared, BaseException)):
                     advance_progress(stage, cells)
+            active_wave.close()
             wave = sorted(next_wave, key=tile_order) if next_wave else None
         flush_empty_tiles()
         report_search_progress(0.8, force=True)
-    coarse = list(ranked)
-    # Refine only global finalists; tile selection never controls refinement rank.
-    refinement_failure = None
-    refinement_points_searched, refinement_points_skipped = 0, 0
-    fine_stages = 0
-    fine_resumed = 0
-    if ranked and budget.refine_spacing_m < budget.spacing_m:
-        # The fine grid reaches one coarse step in every direction from its row.
-        chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
-        try:
-            fine = budget.refine_spacing_m
-            width = math.ceil(budget.spacing_m / fine)
-            # Adaptive subdivision preserves cell area, so this denominator stays valid.
-            fine_work_total = len(chosen) * (2 * width + 1) ** 2
-            fine_work_done = 0
+        coarse = list(ranked)
+        # Refine only global finalists; tile selection never controls refinement rank.
+        refinement_failure = None
+        refinement_points_searched, refinement_points_skipped = 0, 0
+        fine_stages = 0
+        fine_resumed = 0
+        if ranked and budget.refine_spacing_m < budget.spacing_m:
+            # The fine grid reaches one coarse step in every direction from its row.
+            chosen = spread_rows(ranked, budget.refine_finalists, 1.05 * budget.spacing_m)
+            try:
+                fine = budget.refine_spacing_m
+                width = math.ceil(budget.spacing_m / fine)
+                # Adaptive subdivision preserves cell area, so this denominator stays valid.
+                fine_work_total = len(chosen) * (2 * width + 1) ** 2
+                fine_work_done = 0
 
-            def advance_fine_progress(cells):
-                nonlocal fine_work_done
-                fine_work_done += (cells[2] - cells[0]) * (cells[3] - cells[1])
-                fraction = 0.8 + 0.2 * fine_work_done / fine_work_total
-                report_search_progress(fraction, force=True)
+                def advance_fine_progress(cells):
+                    nonlocal fine_work_done
+                    fine_work_done += (cells[2] - cells[0]) * (cells[3] - cells[1])
+                    fraction = 0.8 + 0.2 * fine_work_done / fine_work_total
+                    report_search_progress(fraction, force=True)
 
-            completed_rectangles = []
-            if parallel:
-                from collections import deque
-                from concurrent.futures import Future
-                from .data_access import _index_pool
-                from .parallel_tiles import discard_pending_fine_ledgers, score_fine_tile
+                completed_rectangles = []
+                if parallel:
+                    from collections import deque
+                    from concurrent.futures import Future
+                    from .data_access import _index_pool
+                    from .parallel_tiles import discard_pending_fine_ledgers, score_fine_tile
 
-                # Every finalist's square is known now, so all pieces share one
-                # ordered queue; workers need not wait for a finalist to finish.
-                pending = deque()
-                for seed_index, row in enumerate(chosen):
-                    cx, cy = round(row["x"] / fine), round(row["y"] / fine)
-                    pending.extend((seed_index, tuple(completed_rectangles),
-                                    (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
-                                     min(cy + width + 1, y0 + budget.tile_cells)))
-                                   for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
-                                   for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
-                    completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
-                inflight = deque()
-                with _index_pool(workers, initialize_tile_worker, initargs) as fine_pool:
-                    try:
-                        while pending or inflight:
-                            while pending and len(inflight) < 2 * workers:
-                                seed_index, exclusions, cells = pending.popleft()
-                                stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
-                                # The currently retained floor is conservative for every
-                                # submitted piece, even if later merges raise it.
-                                floor = _retained_score_floor(ranked, budget.top_k)
-                                cached = fine_checkpoint(stage, cells, exclusions, floor)
-                                if cached is None:
-                                    future = fine_pool.submit(score_fine_tile, stage, cells, fine, exclusions, floor)
-                                else:
-                                    future = Future()
-                                    future.set_result((cached, None))
-                                inflight.append((cells, stage, future, floor, seed_index, exclusions))
-                            cells, stage, future, floor, seed_index, exclusions = inflight.popleft()
-                            try:
-                                payload, worker_path = future.result()
-                            except (DataUnavailable, ValueError, OSError) as error:
-                                if isinstance(error, TileFailure):
-                                    restore_terrain(error.provenance)
-                                parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
-                                if not parts:
-                                    raise
-                                pending.extendleft((seed_index, exclusions, part) for part in reversed(parts))
-                                continue
-                            restore_terrain(payload)
-                            refinement_points_skipped += payload["skipped"]
-                            if worker_path is None and "retention_checksum" not in payload:
-                                advance_fine_progress(cells)
-                                continue
-                            if worker_path is not None:
-                                import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
-                                discard_retention_stage(worker_path)
-                                fine_checkpoint(stage, cells, exclusions, floor, payload)
-                            else:
-                                fine_resumed += 1
-                            _record_support(output, stage, payload["counts"], support)
-                            fine_stages += 1
-                            refinement_points_searched += payload["grid_points"]
-                            ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
-                                                      ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
-                            advance_fine_progress(cells)
-                    finally:
-                        discard_pending_fine_ledgers(inflight)
-            else:
-                for seed_index, row in enumerate(chosen):
-                    # Subdivide the refinement square as well, retaining hard grid limits.
-                    cx, cy = round(row["x"] / fine), round(row["y"] / fine)
-                    for y0 in range(cy - width, cy + width + 1, budget.tile_cells):
-                        for x0 in range(cx - width, cx + width + 1, budget.tile_cells):
-                            root = (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
-                                    min(cy + width + 1, y0 + budget.tile_cells))
-                            pending = [root]
-                            while pending:
-                                cells = pending.pop()
-                                stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
-                                floor = _retained_score_floor(ranked, budget.top_k)
-                                payload = fine_checkpoint(stage, cells, completed_rectangles, floor)
-                                if payload is None:
-                                    failures_before = len(getattr(terrain, "failures", ()))
-                                    points = tile_points(cells, fine, bounds, terrain, crs, receiver_mask)
-                                    keep = np.ones(len(points), dtype=bool)
-                                    for left, bottom, right, top in completed_rectangles:
-                                        keep &= ~((points.x >= left * fine) & (points.x < right * fine)
-                                                  & (points.y >= bottom * fine) & (points.y < top * fine))
-                                    skipped = int((~keep).sum())
-                                    points = points[keep]
-                                    if not len(points):
-                                        refinement_points_skipped += skipped
-                                        advance_fine_progress(cells)
-                                        continue
+                    # Every finalist's square is known now, so all pieces share one
+                    # ordered queue; workers need not wait for a finalist to finish.
+                    pending = deque()
+                    for seed_index, row in enumerate(chosen):
+                        cx, cy = round(row["x"] / fine), round(row["y"] / fine)
+                        pending.extend((seed_index, tuple(completed_rectangles),
+                                        (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
+                                         min(cy + width + 1, y0 + budget.tile_cells)))
+                                       for y0 in range(cy - width, cy + width + 1, budget.tile_cells)
+                                       for x0 in range(cx - width, cx + width + 1, budget.tile_cells))
+                        completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+                    inflight = deque()
+                    from .parallel_tiles import ReadyWorkerPool
+                    # Reuse initialized processes, with the same fine-stage
+                    # submission window, exclusions, floors and ordered merges.
+                    reuse = isinstance(pool, ReadyWorkerPool)
+                    with (nullcontext(pool) if reuse else
+                          _index_pool(workers, initialize_tile_worker, initargs)) as fine_pool:
+                        try:
+                            while pending or inflight:
+                                while pending and len(inflight) < 2 * workers:
+                                    seed_index, exclusions, cells = pending.popleft()
+                                    stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
+                                    # The currently retained floor is conservative for every
+                                    # submitted piece, even if later merges raise it.
+                                    floor = _retained_score_floor(ranked, budget.top_k)
+                                    cached = fine_checkpoint(stage, cells, exclusions, floor)
+                                    if cached is None:
+                                        future = fine_pool.submit(score_fine_tile, stage, cells, fine, exclusions, floor)
+                                    else:
+                                        future = Future()
+                                        future.set_result((cached, None))
+                                    inflight.append((cells, stage, future, floor, seed_index, exclusions))
+                                cells, stage, future, floor, seed_index, exclusions = inflight.popleft()
+                                try:
+                                    payload, worker_path = future.result()
+                                except (DataUnavailable, ValueError, OSError) as error:
+                                    if isinstance(error, TileFailure):
+                                        restore_terrain(error.provenance)
+                                    parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
+                                    if not parts:
+                                        raise
+                                    pending.extendleft((seed_index, exclusions, part) for part in reversed(parts))
+                                    continue
+                                restore_terrain(payload)
+                                refinement_points_skipped += payload["skipped"]
+                                if worker_path is None and "retention_checksum" not in payload:
+                                    advance_fine_progress(cells)
+                                    continue
+                                if worker_path is not None:
                                     try:
-                                        tracks, points = _tracks_for_points(
-                                            indexes, _expanded_bounds(cells, fine, radius, crs), time_range_s,
-                                            budget, points, terrain, radius, parameters.get("c", 343.0), filters)
-                                        rows, counts = _score(points, tracks, events, measurements, budget, parameters,
-                                                              filters, start_window, ledger=ledger, stage=stage,
-                                                              score_floor=floor)
-                                    except (DataUnavailable, ValueError, OSError) as error:
-                                        parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
-                                        if not parts:
-                                            raise
-                                        pending.extend(reversed(parts))
-                                        continue
-                                    files = getattr(terrain, "files", {})
-                                    names = getattr(terrain, "last_sample_files", set())
-                                    payload = {"ranked": rows, "counts": counts, "grid_points": len(points),
-                                               "skipped": skipped, "retention_checksum": ledger.checksum(stage),
-                                               "terrain_files": [files[name] for name in sorted(names) if name in files],
-                                               "terrain_ocean_tiles": sorted(getattr(terrain, "last_sample_ocean_tiles", set())),
-                                               "terrain_failures": getattr(terrain, "failures", [])[failures_before:]}
-                                    fine_checkpoint(stage, cells, completed_rectangles, floor, payload)
+                                        import_retention_stage(ledger, worker_path, stage, payload["retention_checksum"])
+                                    finally:
+                                        discard_retention_stage(worker_path)
+                                    fine_checkpoint(stage, cells, exclusions, floor, payload)
                                 else:
                                     fine_resumed += 1
-                                    restore_terrain(payload)
-                                refinement_points_skipped += payload["skipped"]
                                 _record_support(output, stage, payload["counts"], support)
                                 fine_stages += 1
                                 refinement_points_searched += payload["grid_points"]
                                 ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
                                                           ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
                                 advance_fine_progress(cells)
-                    completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
-        except (DataUnavailable, ValueError, OSError) as error:
-            refinement_failure = str(error)
+                        finally:
+                            discard_pending_fine_ledgers(inflight)
+                else:
+                    for seed_index, row in enumerate(chosen):
+                        # Subdivide the refinement square as well, retaining hard grid limits.
+                        cx, cy = round(row["x"] / fine), round(row["y"] / fine)
+                        for y0 in range(cy - width, cy + width + 1, budget.tile_cells):
+                            for x0 in range(cx - width, cx + width + 1, budget.tile_cells):
+                                root = (x0, y0, min(cx + width + 1, x0 + budget.tile_cells),
+                                        min(cy + width + 1, y0 + budget.tile_cells))
+                                pending = [root]
+                                while pending:
+                                    cells = pending.pop()
+                                    stage = f"fine:{seed_index}:{cells[0]}:{cells[1]}"
+                                    floor = _retained_score_floor(ranked, budget.top_k)
+                                    payload = fine_checkpoint(stage, cells, completed_rectangles, floor)
+                                    if payload is None:
+                                        failures_before = len(getattr(terrain, "failures", ()))
+                                        points = tile_points(cells, fine, bounds, terrain, crs, receiver_mask)
+                                        keep = np.ones(len(points), dtype=bool)
+                                        for left, bottom, right, top in completed_rectangles:
+                                            keep &= ~((points.x >= left * fine) & (points.x < right * fine)
+                                                      & (points.y >= bottom * fine) & (points.y < top * fine))
+                                        skipped = int((~keep).sum())
+                                        points = points[keep]
+                                        if not len(points):
+                                            refinement_points_skipped += skipped
+                                            advance_fine_progress(cells)
+                                            continue
+                                        try:
+                                            tracks, points = _tracks_for_points(
+                                                indexes, _expanded_bounds(cells, fine, radius, crs), time_range_s,
+                                                budget, points, terrain, radius, parameters.get("c", 343.0), filters)
+                                            rows, counts = _score(points, tracks, events, measurements, budget, parameters,
+                                                                  filters, start_window, ledger=ledger, stage=stage,
+                                                                  score_floor=floor)
+                                        except (DataUnavailable, ValueError, OSError) as error:
+                                            parts = _split_tile_cells(cells) if _tile_capacity_error(error) else []
+                                            if not parts:
+                                                raise
+                                            pending.extend(reversed(parts))
+                                            continue
+                                        files = getattr(terrain, "files", {})
+                                        names = getattr(terrain, "last_sample_files", set())
+                                        payload = {"ranked": rows, "counts": counts, "grid_points": len(points),
+                                                   "skipped": skipped, "retention_checksum": ledger.checksum(stage),
+                                                   "terrain_files": [files[name] for name in sorted(names) if name in files],
+                                                   "terrain_ocean_tiles": sorted(getattr(terrain, "last_sample_ocean_tiles", set())),
+                                                   "terrain_failures": getattr(terrain, "failures", [])[failures_before:]}
+                                        fine_checkpoint(stage, cells, completed_rectangles, floor, payload)
+                                    else:
+                                        fine_resumed += 1
+                                        restore_terrain(payload)
+                                    refinement_points_skipped += payload["skipped"]
+                                    _record_support(output, stage, payload["counts"], support)
+                                    fine_stages += 1
+                                    refinement_points_searched += payload["grid_points"]
+                                    ranked = merge_candidates(itertools.chain(ranked, payload["ranked"]), budget.top_k,
+                                                              ledger=ledger, stage=f"fine-global:{seed_index}:{cells[0]}:{cells[1]}")
+                                    advance_fine_progress(cells)
+                        completed_rectangles.append((cx - width, cy - width, cx + width + 1, cy + width + 1))
+            except (DataUnavailable, ValueError, OSError) as error:
+                refinement_failure = str(error)
     coverage = [i.coverage_for(bounds, time_range_s) for i in indexes]
     # Aircraft outside the receiver rectangle can still be audible inside it.
     # Use a conservative geographic envelope for scope accounting as well as
