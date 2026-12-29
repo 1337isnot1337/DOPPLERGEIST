@@ -631,7 +631,8 @@ class Handler(BaseHTTPRequestHandler):
     def _file(self, path, download=False):
         if os.name == "nt" and download and path.suffix.lower() == ".json":
             # Let the worker replace live JSON even if the HTTP client stalls.
-            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=path.parent, suffix=".tmp") as snapshot:
+            # Saved jobs may be read-only. Spill to the system temp directory.
+            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, suffix=".tmp") as snapshot:
                 with read_snapshot(lambda: path.open("rb")) as source:
                     shutil.copyfileobj(source, snapshot)
                 snapshot.seek(0)

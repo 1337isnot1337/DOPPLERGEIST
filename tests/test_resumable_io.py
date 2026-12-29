@@ -4,7 +4,9 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -113,7 +115,27 @@ def test_receipt_failure_does_not_strand_an_unverifiable_file(tmp_path, monkeypa
 
 def test_result_download_preserves_requested_range(tmp_path):
     jobs.result(tmp_path, "running", progress=0.5)
-    path = tmp_path / "result.json"
+    check_download_range(tmp_path / "result.json")
+
+
+def test_windows_snapshot_can_spill_outside_read_only_job(tmp_path, monkeypatch):
+    jobs.result(tmp_path, "running", progress=0.5)
+    monkeypatch.setattr(service, "os", SimpleNamespace(name="nt", SEEK_END=os.SEEK_END))
+
+    def spool(**options):
+        if options.get("dir") == tmp_path:
+            raise PermissionError("Read-only saved job")
+        # Exercise disk rollover even for a small status document.
+        options["max_size"] = 1
+        return tempfile.SpooledTemporaryFile(**options)
+
+    snapshot = Mock(side_effect=spool)
+    monkeypatch.setattr(service, "tempfile", SimpleNamespace(SpooledTemporaryFile=snapshot))
+    check_download_range(tmp_path / "result.json")
+    snapshot.assert_called_once()
+
+
+def check_download_range(path):
     handler = service.Handler.__new__(service.Handler)
     handler.headers = {"Range": "bytes=2-6"}
     handler.send_response, handler.send_header, handler.end_headers = Mock(), Mock(), Mock()
