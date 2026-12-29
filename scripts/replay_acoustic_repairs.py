@@ -21,15 +21,23 @@ def main():
     p.add_argument('--max-frequency-hz',type=float,default=1600.)
     p.add_argument('--jobs',type=int,default=4,choices=range(1,5))
     p.add_argument('--timeout-s',type=int,default=600,choices=range(1,1801))
-    args=p.parse_args();args.output.mkdir(parents=True,exist_ok=False)
+    args=p.parse_args()
     cases=json.loads(args.manifest.read_text())['cases'];results={}
+    selected = {case['id']: case for case in cases}
+    if len(selected) != len(cases):
+        p.error("Each recording needs a distinct case ID")
+    args.output.mkdir(parents=True,exist_ok=False)
     env=dict(os.environ,PYTHONPATH=str(args.source_root.resolve()/'src'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',MPLBACKEND='Agg')
     probe="import json;from dopplergeist import episode_discovery as d;print(json.dumps(dict(code=d._code_identity(),settings=d.asdict(d.DiscoverySettings(max_frequency_hz="+repr(args.max_frequency_hz)+")))))"
     expected=json.loads(subprocess.check_output([sys.executable,'-c',probe],env=env,cwd=args.source_root,text=True))
     if args.reuse:
         for line in (args.reuse/'results.jsonl').read_text().splitlines():
-            r=json.loads(line);case=next(c for c in cases if c['id']==r['case_id'])
-            if r['status']!='complete':continue
+            r = json.loads(line)
+            case = selected.get(r['case_id'])
+            if case is None or r['status'] != 'complete':
+                continue
+            if r.get('source_sha256') != case['sha256']:
+                continue
             root=args.reuse/case['id'];a=json.loads((root/'discovery/discovery.json').read_text())
             if a.get('status')!='complete' or a['source_sha256']!=case['sha256']:continue
             if a['settings']!=expected['settings'] or a['code']['implementation_sha256']!=expected['code']['implementation_sha256']:continue
@@ -37,7 +45,6 @@ def main():
             # agree. Fresh cases are checked against these identities below.
             r['reused_from']=str(root.resolve());results[case['id']]=r
             (args.output/case['id']).symlink_to(root.resolve(),target_is_directory=True)
-    env=dict(os.environ,PYTHONPATH=str(args.source_root.resolve()/'src'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',MPLBACKEND='Agg')
     runner=Path(__file__).with_name('validate_acoustic_episodes.py').resolve()
     def run(case):
         command=[sys.executable,str(runner),'--manifest',str(args.manifest.resolve()),'--source-root',str(args.source_root.resolve()),
@@ -49,8 +56,17 @@ def main():
             result=dict(case_id=case['id'],status='failed',error=f'Replay exceeded{args.timeout_s}s wall budget')
         print(case['id'],result['status'],result.get('proposals'),round(result.get('runtime_s',0),2),flush=True)
         return result
+    def largest_first(case):
+        try:
+            return -Path(case['path']).stat().st_size
+        except OSError:
+            # Let the case runner record the input error alongside the other outcomes.
+            return 0
+
+    pending = [c for c in cases if c['id'] not in results]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for result in pool.map(run,sorted([c for c in cases if c['id'] not in results],key=lambda c:-Path(c['path']).stat().st_size)):results[result['case_id']]=result
+        for result in pool.map(run, sorted(pending, key=largest_first)):
+            results[result['case_id']] = result
     rows=[results[c['id']] for c in cases]
     # Preserve every outcome even if the arm is incompatible or all scans fail.
     (args.output/'results.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))

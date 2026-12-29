@@ -52,6 +52,32 @@ of a three-track subgroup rose from 7.6875 to 7.875 seconds over 12 seconds.
 That crossed the 65% threshold, so the scanner skipped one parent check.
 The same five tracks formed the final group.
 
+### December 29 replay from audio
+
+OpenAI Codex ran the [previous detector](https://github.com/1337isnot1337/DOPPLERGEIST/commit/be9ba9c57c36e7667510c574545138e4ae7e38d4)
+and the [corrected detector](https://github.com/1337isnot1337/DOPPLERGEIST/commit/c006f80982bfad3adaeab1f83f1165da796e4b08)
+on the same 27 complete recordings at 40–1,600 Hz. These are the November 14
+inputs without the mixed hour. They include three labelled non-jet aircraft
+recordings, six background recordings and 18 DEMAND recordings. All 54 scans
+completed. Each version reused its first two results, AeroSonicDB 0001 and
+DEMAND TCAR. Both versions found 89 proposals containing 188 tracks. Eleven
+recordings produced no proposals.
+
+Counting active observation cells at each time boundary gave an independent
+check on the intervals, gaps, duration and support fraction. The previous
+report failed this check for 23 proposals across eight recordings. All 89
+corrected reports passed. The correction removed 57 false gaps and restored
+7.6875 seconds summed over proposals, which can overlap. The minimum number
+of neighbours with resolved motion fell in 27 of 45 multi-track proposals.
+
+The measured ridges, group memberships, acceptance paths and matching
+eligibility stayed the same. Decision counts and saved traces also agreed,
+though 21 recordings reached the limit of 100 saved decisions. These scans
+did not run flight search or estimate locations.
+
+The runs used Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1, FFmpeg 6.1.1 and
+the native prominence helper. Reproduction commands appear below.
+
 ## November 14 performance repair
 
 The November 14 run used main through `7b72bb4`. The product CLI still
@@ -99,8 +125,8 @@ Before running, the three publisher-labeled AeroSonicDB turbofan cases
 `case-0002`, `case-0039`, `case-0008` and the DLR A320 case were excluded from the
 new evaluation under the current non-jet policy. The 32-case historical results
 below are preserved with their original denominators. DEMAND SCAFE is actually
-48 kHz, despite the old manifest description; its unchanged channel-1 source hash
-matches the public 48 kHz archive. Only that description was corrected.
+48 kHz. The channel-1 WAV in the public 48 kHz archive matches the original
+checksum. The manifest now names that archive.
 
 Reproduction uses `scripts/benchmark_episode_linking.py --manifest MANIFEST
 --baseline-root BASELINE --optimized-root OPTIMIZED --output NEW_DIRECTORY` with
@@ -479,69 +505,111 @@ software gate, not aircraft identification or localization validation.
 
 ## Reproduction
 
-Restore the existing real media using the original manifest's sources and
-checksums. Use absolute local `path` entries when running the following commands;
-input checksums are checked before decoding. Do not overwrite existing outputs.
+### Select the recordings
 
-Create local absolute-path manifests from the unchanged source manifest after
-restoring its media paths:
+Start at the repository root. Restore the public recordings to the paths in
+the source manifest. Use channel 1 from `SCAFE_48k.zip` for DEMAND SCAFE.
+The runner checks each recording against the stored digest before decoding.
+
+The November 14 comparison uses 28 recordings. Its order matters because
+the first implementation to run alternates between recordings. The following
+commands leave out the four excluded aircraft recordings. The smaller selection
+also omits the hour recording. The archived results above keep their original
+denominators of 32 and 31.
 
 ```bash
-python - <<'PYCODE'
+run=$(mktemp -d)
+python - "$run" <<'PYCODE'
 import json
 from pathlib import Path
-m=json.loads(Path('benchmarks/acoustic-episodes-349/manifest.json').read_text())
-for case in m['cases']:
-    case['path']=str(Path(case['path']).resolve())
-Path('/tmp/dg-all-cases.json').write_text(json.dumps(m,indent=2)+'\n')
-m['cases']=[case for case in m['cases'] if case['id']!='whole-reference']
-Path('/tmp/dg-non-hour-cases.json').write_text(json.dumps(m,indent=2)+'\n')
+import sys
+from scripts.benchmark_episode_linking import registered_manifest
+
+out = Path(sys.argv[1])
+manifest = registered_manifest()
+for case in manifest["cases"]:
+    case["path"] = str(Path(case["path"]).resolve())
+(out / "registered.json").write_text(json.dumps(manifest, indent=2) + "\n")
+nonhour = [case for case in manifest["cases"] if case["id"] != "whole-reference"]
+(out / "nonhour.json").write_text(json.dumps({"cases": nonhour}, indent=2) + "\n")
 PYCODE
 ```
 
+Use `"$run/registered.json"` for the 28-case performance benchmark. Its
+runner checks the ordered IDs, checksums and four exclusions. To compare
+the December 29 corrections on the 27 shorter recordings, use the same
+native helper and frequency range for both versions.
+
 ```bash
-git worktree add /tmp/dg-old 451b67f01dcd1dfe44d47c42407f404706a5a9b7
-git worktree add /tmp/dg-pr-before 3447e33ec6760d55f3fc2457c616d559b1a49944
-git worktree add /tmp/dg-repaired 9b4ea5839638d17cb3127071c294a48a4b644972
-
-# The historical runner selects discovery.py in each historical checkout.
-python /tmp/dg-pr-before/scripts/validate_acoustic_episodes.py \
-  --manifest /tmp/dg-all-cases.json --source-root /tmp/dg-old \
-  --output /absolute/new-legacy
-python /tmp/dg-pr-before/scripts/validate_acoustic_episodes.py \
-  --manifest /tmp/dg-all-cases.json --source-root /tmp/dg-pr-before \
-  --output /absolute/new-before
-python scripts/replay_acoustic_repairs.py --jobs 4 --timeout-s 1800 \
-  --manifest /tmp/dg-all-cases.json --source-root /tmp/dg-repaired \
-  --output /absolute/new-repaired
-python scripts/replay_acoustic_repairs.py --jobs 4 --timeout-s 1800 \
-  --manifest /tmp/dg-non-hour-cases.json --source-root /tmp/dg-repaired \
-  --max-frequency-hz 6000 --output /absolute/new-wide
-python scripts/compare_acoustic_repairs.py --manifest /tmp/dg-all-cases.json \
-  --legacy /absolute/new-legacy --before /absolute/new-before \
-  --repaired /absolute/new-repaired --wide /absolute/new-wide \
-  --output /absolute/new-comparison
-
-PYTHONPATH=src python -m pytest -q tests/test_real_episode_repair.py \
-  tests/test_real_episode_motion.py tests/test_real_episode_artifact.py \
-  tests/test_real_episode_cli.py
+(
+  set -e
+  git worktree add --detach "$run/previous" be9ba9c57c36e7667510c574545138e4ae7e38d4
+  for root in "$run/previous" "$PWD"
+  do
+    (cd "$root" && python setup.py build_ext --inplace)
+    PYTHONPATH="$root/src" python -c 'from dopplergeist._native_ridge import peak_local_prominence'
+  done
+  python scripts/replay_acoustic_repairs.py --jobs 1 --max-frequency-hz 1600 \
+    --manifest "$run/nonhour.json" --source-root "$run/previous" --output "$run/previous-results"
+  python scripts/replay_acoustic_repairs.py --jobs 1 --max-frequency-hz 1600 \
+    --manifest "$run/nonhour.json" --source-root "$PWD" --output "$run/current-results"
+)
 ```
 
-`all-cases.json` selects every entry of the original32-case manifest;
-`non-hour-cases.json` selects the same entries except `whole-reference`.
-No published input is selected or dropped based on detector output.
+Check each `summary.json` for 27 complete cases. A missing recording has a
+failed row. An empty detection on a valid recording has a complete row with
+zero proposals. To resume a subset, pass `--reuse` with the previous output
+directory and choose a new output directory. Keep the previous directory in
+place because the new run links to compatible results there.
 
-The public prediction-only ablation was also executed:
+### Compare historical implementations on the eligible recordings
+
+The following commands run the earlier implementations on the filtered
+selection. The historical repair predates the December 29 corrections.
+
+```bash
+git worktree add --detach "$run/old" 451b67f01dcd1dfe44d47c42407f404706a5a9b7
+git worktree add --detach "$run/before" 3447e33ec6760d55f3fc2457c616d559b1a49944
+git worktree add --detach "$run/repaired" 9b4ea5839638d17cb3127071c294a48a4b644972
+
+# The historical runner selects discovery.py in each historical checkout.
+python "$run/before/scripts/validate_acoustic_episodes.py" \
+  --manifest "$run/registered.json" --source-root "$run/old" \
+  --output "$run/legacy-results"
+python "$run/before/scripts/validate_acoustic_episodes.py" \
+  --manifest "$run/registered.json" --source-root "$run/before" \
+  --output "$run/before-results"
+python scripts/replay_acoustic_repairs.py --jobs 1 --timeout-s 1800 \
+  --manifest "$run/registered.json" --source-root "$run/repaired" \
+  --output "$run/repaired-results"
+python scripts/replay_acoustic_repairs.py --jobs 1 --timeout-s 1800 \
+  --manifest "$run/nonhour.json" --source-root "$run/repaired" \
+  --max-frequency-hz 6000 --output "$run/wide-results"
+python scripts/compare_acoustic_repairs.py --manifest "$run/registered.json" \
+  --legacy "$run/legacy-results" --before "$run/before-results" \
+  --repaired "$run/repaired-results" --wide "$run/wide-results" \
+  --output "$run/comparison"
+```
+
+For the prediction-only ablation on the same hour recording, run
 
 ```bash
 PYTHONPATH=src python scripts/ablate_acoustic_prediction.py \
-  --before-root /tmp/dg-pr-before \
-  --pcm-cache /absolute/new-before/whole-reference/intake \
-  --references /absolute/new-legacy/whole-reference/discovery/discovery.json \
-  --output /absolute/new-prediction-ablation
+  --before-root "$run/before" \
+  --pcm-cache "$run/before-results/whole-reference/intake" \
+  --references "$run/legacy-results/whole-reference/discovery/discovery.json" \
+  --output "$run/prediction-ablation"
 ```
 
-Use the same interpreter/dependencies across arms. The measured environment was
-Python3.14, NumPy2.5.4, SciPy1.18.1 and FFmpeg n9.0.2. Exact versions are recorded
-in detector/intake outputs. Content IDs are deterministic for unchanged measured
-observations; a different numerical stack can change observations and their IDs.
+The input selection and the two December 29 regressions can also be checked
+without downloading the WAV files.
+
+```bash
+PYTHONPATH=src python -m pytest -q tests/test_episode_replay.py \
+  tests/test_real_episode_repair.py::test_recorded_mixed_hops_preserve_coverage_and_real_gaps \
+  tests/test_real_episode_repair.py::test_recorded_partial_relations_do_not_count_as_resolved_motion
+```
+
+Use the same interpreter and dependencies across runs. The historical study
+used Python 3.14, NumPy 2.5.4, SciPy 1.18.1 and FFmpeg n9.0.2. A different
+numerical stack can change measured values and their content IDs.

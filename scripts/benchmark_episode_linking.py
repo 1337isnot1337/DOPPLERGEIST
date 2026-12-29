@@ -9,6 +9,30 @@ import subprocess
 import sys
 
 
+def registered_manifest():
+    """Keep the November 14 order, which determines which arm runs first."""
+    source = Path(__file__).resolve().parents[1] / "benchmarks/acoustic-episodes-349/manifest.json"
+    excluded = ["case-0002", "case-0039", "case-0008", "dlr-seven-second"]
+    cases = [c for c in json.loads(source.read_text())["cases"] if c["id"] not in excluded]
+    if len(cases) != 28:
+        raise ValueError("Expected 28 registered recordings")
+    return {"cases": cases, "policy_exclusions": excluded}
+
+
+def check_registration(manifest):
+    # Media can live anywhere. The child runner checks the actual file digest.
+    def identities(cases):
+        return [(c["id"], c["sha256"]) for c in cases]
+
+    expected = registered_manifest()
+    exclusions = [c.get("id", c.get("case_id")) if isinstance(c, dict) else c
+                  for c in manifest.get("policy_exclusions", [])]
+    if (identities(manifest["cases"]) != identities(expected["cases"])
+            or len(exclusions) != len(expected["policy_exclusions"])
+            or set(exclusions) != set(expected["policy_exclusions"])):
+        raise ValueError("Expected the original case order, checksums and four excluded case IDs")
+
+
 def write_csv(path, rows):
     with path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
@@ -23,9 +47,11 @@ def main():
     parser.add_argument("--optimized-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_text())
-    if len(manifest["cases"]) != 28 or len(manifest.get("policy_exclusions", [])) != 4:
-        parser.error("Expected all 28 registered cases and four explicit exclusions")
+    try:
+        manifest = json.loads(args.manifest.read_text())
+        check_registration(manifest)
+    except (KeyError, TypeError, ValueError) as exc:
+        parser.error(f"Invalid registered manifest: {exc}")
     roots = {"baseline": args.baseline_root.resolve(), "optimized": args.optimized_root.resolve()}
     for root in roots.values():
         subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src", "scripts"], cwd=root, check=True)
