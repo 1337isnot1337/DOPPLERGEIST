@@ -3,6 +3,12 @@
 # Listed source revisions have been checked against recorded observations;
 # unlisted edits disable the prepared-track fast path.
 PREPARED_DATA_ACCESS_EQUIVALENCE = {
+    # Cache locking, transfer validation and progress reporting do not
+    # change the decoder, normalization or prepared track bytes.
+    "0469832f48c1984d803c36bd3fa2b5e88115214060e81f5a71e57635a7f1f1bb": (
+        "ce99b6aa61f2b9d69655b3ff2258cbee62837c7847c60567affa5a582ea1f398",
+        "f7f3dce87a141eb12f6469ba7976f23339a74cce8309d4f8c05ce5ac4b9d9e66",
+    ),
     # Archive grouping, ordered preparation and file identity checks change
     # neither the decoder nor the numeric track format.
     "ce99b6aa61f2b9d69655b3ff2258cbee62837c7847c60567affa5a582ea1f398": (

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 
+from ._file_io import atomic_output, replace_file
 from .data_access import DataUnavailable, content_hash, write_json
 
 _KEY = "unclassified_candidate_assessments"
@@ -114,7 +115,7 @@ def publish(checkpoint, payload, run_hash, stage):
         if hashlib.file_digest(stream, "sha256").digest() != item.digest:
             raise DataUnavailable("Staged worker checkpoint changed")
     try:
-        item.path.replace(checkpoint)
+        replace_file(item.path, checkpoint)
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
@@ -190,9 +191,7 @@ def write_support(path, value, *, compact):
     if halves is None:
         return write_json(path, dict(value, **{_KEY: json.loads(details.data.tobytes())}), compact=compact)
     head, tail = halves
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("wb") as out:
+    with atomic_output(path, binary=True) as out:
         out.write(head)
         out.write(details.data)
         out.write(tail)
-    temporary.replace(path)

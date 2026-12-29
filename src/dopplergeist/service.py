@@ -7,6 +7,8 @@ import math
 import mimetypes
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import traceback
@@ -16,6 +18,7 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ._file_io import read_json, read_snapshot
 from .contracts import MAX_RUNTIME_S
 from .event_reviews import apply_review, read_reviews
 from .geography import public_profiles
@@ -215,11 +218,11 @@ class JobServer(ThreadingHTTPServer):
         and an hour of audio can have megabytes of events.
         """
         path = directory / "result.json"
-        info = path.stat()
+        info = read_snapshot(path.stat)
         key = info.st_mtime_ns, info.st_size, info.st_ino
         saved = self._snapshots.get(directory.name)
         if saved is None or saved[0] != key:
-            value = json.loads(path.read_text())
+            value = read_json(path)
             if not isinstance(value, dict):
                 raise ValueError("The saved result of this job is damaged")
             events = json.dumps(value.get("events")).encode()
@@ -626,12 +629,19 @@ class Handler(BaseHTTPRequestHandler):
         return int(first), min(size, int(last) + 1) if last else size
 
     def _file(self, path, download=False):
+        if os.name == "nt" and download and path.suffix.lower() == ".json":
+            # Let the worker replace live JSON even if the HTTP client stalls.
+            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=path.parent, suffix=".tmp") as snapshot:
+                with read_snapshot(lambda: path.open("rb")) as source:
+                    shutil.copyfileobj(source, snapshot)
+                snapshot.seek(0)
+                return self._send_file(snapshot, path, download)
         # A running job replaces its files, so measure the file that is sent.
         with path.open("rb") as source:
             self._send_file(source, path, download)
 
     def _send_file(self, source, path, download):
-        size = os.fstat(source.fileno()).st_size
+        size = source.seek(0, os.SEEK_END)
         requested = self._byte_range(size)
         start, end = requested or (0, size)
         if requested and start >= end:
