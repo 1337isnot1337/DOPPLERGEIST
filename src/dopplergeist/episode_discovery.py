@@ -343,6 +343,9 @@ def _code_identity():
     digest = hashlib.sha256()
     for name in ("episode_discovery.py", "episodes.py", "intake.py"):
         digest.update((Path(__file__).parent / name).read_bytes())
+    if _native_prominence is not None:
+        from . import _native_ridge
+        digest.update(Path(_native_ridge.__file__).read_bytes())
     return dict(git_commit=commit, implementation_sha256=digest.hexdigest(),
                 numpy=version("numpy"), scipy=version("scipy"))
 

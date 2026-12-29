@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from scripts.benchmark_episode_linking import check_registration, registered_manifest
+from scripts.replay_acoustic_repairs import compatible
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARKS = ROOT / "benchmarks"
@@ -79,7 +80,42 @@ def test_replay_preserves_missing_input_and_reuses_the_selected_recording(tmp_pa
     assert absent["status"] == "failed" and absent["error_type"] == "FileNotFoundError"
     assert result["status"] == "complete"
     prior = tmp_path / "all"
+    index = prior / "results.jsonl"
+    rows = index.read_bytes()
+    index.write_bytes(rows + rows[:len(rows) // 5])
     reused, = replay([recorded], "subset", "--reuse", str(prior))
     assert reused == {**result, "reused_from": str((prior / clip.stem).resolve())}
     assert (tmp_path / "subset" / clip.stem).samefile(prior / clip.stem)
     assert not (tmp_path / "subset" / missing["id"]).exists()
+
+    report = prior / clip.stem / "discovery/discovery.json"
+    saved = report.read_bytes()
+    data = json.loads(saved)
+    expected = {"code": data["code"], "settings": data["settings"]}
+    assert compatible(data, recorded, expected)
+    for key in ("implementation_sha256", "numpy", "scipy"):
+        incomplete = data["code"].copy()
+        del incomplete[key]
+        assert not compatible({**data, "code": incomplete}, recorded, expected)
+
+    report.rename(report.with_suffix(".bak"))
+    rescanned, = replay([recorded], "rescanned", "--reuse", str(prior))
+    assert rescanned["status"] == "complete" and "reused_from" not in rescanned
+    assert not (tmp_path / "rescanned" / clip.stem).is_symlink()
+    assert not report.exists()
+
+    # A partial report cannot turn an unavailable recording into a successful scan.
+    report.write_bytes(saved[:len(saved) // 2])
+    offline = {**recorded, "path": str(tmp_path / clip.name)}
+    failed, = replay([offline], "offline", "--reuse", str(prior))
+    assert failed["status"] == "failed" and failed["error_type"] == "FileNotFoundError"
+
+
+def test_replay_key_distinguishes_native_prominence_from_numpy(monkeypatch):
+    from dopplergeist import episode_discovery as episode
+
+    if episode._native_prominence is None:
+        pytest.skip("Native prominence extension is unavailable")
+    native = episode._code_identity()
+    monkeypatch.setattr(episode, "_native_prominence", None)
+    assert episode._code_identity()["implementation_sha256"] != native["implementation_sha256"]

@@ -12,6 +12,17 @@ import subprocess
 import sys
 
 
+def compatible(report, case, expected):
+    if not isinstance(report, dict) or report.get('status') != 'complete':
+        return False
+    code = report.get('code')
+    return (report.get('source_sha256') == case['sha256']
+            and report.get('settings') == expected['settings']
+            and isinstance(code, dict)
+            and all(code.get(key) == expected['code'][key]
+                    for key in ('implementation_sha256', 'numpy', 'scipy')))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--manifest',type=Path,required=True)
@@ -31,18 +42,26 @@ def main():
     probe="import json;from dopplergeist import episode_discovery as d;print(json.dumps(dict(code=d._code_identity(),settings=d.asdict(d.DiscoverySettings(max_frequency_hz="+repr(args.max_frequency_hz)+")))))"
     expected=json.loads(subprocess.check_output([sys.executable,'-c',probe],env=env,cwd=args.source_root,text=True))
     if args.reuse:
-        for line in (args.reuse/'results.jsonl').read_text().splitlines():
-            r = json.loads(line)
+        for line in (args.reuse/'results.jsonl').read_bytes().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                # A partial index can still contain completed recordings.
+                continue
+            if not isinstance(r, dict) or not isinstance(r.get('case_id'), str):
+                continue
             case = selected.get(r['case_id'])
-            if case is None or r['status'] != 'complete':
+            if case is None or r['case_id'] in results or r.get('status') != 'complete':
                 continue
             if r.get('source_sha256') != case['sha256']:
                 continue
-            root=args.reuse/case['id'];a=json.loads((root/'discovery/discovery.json').read_text())
-            if a.get('status')!='complete' or a['source_sha256']!=case['sha256']:continue
-            if a['settings']!=expected['settings'] or a['code']['implementation_sha256']!=expected['code']['implementation_sha256']:continue
-            # The exact source identity/configuration of all reused cases must
-            # agree. Fresh cases are checked against these identities below.
+            root = args.reuse / case['id']
+            try:
+                report = json.loads((root / 'discovery/discovery.json').read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not compatible(report, case, expected):
+                continue
             r['reused_from']=str(root.resolve());results[case['id']]=r
             (args.output/case['id']).symlink_to(root.resolve(),target_is_directory=True)
     runner=Path(__file__).with_name('validate_acoustic_episodes.py').resolve()
@@ -71,13 +90,14 @@ def main():
     # Preserve every outcome even if the arm is incompatible or all scans fail.
     (args.output/'results.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
     (args.output/'summary.json').write_text(json.dumps(rows,indent=2)+'\n')
-    identities=set();configs=set()
+    identities = set()
     for case in cases:
-        root=args.output/case['id'];file=root/'discovery/discovery.json'
-        if results[case['id']]['status']=='complete':
-            a=json.loads(file.read_text());identities.add(a['code']['implementation_sha256']);configs.add(json.dumps(a['settings'],sort_keys=True))
-            if a['source_sha256']!=case['sha256']:raise ValueError('Source checksum changed')
-    if identities and (identities!={expected['code']['implementation_sha256']} or configs!={json.dumps(expected['settings'],sort_keys=True)}):raise ValueError('Mixed implementation/configuration: replay cannot be compared as one arm')
+        if results[case['id']]['status'] == 'complete':
+            file = args.output / case['id'] / 'discovery/discovery.json'
+            report = json.loads(file.read_bytes())
+            if not compatible(report, case, expected):
+                raise ValueError(f"Incompatible discovery report for {case['id']}")
+            identities.add(report['code']['implementation_sha256'])
     print(json.dumps(dict(cases=len(rows),completed=sum(r['status']=='complete' for r in rows),jobs=args.jobs,implementation_sha256=list(identities))),flush=True)
 
 

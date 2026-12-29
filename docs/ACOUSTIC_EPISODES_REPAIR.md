@@ -560,7 +560,11 @@ Check each `summary.json` for 27 complete cases. A missing recording has a
 failed row. An empty detection on a valid recording has a complete row with
 zero proposals. To resume a subset, pass `--reuse` with the previous output
 directory and choose a new output directory. Keep the previous directory in
-place because the new run links to compatible results there.
+place because the new run links to compatible results there. The runner skips
+incomplete index lines and rescans cases with missing or unreadable discovery
+reports. Reuse requires the same recording checksum, settings, implementation
+and NumPy and SciPy versions. The implementation digest includes the loaded
+native prominence extension so a NumPy replay cannot inherit its timing.
 
 ### Compare historical implementations on the eligible recordings
 
