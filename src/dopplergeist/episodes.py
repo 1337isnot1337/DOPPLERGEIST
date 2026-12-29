@@ -42,9 +42,10 @@ def key(ridge):
 def intervals(times, hop):
     """Union of observed cells; scalar or per-observation hop widths."""
     widths=np.full(len(times),hop) if np.ndim(hop)==0 else np.asarray(hop)
+    # A wider cell can start earlier even if its centre comes later.
+    cells = sorted((max(0., float(t-width/2)), float(t+width/2)) for t,width in zip(times,widths))
     result=[]
-    for t,width in sorted(zip(times,widths)):
-        left,right=max(0.,float(t-width/2)),float(t+width/2)
+    for left,right in cells:
         if result and left<=result[-1][1]+1e-8:result[-1][1]=max(result[-1][1],right)
         else:result.append([left,right])
     return result
@@ -641,13 +642,17 @@ def related(a, b, settings):
                 shared_observations=int(len(t)), shared_observed_s=float(shared_duration), integer_orders=harmonic)
 
 
+def single_ridge_model():
+    return dict(scales=[1.], checked_overlap_pairs=0, worst_residual_fraction_of_limit=None,
+                min_relation_witnesses=0, min_resolved_motion_witnesses=0)
+
+
 def reconcile(ridges, settings, work, accept_merge=None):
     """Reconcile strong connections under one group-wide scale model.
 
-    Every member of a group of >=3 needs two resolved-motion witnesses. Every
-    overlapping pair is checked against the joint fit, even when its own span
-    is too short to establish motion. This permits partial harmonic support
-    without permitting a chain of single weak bridges.
+    In groups of three or more, each member needs at least two neighbours.
+    Both partial and resolved motion qualify. The joint fit must also agree
+    with every pair that has enough aligned observations to check its residual.
     """
     ridges = sorted(ridges, key=key)
     edges = {}
@@ -675,12 +680,19 @@ def reconcile(ridges, settings, work, accept_merge=None):
             return None
         positions = {x:i for i,x in enumerate(indices)}
         internal = []
+        relations, resolved = Counter(), Counter()
         for ix,x in enumerate(indices):
             for y in indices[ix+1:]:
                 work.charge()
                 if (x,y) in edges:
-                    internal.append((x,y,edges[x,y]))
-        if len(indices)>2 and any(sum(x==i or y==i for x,y,_ in internal)<2 for i in indices):
+                    edge = edges[x,y]
+                    internal.append((x,y,edge))
+                    relations.update((x,y))
+                    if edge["evidence_strength"] == "resolved_motion":
+                        resolved.update((x,y))
+        # Include group members with no witnesses when taking either minimum.
+        min_relations = min(relations[i] for i in indices)
+        if len(indices) > 2 and min_relations < 2:
             return None
         matrix, values = [], []
         for x,y,e in internal:
@@ -705,11 +717,11 @@ def reconcile(ridges, settings, work, accept_merge=None):
                     return None
         return dict(scales=scales.tolist(), checked_overlap_pairs=checked_pairs,
                     worst_residual_fraction_of_limit=float(worst_residual),
-                    min_resolved_motion_witnesses=min(sum(x==i or y==i for x,y,_ in internal) for i in indices))
+                    min_relation_witnesses=min_relations,
+                    min_resolved_motion_witnesses=min(resolved[i] for i in indices))
     groups = [{i} for i in range(len(ridges))]
     owners = {i:g for g in groups for i in g}
-    fitted = {frozenset(g):dict(scales=[1.],checked_overlap_pairs=0,worst_residual_fraction_of_limit=None,
-                                      min_resolved_motion_witnesses=0) for g in groups}
+    fitted = {frozenset(g): single_ridge_model() for g in groups}
     ordered = sorted(edges.items(),key=lambda item:(item[1]["residual_q90_hz"]/item[1]["threshold_hz"],item[0]))
     for attempt in range(2):
         changed = False

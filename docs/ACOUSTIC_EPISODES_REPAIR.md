@@ -10,9 +10,51 @@ The [original report](ACOUSTIC_EPISODES_REPORT.md) and
 follow-up uses separate output directories. PR #356 was merged by another
 controller during repair; this work is a separate **draft, unmerged follow-up**.
 
+## December 29 correction to coverage and motion evidence
+
+A short observation can start after a wider one even when its centre comes first.
+The scanner now sorts cells by their left edges before taking the union. In one
+DEMAND TCAR episode, the half-second cells centred at 95.5 and 96 seconds touch.
+Processing the shorter cell at 96 seconds first broke that interval. The fix
+restores 0.9375 seconds of support and removes nine false gaps in that episode.
+
+OpenAI Codex reran the one-to-one matcher on the [saved observations](https://github.com/1337isnot1337/DOPPLERGEIST/tree/be9ba9c57c36e7667510c574545138e4ae7e38d4/benchmarks/acoustic-episode-repair-20261104)
+from the November 14 selection. The replay rebuilt the intervals for each
+proposal from the children's ridge times and `observation_hops_s`. It kept
+the measured ridges and group membership fixed.
+
+| Band | Recordings | Proposals with corrected intervals | False gaps removed |
+| --- | ---: | ---: | ---: |
+| Standard | 28 | 44 of 181 | 138 |
+| Wide | 27 | 27 of 106 | 70 |
+
+The same 19 of 20 legacy references matched in the standard band. Nine matches
+gained temporal coverage. The selected pairs and matched-point counts stayed
+the same in all three comparisons, including legacy against wide and standard
+against wide. The wide study omitted the hour recording. This check did not
+rerun detection on the audio. The original files retain the historical results.
+
+The group report now distinguishes `min_relation_witnesses` (all qualifying
+neighbours) from `min_resolved_motion_witnesses` (only neighbours with resolved
+motion). Both fields take the minimum over every member, including members with
+zero such neighbours. In a five-track group in case 0009, every track had at
+least two relations, but three tracks had only partial motion evidence. The
+correct minima are two and zero. The grouping rule still counts both kinds of
+relation.
+
+Replaying each archived group in isolation preserved all final memberships
+and merge decisions. The old field overstated the minimum resolved count in
+57 of 90 multi-track groups in the standard band and 32 of 55 in the wide
+band. The two sets of recordings overlap.
+
+One intermediate check changed in the hour recording. The measured support
+of a three-track subgroup rose from 7.6875 to 7.875 seconds over 12 seconds.
+That crossed the 65% threshold, so the scanner skipped one parent check.
+The same five tracks formed the final group.
+
 ## November 14 performance repair
 
-The held draft integrates main through `7b72bb4`. The product CLI still
+The November 14 run used main through `7b72bb4`. The product CLI still
 uses production discovery; the experimental module is selected only by its Python
 research replay runner. The owner's draft/unmerged/no-auto-merge instruction
 remains in force.
@@ -315,14 +357,14 @@ the separate many-to-one measurement-overlap statistic increases from 628/805 to
 756/805. The latter is the statistic used in the original report. Neither is
 population recall. The six documented losses are all matched again:
 
-| Legacy child | Repaired matched points | Observed temporal overlap |
-| --- | ---: | ---: |
-|0001|23/23|95.1%|
-|0002|23/26|100%|
-|0004|17/21|85.1%|
-|0009, faint|23/23|95.7%|
-|0014|25/25|100%|
-|0016|28/28|100%|
+| Legacy child | Repaired matched points | Archived overlap | Corrected overlap (December 29) |
+| --- | ---: | ---: | ---: |
+| 0001 | 23/23 | 95.1% | 100% |
+| 0002 | 23/26 | 100% | 100% |
+| 0004 | 17/21 | 85.1% | 89.9% |
+| 0009, faint | 23/23 | 95.7% | 100% |
+| 0014 | 25/25 | 100% | 100% |
+| 0016 | 28/28 | 100% | 100% |
 
 Case0013 now has a rising episode spanning47.5625–59.5625s, with8.75 observed
 seconds and two measured children. It has7.625 observed seconds within the

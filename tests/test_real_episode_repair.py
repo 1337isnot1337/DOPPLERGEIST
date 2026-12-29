@@ -256,6 +256,52 @@ def test_reconciliation_obeys_group_acceptance_guard():
     assert work.decision_counts['rejected_episode_extension']>0
 
 
+def recorded_episode(case_id, episode_id):
+    import gzip
+    archive = Path(__file__).parents[1] / 'benchmarks/acoustic-episode-repair-20261104'
+    with gzip.open(archive / 'observations.jsonl.gz', 'rt') as stream:
+        catalog = next(r['repaired'] for r in map(json.loads, stream) if r['case_id'] == case_id)
+    episode = next(e for e in catalog['episodes'] if e['event_id'] == episode_id)
+    ridges = {e['event_id']: e['ridge'] for e in catalog['events']}
+    tracks = {}
+    for child in episode['children']:
+        rid = child['ridge_id']
+        samples = [[p['time_s'], p['frequency_hz'], p['weight']] for p in ridges[rid]]
+        points = np.column_stack((samples, child['amplitude_db'], child['frequency_uncertainties_hz'],
+                                  child['spectral_prominence_db'], child['observation_hops_s'],
+                                  child['observation_windows_s']))
+        tracks[rid] = Ridge(points, tuple(child['raw_track_ids']))
+    return tracks, DiscoverySettings(**catalog['settings'])
+
+
+def test_recorded_partial_relations_do_not_count_as_resolved_motion():
+    tracks, settings = recorded_episode('case-0009', 'episode-7dbd6b01d533dce3eddc')
+    (members, _, _, model), = reconcile(list(tracks.values()), settings, Associations(settings))
+    assert len(members) == 5
+    assert model['min_resolved_motion_witnesses'] == 0
+    assert model['min_relation_witnesses'] == 2
+
+    # Only these two children have a resolved relation with each other.
+    pair = [tracks['ridge-91f5b0cbf59c1c266cb1'], tracks['ridge-f74a2cc2cb17dbee26ba']]
+    (_, _, _, model), = reconcile(pair, settings, Associations(settings))
+    assert model['min_resolved_motion_witnesses'] == model['min_relation_witnesses'] == 1
+    (_, _, _, model), = reconcile(pair[:1], settings, Associations(settings))
+    assert model['min_resolved_motion_witnesses'] == model['min_relation_witnesses'] == 0
+
+
+def test_recorded_mixed_hops_preserve_coverage_and_real_gaps():
+    tracks, settings = recorded_episode('demand-tcar', 'episode-84e254bd9fb8a0f5ac85')
+    points = np.concatenate([track.points for track in tracks.values()])
+    cells, observed, _ = support(points, settings)
+    # The half-second cells at 95.5 and 96 touch despite a shorter cell at 96.
+    assert cells == [
+        [69.75, 70.25], [71.75, 74.25], [76.75, 77.75], [78.25, 78.75],
+        [79.25, 80.25], [81.25, 83.25], [84.25, 84.75], [92.75, 133.25],
+        [133.5625, 134.3125], [134.4375, 135.0625],
+    ]
+    assert observed == 49.875
+
+
 def test_final_real_recording_catalog_preserves_contract_and_bounds():
     import gzip
     from dopplergeist.contracts import validate_event

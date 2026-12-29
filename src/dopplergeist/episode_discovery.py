@@ -21,7 +21,8 @@ from scipy import optimize, signal
 from .audio import Spectrum
 from .contracts import validate_event
 from .episodes import (Associations, DiscoveryError, Ridge, deduplicate,
-                       identifier, intervals, motion, reconcile, stitch, support, uncertainty, recurrent_context, prediction_model, predict)
+                       identifier, intervals, motion, reconcile, single_ridge_model, stitch,
+                       support, uncertainty, recurrent_context, prediction_model, predict)
 
 try:
     from ._native_ridge import peak_local_prominence as _native_prominence
@@ -567,7 +568,7 @@ def _discover(recording, settings, report, detailed):
                 member_ids=[identifier('ridge-',r.points,recording.metadata['source_sha256']) for r in members]
                 for ridge,rid in zip(members,member_ids):
                     alternative_members[rid]=[i for i in member_ids if i!=rid]
-                    pending.append(([ridge],[1.],[1],dict(scales=[1.],checked_overlap_pairs=0,worst_residual_fraction_of_limit=None,min_resolved_motion_witnesses=0)))
+                    pending.append(([ridge], [1.], [1], single_ridge_model()))
             else:reject(episode_motion_rejections,episode_motion,tuple(x for r in members for x in r.origins))
             continue
         cells=evaluation['cells'];observed=evaluation['observed'];independent=evaluation['independent']
@@ -579,7 +580,7 @@ def _discover(recording, settings, report, detailed):
                 member_ids=[identifier('ridge-',r.points,recording.metadata['source_sha256']) for r in members]
                 for ridge,rid in zip(members,member_ids):
                     alternative_members[rid]=[i for i in member_ids if i!=rid]
-                    pending.append(([ridge],[1.],[1],dict(scales=[1.],checked_overlap_pairs=0,worst_residual_fraction_of_limit=None,min_resolved_motion_witnesses=0)))
+                    pending.append(([ridge], [1.], [1], single_ridge_model()))
                 continue
             # Report each failed gate on both alternative paths. A single
             # duration number would obscure support/contrast failures.
