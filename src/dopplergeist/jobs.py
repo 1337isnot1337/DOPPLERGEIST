@@ -18,6 +18,7 @@ import time
 import uuid
 
 from . import event_reviews, group_merges, group_reviews, manual_lines
+from ._file_io import read_json, read_snapshot, replace_conflict, write_json
 from .contracts import MAX_RUNTIME_S, utc_timestamp, validate_recording, validate_request, validate_result
 from .event_reviews import false_positive_ids
 from .group_merges import expand_group_id, read_group_merges, write_group_merges
@@ -35,17 +36,6 @@ _KEEP = object()
 _SERVICE_STOPPED = {"service_stopped": True}  # Content of a "cancel" file
 _REVIEW_FILES = (event_reviews.REVIEW_FILE, group_reviews.REVIEW_FILE,
                  group_merges.MERGE_FILE, manual_lines.MANUAL_LINE_FILE)
-
-
-def write_json(path, value):
-    path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-    temporary.replace(path)
-
-
-def read_json(path):
-    return json.loads(Path(path).read_text())
 
 
 def _is_job_id(value):
@@ -100,7 +90,7 @@ def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTE
         shown["aircraft"] = {flight: aircraft_label(flight) for item in shown["candidates"] for flight in item["flight_ids"]}
     if shown.get("status") in {"queued", "running"}:
         now = time.time()
-        age = max(0.0, now - path.stat().st_mtime)
+        age = max(0.0, now - read_snapshot(path.stat).st_mtime)
         shown["progress_age_seconds"] = age
         try:
             # request.json is written on submission and rewritten when analysis (re)starts.
@@ -116,7 +106,15 @@ def status_for_display(job_dir, value=None, *, stale_after_s=PROGRESS_STALE_AFTE
 
 def result(job_dir, status, **fields):
     value = validate_result(dict(schema_version=1, job_id=Path(job_dir).name, status=status, **fields))
-    write_json(Path(job_dir) / "result.json", value)
+    path = Path(job_dir) / "result.json"
+    try:
+        write_json(path, value)
+    except OSError as error:
+        # Keep the last readable snapshot during a long download. The next
+        # progress update or heartbeat publishes the latest running value.
+        if status != "running" or not replace_conflict(error) or not path.is_file():
+            raise
+        print(f"Could not replace busy {path}. Will retry on the next update.", file=sys.stderr, flush=True)
     return value
 
 
@@ -477,11 +475,16 @@ class JobManager:
     def _stop(process):
         if process.poll() is None:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                # Do not hold the manager mutex indefinitely if taskkill stalls.
+                try:
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5, check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
                 if process.poll() is None:
                     process.kill()
-                process.wait()
+                process.wait(timeout=5)
                 return
             os.killpg(process.pid, signal.SIGTERM)
             try:

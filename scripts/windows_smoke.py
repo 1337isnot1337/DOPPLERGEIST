@@ -1,20 +1,61 @@
 """Exercise platform services without starting an analysis or generating audio."""
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.request import urlopen
 from pathlib import Path
 
-from dopplergeist.data_access import cache_lock
-from dopplergeist.jobs import JobManager
+from dopplergeist.data_access import _index_pool, cache_lock
+from dopplergeist.jobs import JobManager, read_json, result
 from dopplergeist.resource_usage import process_peak_rss_kib
+from dopplergeist.service import Handler
 import dopplergeist.tiled_search  # noqa: F401
+
+
+def check_windows_io(root):
+    started = threading.Event()
+
+    def acquire():
+        started.set()
+        with cache_lock(root / 'cache.lock'):
+            pass
+
+    # A cache owner can outlive the CRT's ten lock attempts.
+    with ThreadPoolExecutor(1) as executor:
+        with cache_lock(root / 'cache.lock'):
+            waiter = executor.submit(acquire)
+            assert started.wait(timeout=5)
+            done, _ = wait([waiter], timeout=11)
+            assert not done, 'cache lock returned while another worker held it'
+        waiter.result(timeout=5)
+    # Constructor only. Windows rejects more than 61 workers per executor.
+    with _index_pool(64):
+        pass
+
+    path = root / 'result.json'
+    result(root, 'running')
+    old = path.read_bytes()
+
+    def slow_download(source, name, download):
+        # The HTTP client has not consumed any bytes yet.
+        result(root, 'cancelled')
+        assert source.read() == old
+
+    handler = Handler.__new__(Handler)
+    handler._send_file = slow_download
+    handler._file(path, download=True)
+    assert read_json(path)['status'] == 'cancelled'
+
 
 with tempfile.TemporaryDirectory() as root:
     root = Path(root)
+    if os.name == 'nt':
+        check_windows_io(root)
     with cache_lock(root / 'cache.lock'):
         pass
     manager = JobManager(root / 'jobs')

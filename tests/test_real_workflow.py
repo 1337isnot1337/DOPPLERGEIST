@@ -339,8 +339,9 @@ def test_online_search_keeps_the_saved_configuration(tmp_path):
     assert operator_config(None, True, kept) == {**kept, "offline": False}
     assert operator_config(None, False, kept) == kept
     replacement = tmp_path / "operator.json"
-    replacement.write_text('{"cache_root": "/other"}')
-    assert operator_config(replacement, False, kept) == {"cache_root": "/other"}
+    updated = {"cache_root": str(tmp_path / "other")}
+    replacement.write_text(json.dumps(updated))
+    assert operator_config(replacement, False, kept) == updated
 
 
 def test_unchanged_curves_are_not_sent_again(service):

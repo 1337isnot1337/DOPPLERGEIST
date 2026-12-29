@@ -1,12 +1,12 @@
 """Short descriptions of saved jobs for the job list and the terminal."""
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import re
 import shlex
 import unicodedata
 import uuid
 
+from ._file_io import read_json
 from .places import aircraft_label, distinct_places
 
 STATUS_TEXT = {
@@ -27,7 +27,7 @@ def clean_filename(value):
 
 def _read(path):
     try:
-        value = json.loads(Path(path).read_text())
+        value = read_json(path)
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}

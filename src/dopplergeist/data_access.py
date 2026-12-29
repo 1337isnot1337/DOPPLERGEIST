@@ -17,6 +17,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import pickle
+import re
 import sqlite3
 import sys
 import tarfile
@@ -27,6 +28,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from ._file_io import replace_file, write_json
 from .geometry import Track
 from .terrain import _glo90_tile_degrees
 from .tracks import _segment_motion, adsblol_frame
@@ -261,23 +263,25 @@ def content_hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def write_json(path, value, *, compact=False):
-    """Atomically write JSON, with optional compact encoding for checkpoints."""
-    path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=None if compact else 2,
-                                   separators=(",", ":") if compact else None,
-                                   allow_nan=False) + "\n")
-    temporary.replace(path)
-
-
 @contextmanager
 def cache_lock(path):
     import portalocker
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as lock:
-        portalocker.lock(lock, portalocker.LOCK_EX)
+        if os.name == "nt":
+            # The CRT's blocking lock gives up after ten attempts. Waiting for a
+            # download or digest must not abort a process pool initializer.
+            delay = 0.01
+            while True:
+                try:
+                    portalocker.lock(lock, portalocker.LOCK_EX | portalocker.LOCK_NB)
+                    break
+                except portalocker.exceptions.AlreadyLocked:
+                    time.sleep(delay)
+                    delay = min(0.1, delay * 2)
+        else:
+            portalocker.lock(lock, portalocker.LOCK_EX)
         yield
 
 
@@ -346,6 +350,47 @@ def cached_sha256(path):
         return digest
 
 
+def _transfer(response, write, offset, size, progress_callback, label):
+    """Require the entire requested suffix, including for chunked transfers."""
+    response.raise_for_status()
+    if offset:
+        match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", response.headers.get("Content-Range", ""))
+        if response.status_code != 206 or not match:
+            raise DataUnavailable("Provider did not honor requested byte range; partial preserved")
+        start, end, total = map(int, match.groups())
+        if start != offset or end < start or end + 1 != total or (size is not None and total != size):
+            raise DataUnavailable("Incomplete or inconsistent byte range; partial preserved")
+        size = total
+    elif response.status_code != 200:
+        raise DataUnavailable("Expected a full download response")
+    length = response.headers.get("Content-Length")
+    if length is not None:
+        if not re.fullmatch(r"[0-9]+", length) or (size is not None and offset + int(length) != size):
+            raise DataUnavailable("Truncated download or inconsistent Content-Length")
+        size = offset + int(length)
+
+    done = offset
+    final = None
+    for chunk in response.iter_content(1024 * 1024):
+        if not chunk:
+            continue
+        done += len(chunk)
+        if size is not None and done > size:
+            raise DataUnavailable("Download exceeded the declared size")
+        if done == size:
+            # Wait for clean EOF before leaving a complete part on disk.
+            final = chunk
+        else:
+            write(chunk)
+        if progress_callback:
+            progress_callback(phase="downloading", label=label, bytes_done=done, bytes_total=size)
+    if size is not None and done != size:
+        raise DataUnavailable("Truncated download, rerun to resume")
+    if final:
+        write(final)
+    return done
+
+
 def download(url, path, *, size=None, digest=None, offline=False, session=None,
              progress_callback=None, progress_label=None):
     """Resume only verified byte ranges; atomically publish validated files.
@@ -377,35 +422,45 @@ def download(url, path, *, size=None, digest=None, offline=False, session=None,
             raise DataUnavailable(f"Offline cache miss: {path}")
         temporary = path.with_name(path.name + ".part")
         offset = temporary.stat().st_size if temporary.exists() else 0
-        headers = {"Range": f"bytes={offset}-", "Accept-Encoding": "identity"} if offset else {"Accept-Encoding": "identity"}
+        if size is not None and offset > size:
+            raise DataUnavailable(f"Partial download exceeds provider size: {temporary}")
+        provider = session or requests
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
         try:
             if progress_callback:
                 progress_callback(phase="starting_download", label=progress_label,
                                   bytes_done=offset, bytes_total=size)
-            with (session or requests).get(url, headers=headers, stream=True, timeout=(30, 120)) as response:
-                response.raise_for_status()
-                if offset and (response.status_code != 206 or not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-")):
-                    raise DataUnavailable("Provider did not honor requested byte range; partial preserved")
-                expected_size = size
-                if expected_size is None and response.headers.get("Content-Length"):
-                    expected_size = offset + int(response.headers["Content-Length"])
-                downloaded = offset
-                with temporary.open("ab" if offset else "wb") as stream:
-                    for chunk in response.iter_content(1024 * 1024):
-                        if chunk:
-                            stream.write(chunk)
-                            downloaded += len(chunk)
-                            if progress_callback:
-                                progress_callback(phase="downloading", label=progress_label,
-                                                  bytes_done=downloaded, bytes_total=expected_size)
-            if expected_size is not None and temporary.stat().st_size != expected_size:
+            # A stop between the last block and the rename can leave a full
+            # part. An EOF range response establishes length, never integrity.
+            at_end = offset > 0 and offset == size
+            downloaded = offset
+            if not at_end:
+                with provider.get(url, headers=headers, stream=True, timeout=(30, 120)) as response:
+                    if (offset and size is None and response.status_code == 416
+                            and response.headers.get("Content-Range") == f"bytes */{offset}"):
+                        at_end = True
+                    else:
+                        with temporary.open("ab" if offset else "wb") as stream:
+                            downloaded = _transfer(response, stream.write, offset, size, progress_callback, progress_label)
+            if at_end and not digest:
+                # Compare with a full response without storing a second copy.
+                fresh = hashlib.sha256()
+                with provider.get(url, headers={"Accept-Encoding": "identity"},
+                                  stream=True, timeout=(30, 120)) as response:
+                    _transfer(response, fresh.update, 0, offset, progress_callback, progress_label)
+                digest = fresh.hexdigest()
+            if temporary.stat().st_size != downloaded:
                 raise DataUnavailable(f"Truncated download, rerun to resume: {temporary}")
-            actual = sha256(temporary)
+            actual = _checked_sha256(temporary)
             if digest and actual != digest:
                 raise DataUnavailable(f"Provider checksum mismatch: {temporary}")
-            temporary.replace(path)
-            result = {"url": url, "path": str(path), "sha256": actual, "bytes": path.stat().st_size}
+            result = {"url": url, "path": str(path), "sha256": actual, "bytes": downloaded}
+            # A failed receipt write must leave a recoverable part, never a
+            # final cache entry that cannot be validated on the next attempt.
             write_json(receipt, result)
+            replace_file(temporary, path)
             if progress_callback:
                 progress_callback(phase="download_ready", label=progress_label,
                                   bytes_done=result["bytes"], bytes_total=result["bytes"])
@@ -696,9 +751,14 @@ def _archive_worker_batch(raw, segments):
     return _archive_batch(raw, _STAGING_CLASS_MAP, _STAGING_MEMBER_LIMIT, segments)
 
 
+def _pool_size(workers):
+    # Windows ProcessPoolExecutor reserves two of its 63 wait handles.
+    return min(61, workers) if os.name == "nt" else workers
+
+
 def _index_workers():
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    return max(1, available - 1)
+    return _pool_size(max(1, available - 1))
 
 
 def _exit_with_owner(initializer, initargs):
@@ -728,7 +788,7 @@ def _index_pool(workers, initializer=None, initargs=()):
     saved = {name: os.environ.get(name) for name in names}
     os.environ.update({name: "1" for name in names})
     try:
-        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+        with ProcessPoolExecutor(max_workers=_pool_size(workers), mp_context=multiprocessing.get_context("spawn"),
                                  initializer=_exit_with_owner, initargs=(initializer, initargs)) as pool:
             yield pool
     finally:
@@ -746,6 +806,7 @@ def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 *
         workers = _index_workers()
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    workers = _pool_size(workers)
     paths, position = list(paths), {"bytes_done": 0}
 
     def results():
@@ -765,19 +826,25 @@ def archive_staging(paths, class_map, workers=None, max_member_bytes=64 * 1024 *
             while pending:
                 yield pending.popleft().result()
 
-    try:
-        batches, total = 0, None
-        if progress_callback:
-            total = sum(Path(path).stat().st_size for path in paths) if spans is None else sum(size for _, size in spans)
-        for batches, batch in enumerate(results(), 1):
+    def decoded():
+        nonlocal total
+        try:
+            if progress_callback:
+                total = sum(Path(path).stat().st_size for path in paths) if spans is None else sum(size for _, size in spans)
+            yield from results()
+        except (EOFError, OSError, ValueError) as error:
+            raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
+
+    # A cancelled job or a failed status write is not an archive error.
+    batches, total = 0, None
+    with closing(decoded()) as stream:
+        for batches, batch in enumerate(stream, 1):
             if progress_callback:
                 progress_callback(phase="decoding_archive", batches=batches, bytes_total=total, **position)
             if batch is not None:
                 yield batch
-        if progress_callback:
-            progress_callback(phase="decoding_archive", batches=batches, bytes_done=total, bytes_total=total)
-    except (EOFError, OSError, ValueError) as error:
-        raise DataUnavailable(f"Invalid/truncated ADS-B archive: {error}") from error
+    if progress_callback:
+        progress_callback(phase="decoding_archive", batches=batches, bytes_done=total, bytes_total=total)
 
 
 def _build_flight_segments(flight, records, max_gap_s, namespace):
@@ -1121,7 +1188,7 @@ class FlightIndex:
                 db.execute("UPDATE metadata SET value=?", (json.dumps(report),))
                 db.commit()
                 db.close()
-                temporary.replace(destination)
+                replace_file(temporary, destination)
             except BaseException:
                 db.close()
                 temporary.unlink(missing_ok=True)
@@ -1281,7 +1348,7 @@ class FlightIndex:
                     emit_progress(phase="compacting_flight_index", rows=rows, segments=segments, force=True)
                     db.execute("VACUUM")
                 db.close()
-                temporary.replace(path)
+                replace_file(temporary, path)
                 emit_progress(phase="flight_index_ready", rows=rows, segments=segments, force=True)
                 return cls(path)
             except BaseException:
