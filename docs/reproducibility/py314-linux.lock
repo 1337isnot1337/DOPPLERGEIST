@@ -1,5 +1,5 @@
 # Tested Linux Python 3.14 dependency snapshot, 2026-11-02.
-# Install this, then install the checked-out project with --no-deps.
+# Historical record only. For current installations, follow docs/SETUP.md.
 Pygments==2.21.0
 affine==3.0.1
 attrs==26.1.0
