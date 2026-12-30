@@ -562,9 +562,16 @@ zero proposals. To resume a subset, pass `--reuse` with the previous output
 directory and choose a new output directory. Keep the previous directory in
 place because the new run links to compatible results there. The runner skips
 incomplete index lines and rescans cases with missing or unreadable discovery
-reports. Reuse requires the same recording checksum, settings, implementation
-and NumPy and SciPy versions. The implementation digest includes the loaded
-native prominence extension so a NumPy replay cannot inherit its timing.
+reports. The event and episode lists must agree with the track and proposal
+counts in both the report and the index. The index must also match the
+report's full counts and rejection details. The episode IDs must be unique
+and match the groups in the event list. The index must include each group's
+start and end times in event order. Empty lists with zero counts are valid.
+Reuse requires the same recording checksum, settings, implementation and
+NumPy and SciPy versions. The runner records the native prominence extension's
+checksum separately in the index, including for older source trees that omit
+it from the implementation digest. A null checksum means the extension was
+inactive. An older index without this field triggers a fresh scan.
 
 ### Compare historical implementations on the eligible recordings
 

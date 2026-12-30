@@ -1,5 +1,6 @@
 """Input selection and partial replay with recorded AeroSonicDB audio."""
 import csv
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -58,6 +59,55 @@ def test_registration_rejects_same_size_substitutions(tmp_path, change):
     assert not output.exists()
 
 
+@pytest.mark.parametrize("case_id", ["demand-tcar", "case-0018"])
+def test_reuse_rejects_incomplete_recorded_observations(case_id):
+    case = next(c for c in registration()["cases"] if c["id"] == case_id)
+    archive = BENCHMARKS / "acoustic-episode-repair-20261104/observations.jsonl.gz"
+    with gzip.open(archive, "rt") as stream:
+        row = next(row for row in map(json.loads, stream) if row["case_id"] == case_id)
+    report = row["repaired"]
+    expected = {"code": report["code"], "settings": report["settings"]}
+    events = report["events"]
+    groups = sorted({e["harmonic_group_id"] for e in events})
+    index = {
+        "child_tracks": len(events),
+        "proposals": len(groups),
+        "counts": report["counts"],
+        "rejections": report["rejections"],
+        "intervals": [
+            {"group": g, "intervals_s": [[e["start_s"], e["end_s"]] for e in events if e["harmonic_group_id"] == g]}
+            for g in groups
+        ],
+    }
+    assert compatible(report, case, expected, index=index)
+    assert not compatible(report, case, expected, index={**index, "child_tracks": bool(events)})
+    for key in ("counts", "rejections"):
+        incomplete = index.copy()
+        del incomplete[key]
+        assert not compatible(report, case, expected, index=incomplete)
+        stale = {**index, key: row["before"][key]}
+        assert not compatible(report, case, expected, index=stale)
+    for key in ("events", "episodes", "counts"):
+        incomplete = report.copy()
+        del incomplete[key]
+        assert not compatible(incomplete, case, expected)
+    if case_id == "case-0018":
+        assert report["events"] == report["episodes"] == []
+        return
+    group = next(g for g in index["intervals"] if len(g["intervals_s"]) > 1)
+    group["intervals_s"].pop()
+    assert not compatible(report, case, expected, index=index)
+    first = events[0].copy()
+    del first["end_s"]
+    assert not compatible({**report, "events": [first, *events[1:]]}, case, expected)
+    for key, identity in (("events", "harmonic_group_id"), ("episodes", "proposal_id")):
+        assert report[key]
+        assert not compatible({**report, key: report[key][:-1]}, case, expected)
+        first = report[key][0].copy()
+        del first[identity]
+        assert not compatible({**report, key: [first, *report[key][1:]]}, case, expected)
+
+
 def test_replay_preserves_missing_input_and_reuses_the_selected_recording(tmp_path):
     clip = ROOT / "tests/fixtures/aerosonic-propeller-7c293d-22s.flac"
     recorded = {"id": clip.stem, "path": str(clip), "sha256": hashlib.sha256(clip.read_bytes()).hexdigest()}
@@ -109,6 +159,21 @@ def test_replay_preserves_missing_input_and_reuses_the_selected_recording(tmp_pa
     offline = {**recorded, "path": str(tmp_path / clip.name)}
     failed, = replay([offline], "offline", "--reuse", str(prior))
     assert failed["status"] == "failed" and failed["error_type"] == "FileNotFoundError"
+
+    # Valid JSON can still be missing the list that distinguishes zero proposals from lost data.
+    incomplete = data.copy()
+    del incomplete["episodes"]
+    report.write_text(json.dumps(incomplete))
+    failed, = replay([offline], "no-episodes", "--reuse", str(prior))
+    assert failed["status"] == "failed" and failed["error_type"] == "FileNotFoundError"
+
+    report.write_bytes(saved)
+    for key in ("child_tracks", "proposals", "intervals", "native_prominence_sha256"):
+        incomplete = result.copy()
+        del incomplete[key]
+        index.write_text(json.dumps(incomplete) + "\n")
+        failed, = replay([offline], f"no-{key}", "--reuse", str(prior))
+        assert failed["status"] == "failed" and failed["error_type"] == "FileNotFoundError"
 
 
 def test_replay_key_distinguishes_native_prominence_from_numpy(monkeypatch):
