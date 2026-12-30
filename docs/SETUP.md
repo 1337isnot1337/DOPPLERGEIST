@@ -35,7 +35,7 @@ Install `pipx` and Git using your operating system's package manager first.
 The audio commands also require `ffmpeg` and `ffprobe` on `PATH`. This installs
 the console command without cloning the project into your working directory.
 The local upload workflow and its recording-time/data requirements are described
-in [PRODUCT.md](PRODUCT.md). For development, pinned environments, and checkpoint
+in [PRODUCT.md](PRODUCT.md). For development and checkpoint
 reproduction, use the checkout-based instructions below.
 
 Nix users can enter the development shell first with `nix develop`. It supplies
@@ -56,18 +56,14 @@ dependencies are declared in `pyproject.toml`; browser assets are included in th
 package. The historical pytest suite generates synthetic inputs and should not be
 run under the current real-world-only policy in [AGENTS.md](../AGENTS.md#real-world-data-only).
 
-## Pinned Python 3.14 reproduction
+## November 2026 environments
 
-`docs/reproducibility/py314-linux.lock` records all installed runtime/test dependency
-versions from the fresh Linux Python 3.14 environment. It is a platform/version
-snapshot, not a claim that those same package versions support Python 3.11.
-
-```bash
-python3.14 -m venv .venv
-.venv/bin/python -m pip install -r docs/reproducibility/py314-linux.lock
-.venv/bin/python -m pip install --no-deps -e .
-.venv/bin/dopplergeist --help
-```
+The Linux Python 3.14 snapshot in `docs/reproducibility/py314-linux.lock` and
+the [local integration package list](https://github.com/1337isnot1337/DOPPLERGEIST/blob/main/evidence/verification/local-integration-20261103/installed-packages.txt)
+record the versions used in those runs. Both include PyArrow 26.0.0, which is
+affected by [GHSA-9v8h-qqgm-4m35](https://github.com/advisories/GHSA-9v8h-qqgm-4m35).
+For a new environment, use the installation steps above. The current source
+requires PyArrow 26.0.1 or later.
 
 The original experiment environment is separately recorded in
 `evidence/runtime.json`. A fresh resolver selected pandas 3.1.0 rather than the
