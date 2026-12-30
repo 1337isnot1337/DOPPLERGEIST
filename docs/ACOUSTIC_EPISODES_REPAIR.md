@@ -566,7 +566,10 @@ reports. The event and episode lists must agree with the track and proposal
 counts in both the report and the index. The index must also match the
 report's full counts and rejection details. The episode IDs must be unique
 and match the groups in the event list. The index must include each group's
-start and end times in event order. Empty lists with zero counts are valid.
+start and end times in event order. Each event must pass the event validator,
+and each episode must list its child ridge IDs in that order. Empty lists
+with zero counts are valid. The runner also rescans a recording when its
+index row lacks the duration, elapsed time, peak memory or output size.
 Reuse requires the same recording checksum, settings, implementation and
 NumPy and SciPy versions. The runner records the native prominence extension's
 checksum separately in the index, including for older source trees that omit

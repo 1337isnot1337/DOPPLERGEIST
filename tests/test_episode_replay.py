@@ -97,8 +97,11 @@ def test_reuse_rejects_incomplete_recorded_observations(case_id):
     group = next(g for g in index["intervals"] if len(g["intervals_s"]) > 1)
     group["intervals_s"].pop()
     assert not compatible(report, case, expected, index=index)
-    first = events[0].copy()
-    del first["end_s"]
+    for key in ("event_id", "band_hz", "ridge", "end_s"):
+        first = events[0].copy()
+        del first[key]
+        assert not compatible({**report, "events": [first, *events[1:]]}, case, expected)
+    first = {**events[0], "event_id": events[1]["event_id"]}
     assert not compatible({**report, "events": [first, *events[1:]]}, case, expected)
     for key, identity in (("events", "harmonic_group_id"), ("episodes", "proposal_id")):
         assert report[key]
@@ -168,7 +171,8 @@ def test_replay_preserves_missing_input_and_reuses_the_selected_recording(tmp_pa
     assert failed["status"] == "failed" and failed["error_type"] == "FileNotFoundError"
 
     report.write_bytes(saved)
-    for key in ("child_tracks", "proposals", "intervals", "native_prominence_sha256"):
+    for key in ("child_tracks", "proposals", "intervals", "native_prominence_sha256",
+                "duration_s", "runtime_s", "peak_rss_kib", "output_bytes"):
         incomplete = result.copy()
         del incomplete[key]
         index.write_text(json.dumps(incomplete) + "\n")

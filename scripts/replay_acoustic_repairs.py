@@ -14,12 +14,15 @@ import sys
 
 
 def compatible(report, case, expected, *, index=None):
+    from dopplergeist.contracts import validate_event
+
     if not isinstance(report, dict) or report.get('status') != 'complete':
         return False
     # Empty lists are a valid negative result. Missing or shortened lists are not.
     events, episodes, counts = report.get('events'), report.get('episodes'), report.get('counts')
     if not isinstance(events, list) or not isinstance(episodes, list) or not isinstance(counts, dict):
         return False
+
     def matches_count(value, items):
         return type(value) is int and value == len(items)
 
@@ -31,21 +34,28 @@ def compatible(report, case, expected, *, index=None):
     # Mirror validate_acoustic_episodes.run_case, including event order within each group.
     groups = defaultdict(list)
     for event in events:
-        if not isinstance(event, dict) or not isinstance(event.get('harmonic_group_id'), str):
+        try:
+            validate_event(event)
+        except (ValueError, OverflowError):
             return False
-        start, end = event.get('start_s'), event.get('end_s')
-        if type(start) not in (int, float) or type(end) not in (int, float) or not 0 <= start <= end < float('inf'):
+        if 'harmonic_group_id' not in event:
             return False
-        groups[event['harmonic_group_id']].append([start, end])
+        groups[event['harmonic_group_id']].append(event)
     proposals = {e['proposal_id'] for e in episodes}
     if len(proposals) != len(episodes) or proposals != groups.keys():
         return False
+    for episode in episodes:
+        children = groups[episode['proposal_id']]
+        if episode.get('child_ridge_ids') != [e['event_id'] for e in children]:
+            return False
     if index is not None:
         if not (matches_count(index.get('child_tracks'), events) and matches_count(index.get('proposals'), episodes)):
             return False
         if index.get('counts') != counts or index.get('rejections') != report.get('rejections', {}):
             return False
-        if index.get('intervals') != [dict(group=g, intervals_s=groups[g]) for g in sorted(groups)]:
+        intervals = [dict(group=g, intervals_s=[[e['start_s'], e['end_s']] for e in groups[g]])
+                     for g in sorted(groups)]
+        if index.get('intervals') != intervals:
             return False
     code = report.get('code')
     return (report.get('source_sha256') == case['sha256']
@@ -53,6 +63,15 @@ def compatible(report, case, expected, *, index=None):
             and isinstance(code, dict)
             and all(code.get(key) == expected['code'][key]
                     for key in ('implementation_sha256', 'numpy', 'scipy')))
+
+
+def has_measurements(row):
+    # The outer replay measures the whole case, including intake and output.
+    for key in ('duration_s', 'runtime_s', 'peak_rss_kib'):
+        value = row.get(key)
+        if type(value) not in (int, float) or not 0 <= value < float('inf'):
+            return False
+    return row['duration_s'] > 0 and type(row.get('output_bytes')) is int and row['output_bytes'] > 0
 
 
 def main():
@@ -97,7 +116,7 @@ print(json.dumps(dict(code=d._code_identity(), settings=d.asdict(settings), nati
             case = selected.get(r['case_id'])
             if case is None or r['case_id'] in results or r.get('status') != 'complete':
                 continue
-            if r.get('source_sha256') != case['sha256']:
+            if r.get('source_sha256') != case['sha256'] or not has_measurements(r):
                 continue
             if 'native_prominence_sha256' not in r or r['native_prominence_sha256'] != expected['native_prominence_sha256']:
                 continue
@@ -143,10 +162,14 @@ print(json.dumps(dict(code=d._code_identity(), settings=d.asdict(settings), nati
         if results[case['id']]['status'] == 'complete':
             file = args.output / case['id'] / 'discovery/discovery.json'
             report = json.loads(file.read_bytes())
-            if not compatible(report, case, expected, index=results[case['id']]):
+            row = results[case['id']]
+            if not has_measurements(row) or not compatible(report, case, expected, index=row):
                 raise ValueError(f"Incompatible discovery report for {case['id']}")
             identities.add(report['code']['implementation_sha256'])
     print(json.dumps(dict(cases=len(rows),completed=sum(r['status']=='complete' for r in rows),jobs=args.jobs,implementation_sha256=list(identities))),flush=True)
 
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    # The replay driver owns the contract check, even when scanning with an older source root.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    main()
