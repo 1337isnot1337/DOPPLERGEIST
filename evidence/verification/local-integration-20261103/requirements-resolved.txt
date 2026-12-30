@@ -16,7 +16,7 @@ packaging==26.3
 pandas==3.1.0
 pillow==13.0.0
 pip==26.2.1
-pyarrow==26.0.0
+pyarrow==26.0.1
 pycparser==3.12
 pyparsing==3.3.3
 pyproj==3.8.0
